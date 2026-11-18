@@ -274,6 +274,7 @@ class _Stop:
 class ManagedWorker:
     def __init__(self, directory, output, resume):
         self.control = TrainingControl(directory)
+        self.control.state["pause_count"] = 0
         self.binding = self.control.binding
         self.session = WheelbipeSession(self.binding["root"])
         self.output = Path(output).resolve()
@@ -333,9 +334,14 @@ class ManagedWorker:
         self.control.state.update(update=self.completed,
             cumulative_transitions=self.binding["prior_transitions"]
                 + (self.completed - self.binding["start_update"]) * self.session.spec["num_envs"] * 24)
-        if not self.control.boundary(self.stop, lambda sequence: self._save(f"pause_{sequence}")):
+        if not self.control.boundary(self.stop, self._checkpoint_for_pause):
             self.endpoint_phase = "stopped"
             raise ManagedStop()
+
+    def _checkpoint_for_pause(self, sequence):
+        checkpoint = self._save(f"pause_{sequence}")
+        self.control.state["pause_count"] += 1
+        return checkpoint
 
     def after_update(self, completed):
         if completed != self.completed + 1:

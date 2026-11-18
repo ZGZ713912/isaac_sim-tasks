@@ -448,6 +448,7 @@ def main():
                         receipt["latest_review_checkpoint"] = str(managed.review_checkpoint())
                         save(path,receipt)
                     active,paused = managed.control.elapsed()
+                    runner.writer.add_scalar("TrainControl/pause_count",managed.control.state["pause_count"],completed)
                     runner.writer.add_scalar("TrainControl/active_seconds",active,completed)
                     runner.writer.add_scalar("TrainControl/paused_seconds",paused,completed)
             runner.log = log_progress

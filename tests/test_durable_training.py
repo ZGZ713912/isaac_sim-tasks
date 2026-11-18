@@ -369,6 +369,7 @@ finally:w.commit_endpoint(phase);w.close()
     try:
         session.start(paused=True)
         _wait(lambda: session.status()["phase"] == "paused")
+        assert session.status()["pause_count"] == 1
         first_identity = session.status()["identity"]
         session.command("resume", wait_seconds=3.)
         _wait(lambda: session.status()["update"] >= 2)
@@ -382,6 +383,7 @@ finally:w.commit_endpoint(phase);w.close()
         _wait(lambda: session.status()["phase"] == "paused")
         resumed = session.status()
         assert resumed["identity"] != first_identity and resumed["update"] == completed
+        assert resumed["pause_count"] == 1
         proof = read_json(session.attempt() / "train/resume_verification.json")
         assert proof["exact_learning_state_verified"]
         assert proof["learning_state_fingerprints"] == previous["learning_state_fingerprints"]
