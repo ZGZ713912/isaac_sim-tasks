@@ -48,11 +48,16 @@ class MappedArticulation(Articulation):
 
 
 class WheelbipePortEnv(WheelbipeV14Env):
+    @property
+    def feedback_dt(self):
+        return self.physics_dt
+
     def __init__(self, cfg, *args, **kwargs):
         from wheeled_tasks.chassis.identified_wheel_response import IdentifiedWheelResponse
 
         self._port_ready = False
         self._port_reset_q = None
+        self.leg_transmission = None
         calibration = getattr(cfg, "port_real2sim", None) or {}
         wheel_settings = calibration.get("wheel_response")
         self.wheel_speed_quantum = calibration.get("wheel_speed_quantum_rad_s")
@@ -85,7 +90,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if self.tuck_compensation["mode"] != "off" and getattr(self.cfg,"port_gas_feedforward",True):
             raise ValueError("Selective tuck and full spring cancellation cannot be combined")
         # Interpret each selected aggregate delay on the actual physics clock.
-        self.wheel_response = response_class(self.num_envs, self.device, self.physics_dt,
+        self.wheel_response = response_class(self.num_envs, self.device, self.feedback_dt,
             wheel_settings or self.wheel_response.cfg, root=ROOT)
         wheel_delay = self.wheel_response.cfg["apply_aggregate_delay"]
         self.wheel_delay_ms = [1.e3*row["aggregate_delay_s"] if wheel_delay else 0.
@@ -195,6 +200,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
             self.wheel_response.reset(env_ids)
             if self.leg_timing is not None:
                 self.leg_timing.reset(env_ids)
+            if self.leg_transmission is not None:
+                self.leg_transmission.reset(env_ids)
             self.motor_effort[env_ids] = 0.
             self._reward_previous_electrical[env_ids] = 0.
             self._reward_before_previous_electrical[env_ids] = 0.
@@ -317,7 +324,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if self.control.gas_compensation.cfg["model_sha256"] != spec["gas_spring_plant"]["controller_model_sha256"]:
             raise ValueError("Controller gas table differs from the deployed RMCS table")
         timing = amplitude*float(bool(profile["timing"]))
-        self.leg_timing = real2sim.LegFeedbackTiming(spec,self.num_envs,self.device,self.physics_dt,timing)
+        self.leg_timing = real2sim.LegFeedbackTiming(spec,self.num_envs,self.device,self.feedback_dt,timing)
         base = float(self.cfg.robot_cfg.actuators["legs_act"].armature)
         self.leg_armature = base*real2sim.sample_armature_scale(spec,self.num_envs,amplitude,self.device)
         self.robot.write_joint_armature_to_sim(self.leg_armature,joint_ids=[self.motor_ids[i] for i in (0,1,3,4)])
@@ -343,10 +350,13 @@ class WheelbipePortEnv(WheelbipeV14Env):
             # Same DM-filtered, quantized stream as the PD with age-only delay,
             # placed before the 0/1 policy-frame age selection.
             legs = [self.motor_ids[i] for i in (0,1,3,4)]
+            q, dq = self.robot.data.joint_pos[:,legs], self.robot.data.joint_vel[:,legs]
+            if self.leg_transmission is not None:
+                q, dq = self.leg_transmission.feedback(q, dq)
             current[:,[12+i for i in self.leg_target_order]] = self.leg_timing.observe(
-                self.robot.data.joint_vel[:,legs])
+                dq)
             if self.leg_timing.position_quantum is not None:
-                absolute_q = self.leg_timing.observe_position(self.robot.data.joint_pos[:, legs])
+                absolute_q = self.leg_timing.observe_position(q)
                 current[:, [6+i for i in self.leg_target_order]] = absolute_q-self.default_joint_pos[:, legs]
         if self.wheel_speed_quantum is not None:
             wheels = [self.motor_ids[i] for i in (2,5)]
@@ -381,7 +391,10 @@ class WheelbipePortEnv(WheelbipeV14Env):
         feedback = q.clone()
         pd_velocity = dq.clone() if self.leg_timing is not None or self.wheel_speed_quantum is not None else dq
         if self.leg_timing is not None:
-            measured_q, measured_dq = self.leg_timing.update(q[:,(0,1,3,4)],dq[:,(0,1,3,4)])
+            q_encoder, dq_encoder = q[:,(0,1,3,4)], dq[:,(0,1,3,4)]
+            if self.leg_transmission is not None:
+                q_encoder, dq_encoder = self.leg_transmission.feedback(q_encoder, dq_encoder)
+            measured_q, measured_dq = self.leg_timing.update(q_encoder, dq_encoder)
             feedback[:,(0,1,3,4)] = measured_q
             pd_velocity[:,(0,1,3,4)] = measured_dq
         if self.wheel_speed_quantum is not None:
@@ -428,13 +441,19 @@ class WheelbipePortEnv(WheelbipeV14Env):
             motor[:,(0,1,3,4)] = self.leg_timing.actuate(motor[:,(0,1,3,4)])
             motor[~enabled] = 0.
         self.motor_effort.copy_(motor)
-        physical = motor.clone()
+        self._apply_plant_efforts(q, dq)
+        self._update_obs()
+
+    def _apply_plant_efforts(self, q, dq):
+        physical = self.motor_effort.clone()
+        if self.leg_transmission is not None:
+            physical[:,(0,1,3,4)] = self.leg_transmission.step(
+                q[:,(0,1,3,4)], dq[:,(0,1,3,4)], self.motor_effort[:,(0,1,3,4)])
         physical[:,(0,1,3,4)] += self.leg_friction.effort(dq[:,(0,1,3,4)])
         physical[:,(2,5)] += self.wheel_response.passive_effort
         self.applied_physical_effort.copy_(physical)
         self.robot.set_joint_effort_target(physical,joint_ids=self.motor_ids)
         self._apply_spring()
-        self._update_obs()
 
     def _observe_motor_request(self, velocity, wheel_target, enabled):
         """Optional training measurement at the feedback controller boundary."""

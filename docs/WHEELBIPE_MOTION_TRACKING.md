@@ -40,6 +40,35 @@ V11 随训练 profile 加载 `contracts/wheelbipe_real2sim_v11.json`。该合同
 
 训练 event 的 `Port/oscillation/all/*` 与 `Port/oscillation/stand/*` 记录带内 RMS、指令接近 4.5 N·m 的轮样本比例、大阶跃、新目标导致的跨帽比例及有效采样数。按控制频率分别取分母。独立场景回执以物理采样数汇总带内能量，零覆盖的指标记为缺测。该奖励使用现有部署 PD、轮端限制和观测动作合同。受载回差、静摩擦及轮车体模态的参数仍待独立辨识。训练效果以同工况振荡、速度跟踪、制动、跳跃和下阶的回归结果评估。
 
+### V11 固定策略振荡复现
+
+只读入口 `scripts/evaluate_wheelbipe_oscillation.py` 可以用同一 V10 actor 并行评测刚性 V11 和 1:1 串联弹性模型。候选模型把每轴附加 armature 移到显式电机侧转动惯量，原生连杆、轮和闭链仍由 PhysX 求解。电机侧状态送入现有 DM 滤波、量化与时序，传动反力按两端转角差和转速差计算。电机端和连杆端分别承受反向和正向的同一反力。主动输入来自原有策略和控制器。
+
+评测矩阵 `contracts/wheelbipe_oscillation_probe_cases_v1.json` 含刚性对照与串联弹性候选。使用 `rotor1_k950_d0.65` 作为 400 Hz 评测的参考候选，每轴刚度 950 N·m/rad、阻尼 0.65 N·m·s/rad。参数用于复现指定工作点的闭环行为，刚度和阻尼仍需独立的机械辨识。默认评测按 200 Hz 反馈、200 Hz 原生物理和 50 Hz 策略运行。通过 `--physics-substeps 2` 可将原生物理提高到 400 Hz，反馈和策略频率仍为 200 Hz 和 50 Hz。串联模型由评测参数显式启用，正式训练 profile 的实车辨识合同独立维护。
+
+原生脚本保存每条轨迹的 200 Hz 编码器和连杆腿速、俯仰、轮速、轮力矩指令、传动扭角与连杆力矩请求。比较脚本读取 RMCS 录包的连续有控制权窗口，输出三路 6–25 Hz 谱峰、6–14 Hz RMS、轮力矩指令近帽比例、相干度和相位。幅度筛选为腿共转 RMS 至少 0.5 rad/s、轮指令近帽比例超过 10%。频率筛选为腿共转、俯仰和轮指令的三个主峰都在 10–12 Hz，彼此最大差距为 1 Hz。筛选同时检查姿态、速度跟踪和回合连续性。双轮载荷均超过 2 N 的样本比例作为单独诊断。
+
+复现使用 V10 检查点 SHA-256 `301301b4d945c351d94b3fbfd91c7089c36883c1a71867aa81a08d3cd5e1a98a`，录包 SHA-256 `fa74111dc282d02a5c9ba1ba19af66afacb04ecce3b524145baadfab7d8a38ea`。表中时间均为录包相对首样本的时间，高度命令为 0.305 m。
+
+| 工况 | 前进命令 m/s | 偏航命令 rad/s | 录包窗口 s |
+| --- | ---: | ---: | --- |
+| 近站立 | 0 | 0.122239094 | 59.5–61.5 |
+| 行驶 | 0.833301596 | 0.041705103 | 70–74 |
+| 较快行驶 | 1.30873553 | 0.02732403 | 78–82 |
+
+以下命令评测近站立工况。比较脚本可以用 `--require-case` 要求所选工况的全部重复轨迹通过，未通过时返回 2 并保存对照数据。
+
+```sh
+"$WHEELED_RL_PYTHON" scripts/evaluate_wheelbipe_oscillation.py \
+  --checkpoint "$V10_CHECKPOINT" --cases contracts/wheelbipe_oscillation_probe_cases_v1.json \
+  --output .codex/report/oscillation/stand --command 0 0 0.122239094 \
+  --physics-substeps 2 --repeats 3 --seed 220 --steps 400
+"$WHEELED_RL_PYTHON" scripts/compare_wheelbipe_oscillation.py \
+  --sim .codex/report/oscillation/stand --recording "$V10_RECORDING" \
+  --record-window 59.5 61.5 --sim-window 4 8 --require-case rotor1_k950_d0.65 \
+  --output .codex/report/oscillation/stand-comparison.json
+```
+
 ### V11 平地高速弧线
 
 入弯用有符号的 `a = vx_cmd * yaw_cmd` 决定向心侧。车体 +y 是左侧，内倾参考为 `atan(a / 9.81)`。同一偏航方向在倒车时对应相反的内侧腿。内侧轮在车体坐标下的向下伸达量缩短，外侧轮伸长。以 CAD 轮距约 0.437 m 和原有 2.5 m/s² 命令上限估算，稳态参考约为 14.3° 内倾和 11.1 cm 左右伸达差。参考采用 0.2 s 一阶过渡，直行和原地自旋回到水平。
