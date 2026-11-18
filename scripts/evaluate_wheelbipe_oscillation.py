@@ -27,6 +27,7 @@ CHANNELS = (
     "right_hip_previous_native_request_nm", "right_knee_previous_native_request_nm",
 )
 CASE_KEYS = {"name", "rotor_fraction", "stiffness_nm_rad", "damping_nm_s_rad"}
+BACKLASH_KEY = "backlash_total_deg"
 
 
 def load_cases(path):
@@ -35,15 +36,17 @@ def load_cases(path):
     if not isinstance(cases, list) or not cases:
         raise ValueError("Supply a nonempty matrix of transmission cases")
     for case in cases:
-        if (not isinstance(case, dict) or set(case) != CASE_KEYS
+        if (not isinstance(case, dict) or not CASE_KEYS <= case.keys() <= CASE_KEYS | {BACKLASH_KEY}
                 or not isinstance(case["name"], str) or not case["name"] or case["name"] in names):
-            raise ValueError("Each case needs a unique name, rotor fraction, stiffness and damping")
-        for key in CASE_KEYS-{"name"}:
-            value = case[key]
+            raise ValueError("Each case needs a unique name, rotor fraction, stiffness and damping, with optional backlash")
+        for key in (CASE_KEYS | {BACKLASH_KEY})-{"name"}:
+            value = case.get(key, 0.)
             axes = value if isinstance(value, list) else [value]*4
-            if len(axes) != 4 or not all(math.isfinite(x) for x in axes):
-                raise ValueError("Each transmission parameter must have one or four finite values")
+            if len(axes) != 4 or not all(isinstance(x, (int, float)) and math.isfinite(x) and x >= 0. for x in axes):
+                raise ValueError("Each transmission parameter must have one or four nonnegative finite values")
             case[key] = axes
+        if any(gap > 0. and rotor <= 0. for gap, rotor in zip(case[BACKLASH_KEY], case["rotor_fraction"])):
+            raise ValueError("Backlash requires a nonzero rotor fraction")
         names.add(case["name"])
     return cases
 
@@ -81,12 +84,14 @@ def make_recording_env(control_substeps):
             if self.leg_timing is None or self.leg_armature is None:
                 raise ValueError("Transmission comparison requires the identified leg plant")
             values = []
-            for key in ("rotor_fraction", "stiffness_nm_rad", "damping_nm_s_rad"):
+            for key in ("rotor_fraction", "stiffness_nm_rad", "damping_nm_s_rad", BACKLASH_KEY):
                 field = torch.zeros_like(self.leg_armature)
                 field[self.probe_lanes] = field.new_tensor([row[key] for row in cases]).repeat_interleave(repeats, 0)
                 values.append(field)
             if values[0].any():
-                self.leg_transmission = drive = LegTransmission(self.leg_armature, *values, self.physics_dt)
+                rotor_fraction, stiffness, damping, gap = values
+                self.leg_transmission = drive = LegTransmission(self.leg_armature, rotor_fraction, stiffness, damping,
+                    self.physics_dt, backlash_rad=gap.deg2rad())
                 joint_ids = [self.motor_ids[i] for i in LEG_SLOTS]
                 self.robot.write_joint_armature_to_sim(drive.native_armature, joint_ids=joint_ids)
                 native = self.robot.root_physx_view.get_dof_armatures()[:, joint_ids]

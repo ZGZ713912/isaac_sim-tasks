@@ -87,7 +87,7 @@ def reference(path, interval):
                 **summarize(samples[:, :4], samples[:, 4], samples[:, 5:]))
 
 
-def assess_lane(x, channels, sample_range, target_speed, effort_limit):
+def assess_lane(x, channels, sample_range, target_speed, effort_limit, backlash_deg):
     get = lambda name: x[:, channels[name]]
     age = get("age_s")
     elapsed = np.arange(len(age))/FS
@@ -103,8 +103,13 @@ def assess_lane(x, channels, sample_range, target_speed, effort_limit):
     forces = [get(side+"_wheel_force_n")[select] for side in ("left", "right")]
     result["bilateral_force_above_2n_fraction"] = float((np.asarray(forces) > 2.).all(axis=0).mean())
     result["expected_speed"] = abs(result["avg_forward_speed_m_s"]-target_speed) <= .25
-    result["max_transmission_twist_deg"] = float(np.rad2deg(
-        np.max(np.abs(x[select, slice(channels["left_hip_twist_rad"], channels["right_knee_twist_rad"]+1)]))))
+    twist = x[select, channels["left_hip_twist_rad"]:channels["right_knee_twist_rad"]+1]
+    result["max_transmission_twist_deg"] = float(np.rad2deg(np.max(np.abs(twist))))
+    gap = np.asarray(backlash_deg)
+    open_axes = gap > 0.
+    if open_axes.any():
+        result["backlash_inside_gap_fraction"] = (
+            np.abs(twist[:, open_axes]) < np.deg2rad(.5*gap[open_axes])).mean(axis=0).tolist()
     if effort_limit is not None:
         native_request = x[select, channels["left_hip_previous_native_request_nm"]:
                                    channels["right_knee_previous_native_request_nm"]+1]
@@ -146,7 +151,7 @@ def main():
     for i, case in enumerate(receipt["cases"]):
         n = receipt["repeats"]
         lanes = [assess_lane(x[:, j], channels, a.sim_window, receipt["command"][0],
-                             receipt.get("native_leg_effort_limit_nm"))
+                             receipt.get("native_leg_effort_limit_nm"), case.get("backlash_total_deg", [0.]*4))
                  for j in range(i*n, (i+1)*n)]
         rows.append(dict(case=case, qualifying_lanes=sum(row["matches_recorded_mode"] for row in lanes),
                          amplitude_lanes=sum(row["amplitude_gate"] and row["settled"] for row in lanes),

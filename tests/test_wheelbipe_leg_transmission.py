@@ -53,3 +53,39 @@ def test_reset_reseeds_only_selected_lanes():
 def test_rigid_lane_cannot_have_stored_spring_or_damper():
     with pytest.raises(ValueError, match="rigid"):
         LegTransmission(tensor([.016]), tensor([0.]), tensor([1000.]), tensor([.2]), .005)
+
+
+def test_backlash_has_zero_effort_inside_full_play():
+    drive = LegTransmission(tensor([.016]), tensor([1.]), tensor([950.]), tensor([.65]), .005,
+                            backlash_rad=.03)
+    q, dq, torque = tensor([.13]), tensor([.2]), tensor([.8])
+    reaction = drive.step(q, dq, torque)
+    torch.testing.assert_close(reaction, torch.zeros_like(torque))
+    torch.testing.assert_close(drive.velocity, dq+.005*torque/.016)
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_flank_crossing_preserves_passive_work(side):
+    dt, inertia, k, d, half_gap = .005, .016, 950., .65, .01
+    drive = LegTransmission(tensor([inertia]), tensor([1.]), tensor([k]), tensor([d]), dt,
+                            backlash_rad=2.*half_gap)
+    q0, v0 = tensor([side*.008]), tensor([side*.9])
+    drive.position.copy_(q0)
+    drive.velocity.copy_(v0)
+    drive.pending.zero_()
+    zeros = torch.zeros_like(q0)
+    reaction = drive.step(zeros, zeros, zeros)
+    midpoint = .5*(v0+drive.velocity)
+    deflection = drive.position.abs()-half_gap
+    assert deflection.item() > 0.
+    assert reaction.item()*side > 0.
+    fraction_engaged = deflection/(drive.position-q0).abs()
+    energy_change = .5*inertia*(drive.velocity.square()-v0.square())+.5*k*deflection.square()
+    torch.testing.assert_close(energy_change, -dt*d*midpoint.square()*fraction_engaged,
+                               rtol=1.e-4, atol=1.e-7)
+    torch.testing.assert_close(inertia*(drive.velocity-v0), -dt*reaction, rtol=1.e-4, atol=1.e-7)
+
+
+def test_rigid_lane_cannot_have_backlash():
+    with pytest.raises(ValueError, match="Backlash"):
+        LegTransmission(tensor([.016]), tensor([0.]), tensor([0.]), tensor([0.]), .005, backlash_rad=.03)
