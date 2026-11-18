@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only fixed scenarios for a Wheelbipe actor: 20 cm step-up/drive-off and flat jumps.
+"""Read-only fixed scenarios for a Wheelbipe actor.
 
 Each scenario runs scripts/validate_wheelbipe_mixed.py in its own process with a
 course override (platform-dominant quotas, fixed rise/speed/mode, everything
-unlocked). Arc driving uses scripts/audit_wheelbipe_behavior.py --cases arc_*.
+unlocked). The arc suite measures turn entry, sustained tracking and exit.
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def scenario(rise, speed, over, count):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--suite",choices=("platform","slope_spin","slope_still","step_down","bump","slope_jump","balls","motion","regression","retention"),default="platform")
+    p.add_argument("--suite",choices=("platform","slope_spin","slope_still","step_down","bump","slope_jump","balls","motion","arc","regression","retention"),default="platform")
     p.add_argument("--course-update",type=int,default=20000)
     p.add_argument("--episodes",type=int,default=64)
     p.add_argument("--seeds",type=int,nargs="+",default=[173,293])
@@ -48,11 +48,15 @@ def main():
     p.add_argument("--rise", type=float, default=.2)
     p.add_argument("--speeds", type=float, nargs="+", default=[.5, .75, 1.])
     p.add_argument("--randomization-strength", type=float, default=0.)
-    p.add_argument("--training-profile", choices=("foundation-jump-v7", "foundation-jump-v8","foundation-jump-v9","foundation-jump-v10"), default="foundation-jump-v7")
+    p.add_argument("--training-profile", choices=("foundation-jump-v7", "foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11"), default="foundation-jump-v7")
     p.add_argument("--python", default=sys.executable)
     a = p.parse_args()
+    if a.suite == "arc" and a.training_profile != "foundation-jump-v11":
+        p.error("The arc suite requires the V11 cornering objective")
     if a.suite != "platform":
         return evaluate_suite(a)
+    if a.training_profile == "foundation-jump-v11":
+        raise ValueError("V11 does not train or evaluate the platform task")
     a.output.mkdir(parents=True, exist_ok=False)
     rows = []
     for speed in a.speeds:
@@ -82,13 +86,13 @@ def evaluate_suite(a):
     from wheeled_tasks.wheelbipe_port.training_profile import specification
     from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid,scenario_override,retention_warnings
     from torch.utils.tensorboard import SummaryWriter
-    if a.training_profile != "foundation-jump-v9" and not (a.suite == "regression" and a.training_profile == "foundation-jump-v8"):
+    if a.training_profile not in ("foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11") and not (a.suite == "regression" and a.training_profile == "foundation-jump-v8"):
         raise ValueError("V9 suites require --training-profile foundation-jump-v9")
     if a.episodes < 1 or a.num_envs < 1:
         raise ValueError("Positive episode and target-lane counts are required")
     a.output.mkdir(parents=True,exist_ok=False)
     spec = specification(a.training_profile)
-    grid = scenario_grid(a.suite,update=a.course_update)
+    grid = scenario_grid(a.suite,update=a.course_update,tasks=spec["tasks"])
     expected_cells = len(grid)
     if a.max_cells is not None: grid = grid[:a.max_cells]
     domains = ["nominal","requested"] if a.randomization_profile == "both" else [a.randomization_profile]

@@ -42,7 +42,7 @@ def main():
     p.add_argument("--session",required=True)
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--python",default=sys.executable)
-    p.add_argument("--training-profile",choices=("foundation-jump-v9","foundation-jump-v10"),default="foundation-jump-v9")
+    p.add_argument("--training-profile",choices=("foundation-jump-v9","foundation-jump-v10","foundation-jump-v11"),default="foundation-jump-v9")
     p.add_argument("--poll-seconds",type=float,default=45.)
     p.add_argument("--once",action="store_true")
     a = p.parse_args()

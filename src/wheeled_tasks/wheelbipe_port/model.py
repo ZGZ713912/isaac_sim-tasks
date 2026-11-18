@@ -194,7 +194,8 @@ class CollisionSupport:
             if not progressed:
                 raise ValueError("CAD joint graph is not a rooted tree")
 
-    def minimum_z(self,positions,root_quaternion_wxyz,*,body_names=None,exact=False):
+    def body_frames(self, positions):
+        """Return body rotations and origins in the chassis frame."""
         torch = self.torch
         count = len(positions)
         rotations = {"base_link":self.eye.expand(count,3,3)}
@@ -209,6 +210,11 @@ class CollisionSupport:
                 motion = angle.cos()*self.eye+(1.-angle.cos())*outer+angle.sin()*skew
                 rotation = rotation@motion
             rotations[child],translations[child] = rotation,translation
+        return rotations, translations
+
+    def minimum_z(self,positions,root_quaternion_wxyz,*,body_names=None,exact=False):
+        torch = self.torch
+        rotations, translations = self.body_frames(positions)
         w,x,y,z = root_quaternion_wxyz.unbind(-1)
         vertical = torch.stack((2.*(x*z-w*y),2.*(y*z+w*x),1.-2.*(x*x+y*y)),-1)
         minima = []

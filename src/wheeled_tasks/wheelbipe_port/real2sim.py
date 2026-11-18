@@ -1,10 +1,4 @@
-"""Measured leg plant for the 200 Hz Wheelbipe port (real2sim v3, 2026-11-10).
-
-Only the plant changes: DM velocity filtering, feedback age, actuation delay
-and velocity quantization on the leg PD path, measured moving friction, the
-high-beta gas-spring tail and leg armature spread. Controller law, gains and
-observation layout are untouched, so exported actors stay deployable.
-"""
+"""Identified plants and DM feedback for the 200 Hz Wheelbipe port."""
 from __future__ import annotations
 
 import hashlib
@@ -16,6 +10,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 CONTRACT = "contracts/wheelbipe_real2sim_v3_20261110.json"
+V11_SCHEMA = "wheelbipe-real2sim-v11-v1"
 MAX_FEEDBACK_TICKS = 2.
 
 
@@ -28,6 +23,8 @@ def load(path=CONTRACT, root=ROOT):
     spec = json.loads((root/path).read_text())
     spec["contract_path"] = str(path)
     spec["contract_file_sha256"] = digest(root/path)
+    if spec.get("schema") == V11_SCHEMA:
+        return _load_v11(spec, root)
     if spec.get("schema") != "wheelbipe-real2sim-v3":
         raise ValueError("Unsupported real2sim contract")
     for name in ("leg_friction", "gas_spring_plant"):
@@ -45,6 +42,42 @@ def load(path=CONTRACT, root=ROOT):
         if not 0. < low <= friction["nominal_nm"][key] <= high <= friction["native_effort_limit_nm"]-40.:
             raise ValueError("Leg friction range exceeds the native effort limit")
     return spec
+
+
+def _load_v11(spec, root):
+    from wheeled_tasks.chassis.identified_wheel_response_v210 import load_wheel_response, validate_wheel_model
+    from .model import BUNDLE
+
+    link = spec["leg_plant"]
+    if digest(root/link["contract_path"]) != link["contract_sha256"]:
+        raise ValueError("V11 leg plant contract SHA differs")
+    leg = load(link["contract_path"], root)
+    if leg["schema"] != "wheelbipe-real2sim-v3" or leg.get("version") != "3.2.0":
+        raise ValueError("V11 requires the identified v3.2 leg plant")
+    wheel_cfg, wheel = load_wheel_response(spec["wheel_response"], root)
+    if not wheel_cfg["enabled"] or not wheel_cfg["apply_aggregate_delay"]:
+        raise ValueError("V11 requires the identified wheel response and its aggregate delay")
+    validate_wheel_model(wheel)
+    model_spec = root/BUNDLE.relative_to(ROOT)/"model_spec.json"
+    if (wheel["asset_rebinding"]["model_spec_sha256"] != digest(model_spec)
+            or wheel["identification_revision"]["model_version"] != "2.1.0"
+            or wheel["identification_revision"]["source_csv_sha256"] != spec["wheel_source"]["raw_sweep_sha256"]
+            or not all("moving_friction_positive_nm" in row for row in wheel["axes"].values())
+            or wheel["controller_velocity_p_nm_per_rad_s"] != .5 or wheel["software_torque_cap_nm"] != 4.5):
+        raise ValueError("V11 wheel fit differs from the CAD binding or the RMCS wheel control contract")
+    encoder = spec["dm_feedback"]
+    if (any(type(encoder[key]) is not int for key in ("position_bits", "velocity_bits"))
+            or encoder["position_bits"] != 16 or encoder["velocity_bits"] != 12
+            or not math.isclose(encoder["position_range_rad"], math.pi, rel_tol=0., abs_tol=1.e-12)
+            or encoder["velocity_range_rad_s"] != 45):
+        raise ValueError("V11 DM feedback encoding differs from the RMCS DM8009 decoder")
+    wheel_rpm_step = spec["wheel_feedback"]["motor_velocity_quantum_rpm"]
+    if wheel_rpm_step != 1:
+        raise ValueError("V11 C620 velocity feedback requires the one-RPM rotor grid")
+    return dict(leg, schema=V11_SCHEMA, contract_path=spec["contract_path"],
+                contract_file_sha256=spec["contract_file_sha256"], leg_plant=link,
+                wheel_response=wheel_cfg, dm_feedback=encoder,
+                wheel_speed_quantum_rad_s=wheel_rpm_step*math.tau/(60.*wheel["gear_ratio"]))
 
 
 def friction_keys(spec):
@@ -83,6 +116,10 @@ def sample_armature_scale(spec, count, amplitude, device):
     return 1.+amplitude*bound*torch.empty(count, 4, device=device).uniform_(-1., 1.)
 
 
+def quantize_uniform(value, quantum):
+    return torch.round(value/quantum)*quantum
+
+
 class LegFeedbackTiming:
     """Per-environment DM feedback and actuation timing on four leg axes.
 
@@ -105,6 +142,11 @@ class LegFeedbackTiming:
         self.observation_ticks = (self.age_ms*1e-3/physics_dt).clamp(0., 1.)
         self.actuation_ticks = (self.act_ms*1e-3/physics_dt).clamp(0., 1.)
         self.quantum = float(p["velocity_quantum_rad_s"])
+        self.position_quantum = self.velocity_limit = None
+        if (encoder := spec.get("dm_feedback")) is not None:
+            self.position_quantum = 2.*encoder["position_range_rad"]/((1 << encoder["position_bits"])-1)
+            self.velocity_limit = float(encoder["velocity_range_rad_s"])
+            self.quantum = 2.*self.velocity_limit/((1 << encoder["velocity_bits"])-1)
         self.filtered = torch.zeros(count, 4, device=device)
         self.history_q = torch.zeros(3, count, 4, device=device)  # index 0 newest
         self.history_v = torch.zeros_like(self.history_q)
@@ -117,7 +159,15 @@ class LegFeedbackTiming:
         self.pending[env_ids] = True
 
     def quantize(self, value):
-        return torch.round(value/self.quantum)*self.quantum
+        if self.velocity_limit is not None:
+            limit = self.velocity_limit
+            return torch.round((value.clamp(-limit, limit)+limit)/self.quantum)*self.quantum-limit
+        return quantize_uniform(value, self.quantum)
+
+    def quantize_position(self, value):
+        if self.position_quantum is None:
+            return value
+        return quantize_uniform(value, self.position_quantum)
 
     @staticmethod
     def interpolate(history, ticks):
@@ -138,6 +188,7 @@ class LegFeedbackTiming:
 
     def update(self, q, dq):
         """True leg state -> (q_meas, dq_meas) used by the PD."""
+        q = self.quantize_position(q)
         self._seed(q, dq)
         self.filtered += self.alpha*(dq-self.filtered)
         self.history_q = torch.cat((q[None], self.history_q[:-1]))
@@ -152,6 +203,12 @@ class LegFeedbackTiming:
         value = self.quantize((1.-w)*peek+w*self.history_v[0])
         return torch.where(self.pending[:, None], self.quantize(dq), value)
 
+    def observe_position(self, q):
+        """Unwrapped encoder position at the policy boundary with feedback age only."""
+        current = self.quantize_position(q)
+        sample = self.quantize_position(torch.lerp(current, self.history_q[0], self.observation_ticks))
+        return torch.where(self.pending[:, None], current, sample)
+
     def actuate(self, torque):
         b = self.actuation_ticks
         applied = (1.-b)*torque+b*self.previous_torque
@@ -160,6 +217,9 @@ class LegFeedbackTiming:
 
     def summary(self):
         stats = lambda x: [float(x.min()), float(x.mean()), float(x.max())]
-        return dict(velocity_filter_tau_ms=stats(self.tau_ms), feedback_age_ms=stats(self.age_ms),
-                    actuation_delay_ms=stats(self.act_ms), feedback_delay_ticks=stats(self.feedback_ticks),
-                    actuation_delay_ticks=stats(self.actuation_ticks), velocity_quantum_rad_s=self.quantum)
+        result = dict(velocity_filter_tau_ms=stats(self.tau_ms), feedback_age_ms=stats(self.age_ms),
+                      actuation_delay_ms=stats(self.act_ms), feedback_delay_ticks=stats(self.feedback_ticks),
+                      actuation_delay_ticks=stats(self.actuation_ticks), velocity_quantum_rad_s=self.quantum)
+        if self.position_quantum is not None:
+            result.update(position_quantum_rad=self.position_quantum, velocity_full_scale_rad_s=self.velocity_limit)
+        return result

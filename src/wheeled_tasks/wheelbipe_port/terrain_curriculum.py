@@ -42,6 +42,20 @@ def validate_terrain(spec):
                 or not 0 <= u["start_"+unit] <= u["final_"+unit] <= ceiling
                 or cfg["episode_seconds"] <= 0):
             raise ValueError("Invalid V9 "+name+" curriculum")
+    from .terrain_objectives import STEP_DOWN_SUPPORT_TERMS
+    down = spec["step_down"]
+    support = down.get("support_recovery")
+    weights = spec["terrain_reward_weights"]
+    if support is not None:
+        positive_fields = ("leg_reach_margin_m", "reach_limit_descent_s", "dual_support_hold_s", "return_s",
+                           "height_error_scale_m", "leg_reach_error_scale_m", "vertical_speed_error_scale_m_s")
+        if (not isinstance(support, dict)
+                or any(type(support.get(key)) not in (int, float) or support[key] <= 0. for key in positive_fields)
+                or support["dual_support_hold_s"]+support["return_s"] > down["window_after_landing_s"]
+                or any(type(weights.get(key)) not in (int, float) or weights[key] >= 0. for key in STEP_DOWN_SUPPORT_TERMS)):
+            raise ValueError("Invalid step-down support and recovery settings")
+    elif any(key in weights for key in STEP_DOWN_SUPPORT_TERMS):
+        raise ValueError("Step-down support weights require support and recovery settings")
     for name in ("slope", "balls"):
         f = spec[name]["mode_fractions"]
         if any(v < 0. for v in f.values()) or abs(sum(f.values())-1.) > 1e-9:

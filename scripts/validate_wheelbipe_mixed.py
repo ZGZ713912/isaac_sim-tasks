@@ -26,7 +26,7 @@ def main():
     p.add_argument("--motion-update-offset", type=int, default=0)
     p.add_argument("--randomization-profile", default="nominal")
     p.add_argument("--randomization-strength", type=float, default=0.)
-    p.add_argument("--training-profile", choices=("foundation-jump-v1", "foundation-jump-v2","foundation-jump-v3","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10"), default="foundation-jump-v1")
+    p.add_argument("--training-profile", choices=("foundation-jump-v1", "foundation-jump-v2","foundation-jump-v3","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11"), default="foundation-jump-v1")
     p.add_argument("--leg-kp",type=float,default=None)
     p.add_argument("--leg-kd",type=float,default=None)
     p.add_argument("--solver-type",choices=("tgs","pgs"),default=None)
@@ -260,6 +260,11 @@ def main():
                         if tag.endswith("/samples") or tag.endswith("/reward_rms"):
                             writer.add_scalar("Probe/"+tag, value, (step+1)//24)
                     rollout_rewards.clear()
+                if (step+1) % 24 == 0 or step+1 == a.steps:
+                    for objective in (env.oscillation, env.cornering):
+                        if objective is not None:
+                            for tag, value in objective.take_metrics().items():
+                                writer.add_scalar(tag, float(value), step+1)
                 if (step+1) % 100 == 0:
                     print(json.dumps(dict(step=step+1, events=event_counts)), flush=True)
         for name, row in sums.items():

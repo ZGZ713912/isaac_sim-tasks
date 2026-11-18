@@ -15,7 +15,7 @@ def wilson_lower(successes, count):
     return (p+z*z/(2*count)-z*math.sqrt(p*(1-p)/count+z*z/(4*count*count)))/(1+z*z/count)
 
 
-def scenario_grid(suite, *, update=20000):
+def scenario_grid(suite, *, update=20000, tasks=None):
     cells = []
     def add(kind,task,**kw):
         cells.append(dict(kind=kind,task=task,**kw))
@@ -41,6 +41,10 @@ def scenario_grid(suite, *, update=20000):
         for height,speed in itertools.product((.23,.305,.42),(0.,-.05,.05,-.1,.1,-.25,.25,-.5,.5,-1.,1.,-2.7,2.7)):
             task = "forward" if speed > 0. else "reverse" if speed < 0. else "stand"
             add(task,task,command=[speed,0.,0.],height=height,motion_probe=True)
+    elif suite == "arc":
+        for speed,height,sx,sz in itertools.product((1.5,2.7),(.305,.42),(1,-1),(1,-1)):
+            task = "forward" if sx > 0 else "reverse"
+            add("arc", task, command=[sx*speed,0.,sz*2.5/speed], height=height, entry_s=2., exit_s=8.)
     elif suite == "regression":
         for kind,task,cmd in (("stand","stand",[0,0,0]),("forward","forward",[1,0,0]),
                 ("reverse","reverse",[-1,0,0]),("spin","spin",[0,0,100*math.pi/30]),("jump","jump",None)):
@@ -59,6 +63,8 @@ def scenario_grid(suite, *, update=20000):
             add("balls","balls",friction=.35,mode="spin100",coverage=.3,height=.305)
     else:
         raise ValueError("Unknown V9 evaluation suite: "+suite)
+    if tasks is not None:
+        cells = [cell for cell in cells if cell["task"] in tasks]
     for index,cell in enumerate(cells):
         cell["name"] = cell["kind"]+"_"+"_".join(f"{k}={v}" for k,v in cell.items() if k not in ("kind","task","name"))
         cell["cell_index"] = index
@@ -77,6 +83,9 @@ def scenario_override(spec, cell, target_envs):
     evaluation = dict(target=task,duration_s=duration,cell=cell,
         start_s=1.5 if cell["kind"] == "slope_spin" else .3,
         end_s=6.5 if cell["kind"] == "slope_spin" else duration)
+    if cell["kind"] == "arc":
+        evaluation.update(duration_s=10., start_s=cell["entry_s"]+.6, end_s=cell["exit_s"],
+            cell=dict(cell, tolerances=spec["cornering"]["evaluation"]))
     if task == "balls" and cell["mode"].startswith("spin"):
         evaluation.update(start_s=1.,end_s=6.)
     patch["evaluation"] = evaluation
@@ -141,6 +150,11 @@ class ScenarioRecorder:
         self.values["speed_ratio_min"] = torch.ones(n,device=d)
         self.values["tail_rpm_min"] = torch.full((n,),float("inf"),device=d)
         self.episodes = []
+        self.oscillation = getattr(env, "oscillation", None)
+        self.oscillation_sums = (torch.zeros_like(self.oscillation.interval_sums)
+                                 if self.oscillation is not None else None)
+        self.corner_sums = (torch.zeros_like(env.cornering.interval_sums)
+                            if self.cfg["cell"]["kind"] == "arc" else None)
 
     def observe(self, terminated, timeout):
         e,c,v = self.env,self.cfg,self.values
@@ -148,6 +162,12 @@ class ScenarioRecorder:
         age = e._mixed_age()
         xy = e.robot.data.root_pos_w[:,:2]-e.terrain.env_origins[:,:2]
         active = self.mask & (age >= c["start_s"]) & (age <= c["end_s"])
+        if self.oscillation_sums is not None:
+            valid = active & ~e._numerical_safety_reset_buf
+            self.oscillation_sums += torch.where(valid[:, None], self.oscillation.interval_sums, 0.)
+        if self.corner_sums is not None:
+            valid = active & ~e._numerical_safety_reset_buf
+            self.corner_sums += torch.where(valid[:, None], e.cornering.interval_sums, 0.)
         first = active & ~self.valid
         self.anchor[first] = xy[first]; self.valid |= active
         r,p = roll_pitch(e)
@@ -214,12 +234,20 @@ class ScenarioRecorder:
                     landing_force_peak_bw=float(o.step_down.force_peak[i]/o.step_down.weight[i]),
                     slope_jump_tilt_max_deg=float(o.slope_jump_tilt[i]),landing_offset_m=float(o.slope_jump_offset[i]))
                 row["post_landing_window_complete"] = bool(o.slope_landed[i] and age[i] >= o.slope_land_time[i]+1.)
+            if self.oscillation_sums is not None:
+                row["oscillation_sums"] = self.oscillation_sums[i].tolist()
+            if self.corner_sums is not None:
+                row["cornering_sums"] = self.corner_sums[i].tolist()
             self.episodes.append(row)
         if done.any():
             for key,value in v.items():
                 value[done] = float("inf") if key == "tail_rpm_min" else (1. if key == "speed_ratio_min" else 0.)
             self.valid[done] = self.tail_valid[done] = False
             self.slide_seen[done] = False
+            if self.oscillation_sums is not None:
+                self.oscillation_sums[done] = 0.
+            if self.corner_sums is not None:
+                self.corner_sums[done] = 0.
 
     def summary(self):
         cell = self.cfg["cell"]
@@ -248,6 +276,33 @@ class ScenarioRecorder:
         for key in ("window_tilt_max_deg","window_speed_ratio_min","landing_force_peak_bw","slope_jump_tilt_max_deg","landing_offset_m","post_landing_slide_m"):
             values = [r[key] for r in rows if key in r]
             metrics[key] = (min(values) if key == "window_speed_ratio_min" else max(values)) if values else None
+        if self.oscillation_sums is not None:
+            from .oscillation import STAT_NAMES, oscillation_statistics
+            sums = torch.tensor([row["oscillation_sums"] for row in rows], dtype=torch.float64)
+            sums = sums.reshape(-1, len(STAT_NAMES)).sum(0)
+            oscillation = {name: float(value) for name, value in oscillation_statistics(sums).items()}
+            physical = oscillation["eligible_physics_samples"]
+            updates = oscillation["eligible_policy_updates"]
+            for name, value in oscillation.items():
+                if name.startswith("eligible_"):
+                    metrics["oscillation_"+name] = int(value)
+                else:
+                    count_for_metric = updates if name in ("large_wheel_step_fraction",
+                                                           "new_target_saturation_fraction") else physical
+                    metrics["oscillation_"+name] = value if count_for_metric else None
+        if self.corner_sums is not None:
+            from .cornering import PHYSICS_STATS, STAT_NAMES, cornering_statistics
+            sums = torch.tensor([row["cornering_sums"] for row in rows], dtype=torch.float64)
+            corner = cornering_statistics(sums.reshape(-1, len(STAT_NAMES)).sum(0))
+            for name, value in corner.items():
+                samples = corner["physics_samples" if name in PHYSICS_STATS else "policy_samples"]
+                metrics["cornering_"+name] = int(value) if name.endswith("samples") else (
+                    float(value) if samples else None)
+            yaw = metrics["cornering_yaw_actual_rad_s"]
+            metrics["curve_radius_proxy_m"] = (
+                abs(metrics["speed_actual_mean_m_s"]/yaw) if yaw is not None and abs(yaw) > 1.e-6 else None)
+            if not corner["policy_samples"] or not corner["physics_samples"]:
+                missing.append("cornering policy and wheel-load samples")
         success = sum(self.passed_episode(cell,r) for r in rows)
         metrics["success_fraction"] = success/count if count else None
         metrics["wilson_95_lower"] = wilson_lower(success,count)
@@ -273,6 +328,14 @@ class ScenarioRecorder:
             return False
         tilt = max(r["max_roll_deg"],r["max_pitch_deg"])
         kind = cell["kind"]
+        if kind == "arc":
+            from .cornering import cornering_statistics
+            m = cornering_statistics(torch.tensor(r["cornering_sums"], dtype=torch.float64))
+            c = cell["tolerances"]
+            return bool(m["policy_samples"] and m["physics_samples"]
+                and m["vx_error_m_s"] <= c["vx_mae_m_s"] and m["yaw_error_rad_s"] <= c["yaw_mae_rad_s"]
+                and m["reach_error_m"] <= c["reach_mae_m"]
+                and m["reach_delta_m"]*m["reach_target_delta_m"] > 0.)
         if kind == "step_down":
             return r.get("step_down_success",False) and r["window_tilt_max_deg"] <= 8 and r["window_speed_ratio_min"] >= .7 and r["landing_force_peak_bw"] <= 3.5
         if kind == "bump":

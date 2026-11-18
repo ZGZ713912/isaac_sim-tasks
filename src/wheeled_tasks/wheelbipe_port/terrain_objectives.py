@@ -10,6 +10,9 @@ import math
 import torch
 
 
+STEP_DOWN_SUPPORT_TERMS = ("step_down_body_height", "step_down_leg_reach", "step_down_vertical_speed")
+
+
 def roll_pitch_deg(gravity):
     return (torch.rad2deg(torch.atan2(gravity[:, 1], -gravity[:, 2])),
             torch.rad2deg(torch.atan2(-gravity[:, 0], -gravity[:, 2])))
@@ -96,8 +99,9 @@ class PositionHold:
 
 class StepDownObserver:
     EVENTS = ("success_event", "stumble_event", "timeout_event")
+    CONTACT_HEIGHT_TOLERANCE_M = .025
 
-    def __init__(self, schedule, dt, mass):
+    def __init__(self, schedule, dt, mass, *, max_leg_reach=None):
         self.s, self.dt, self.cfg, self.weight = schedule, dt, schedule.spec["step_down"], mass*9.81
         z = schedule.height
         for name in ("land_time", "max_tilt_w", "stable_time", "force_peak_interval", "force_peak"):
@@ -105,24 +109,60 @@ class StepDownObserver:
         self.min_ratio_w = torch.ones_like(z)
         for name in ("seen_top", "edge_left", "landed", "stumble", "success", "timeout", "window", "interval_window", *self.EVENTS):
             setattr(self, name, torch.zeros_like(z, dtype=torch.bool))
+        self.support_cfg = self.cfg.get("support_recovery")
+        if self.support_cfg is not None:
+            if max_leg_reach is None:
+                raise ValueError("Step-down support requires the CAD leg reach limits")
+            limit = torch.as_tensor(max_leg_reach, device=z.device, dtype=z.dtype)
+            self.reach_limit = limit-self.support_cfg["leg_reach_margin_m"]
+            if limit.shape != (2,) or not (self.reach_limit.isfinite() & (self.reach_limit > 0.)).all():
+                raise ValueError("Step-down support requires two positive leg reach limits after margin")
+            self.wheel_radius = schedule.spec["jump"]["wheel_radius_m"]
+            self.height_limit = self.reach_limit.amin()+self.wheel_radius
+            self.top_height = torch.zeros_like(z)
+            self.edge_time = torch.zeros_like(z)
+            self.wheel_departed = z.new_zeros((len(z), 2), dtype=torch.bool)
+            self.lower_contact = torch.zeros_like(self.wheel_departed)
+            self.support_cost = z.new_zeros((len(z), len(STEP_DOWN_SUPPORT_TERMS)))
 
     def reset(self, ids):
         for name, value in vars(self).items():
-            if isinstance(value, torch.Tensor) and name != "weight":
+            if isinstance(value, torch.Tensor) and name not in ("weight", "reach_limit", "height_limit"):
                 value[ids] = 1. if name == "min_ratio_w" else 0.
 
     def begin_interval(self):
         for name in (*self.EVENTS, "force_peak_interval", "interval_window"):
             getattr(self, name).zero_()
+        if self.support_cfg is not None:
+            self.support_cost.zero_()
 
-    def observe(self, age, xy, bottom, support, force_z, height, vz, roll, pitch, speed, cmd, nonwheel):
+    def observe(self, age, xy, bottom, support, force_z, height, vz, roll, pitch, speed, cmd, nonwheel,
+                *, leg_reach=None):
         c = self.cfg
         lane = self.s.mask("step_down") & self.s.terrain.active
-        touching = (force_z > self.s.spec["jump"]["force_threshold_n"]) & ((bottom-support).abs() < .025)
-        self.seen_top |= lane & (support > 0.).all(-1) & touching.all(-1)
-        left = self.seen_top & ((xy[..., 0] > c["box_length_m"]).any(-1))
+        loaded = force_z > self.s.spec["jump"]["force_threshold_n"]
+        touching = loaded & ((bottom-support).abs() < self.CONTACT_HEIGHT_TOLERANCE_M)
+        on_top = lane & (support > 0.).all(-1) & touching.all(-1)
+        self.seen_top |= on_top
+        past_edge = xy[..., 0] > c["box_length_m"]
+        low_contact = (support == 0.) & touching
+        if self.support_cfg is None:
+            left = self.seen_top & past_edge.any(-1)
+        else:
+            upper = self.s.terrain.terrain_height
+            nominal = self.s.height+upper
+            tolerance = c["calm"]["height_error_m"]
+            self.top_height = torch.where(on_top & ~self.edge_left,
+                height.clamp(nominal-tolerance, nominal+tolerance), self.top_height)
+            # A wheel centre can pass the lip while its cylinder still carries load on the corner.
+            upper_contact = loaded & ((bottom-upper[:, None]).abs() < self.CONTACT_HEIGHT_TOLERANCE_M)
+            self.wheel_departed |= (lane & self.seen_top & ~self.landed)[:, None] & past_edge & ~upper_contact
+            left = self.wheel_departed.any(-1)
+            self.edge_time = torch.where(left & ~self.edge_left, age, self.edge_time)
+            low_contact &= self.wheel_departed & past_edge
+            self.lower_contact.copy_(low_contact)
         self.edge_left |= left & lane
-        landed = self.edge_left & ~self.landed & (support == 0.).all(-1) & touching.all(-1)
+        landed = self.edge_left & ~self.landed & low_contact.all(-1)
         self.land_time = torch.where(landed, age, self.land_time)
         self.landed |= landed
         self.window = lane & self.edge_left & (~self.landed | (age <= self.land_time+c["window_after_landing_s"]))
@@ -154,16 +194,51 @@ class StepDownObserver:
         timeout = lane & (age >= c["outcome_seconds"]) & ~self.success
         self.timeout_event |= timeout & ~self.timeout
         self.timeout |= timeout
+        if self.support_cfg is not None:
+            if leg_reach is None:
+                raise ValueError("Step-down support requires measured chassis-frame wheel reach")
+            self._observe_support(age, height, vz, bottom, leg_reach, past_edge)
+
+    def _observe_support(self, age, height, vz, bottom, leg_reach, past_edge):
+        c = self.support_cfg
+        hold_height = self.top_height.minimum(self.height_limit)
+        start = torch.where(self.landed, hold_height, self.top_height)
+        end = torch.where(self.landed, self.s.height, hold_height)
+        elapsed = torch.where(self.landed, age-self.land_time-c["dual_support_hold_s"], age-self.edge_time)
+        duration = torch.where(self.landed, c["return_s"], c["reach_limit_descent_s"])
+        progress = (elapsed/duration).clamp(0., 1.)
+        delta = end-start
+        target = start+delta*progress.square()*(3.-2.*progress)
+        target_vz = delta*6.*progress*(1.-progress)/duration
+
+        # Use chassis-frame downward axle reach so rolling the chassis cannot
+        # substitute for extension. Account for floor clearance still required
+        # when the interpolated world height temporarily exceeds full reach.
+        reach_needed = target[:, None]-self.wheel_radius
+        reach_target = reach_needed.clamp_min(0.).minimum(self.reach_limit)
+        unavoidable_gap = (reach_needed-self.reach_limit).clamp_min(0.)
+        floor_gap = (bottom-unavoidable_gap-self.s.spec["jump"]["landing_clearance_m"]).clamp_min(0.)
+        leg_error = (leg_reach-reach_target).abs().maximum(floor_gap)
+        track_leg = self.wheel_departed & past_edge
+
+        height_cost = (1.+((height-target)/c["height_error_scale_m"]).square()).sqrt()-1.
+        leg_cost = (1.+(leg_error/c["leg_reach_error_scale_m"]).square()).sqrt()-1.
+        velocity_cost = (1.+((vz-target_vz)/c["vertical_speed_error_scale_m_s"]).square()).sqrt()-1.
+        costs = torch.stack((height_cost, (leg_cost*track_leg).mean(-1), velocity_cost), dim=-1)
+        self.support_cost += costs*(self.window & ~self.timeout)[:, None]*self.dt
 
     def reward_terms(self, roll, pitch, speed, cmd, com_vz, policy_dt):
         win, c = self.interval_window, self.cfg
         approach = self.s.mask("step_down") & self.s.terrain.active & ~self.edge_left
         b = c["event_bonuses"]
-        return dict(step_down_level=win*(deadband_square(roll, 3., 3., 25.)+deadband_square(pitch, 3., 3., 25.)),
+        terms = dict(step_down_level=win*(deadband_square(roll, 3., 3., 25.)+deadband_square(pitch, 3., 3., 25.)),
             step_down_speed=win*torch.exp(-((speed-cmd)/.3).square()),
             step_down_impact=-self.s.spec["jump"]["dense_scale"]*((self.force_peak_interval/self.weight-2.5)/2).clamp(0., 5.),
             step_down_events=(b["success"]*self.success_event+b["stumble"]*self.stumble_event+b["timeout"]*self.timeout_event)/policy_dt,
             step_down_hop=approach*(com_vz-c["hop_vz_threshold_m_s"]).clamp_min(0.).square())
+        if self.support_cfg is not None:
+            terms.update(zip(STEP_DOWN_SUPPORT_TERMS, (self.support_cost/policy_dt).unbind(1)))
+        return terms
 
 
 class BumpObserver:
@@ -271,10 +346,10 @@ class BallsObserver:
 
 class TerrainObjectives:
     """Physical measurements, never passed back to the command scheduler."""
-    def __init__(self, schedule, dt, mass):
+    def __init__(self, schedule, dt, mass, *, max_leg_reach=None):
         self.s, self.dt = schedule, dt
         self.hold = PositionHold(schedule)
-        self.step_down = StepDownObserver(schedule, dt, mass)
+        self.step_down = StepDownObserver(schedule, dt, mass, max_leg_reach=max_leg_reach)
         self.bump = BumpObserver(schedule, dt)
         self.balls = BallsObserver(schedule)
         z = schedule.height
@@ -311,7 +386,7 @@ class TerrainObjectives:
         self.slope_requested = request
 
     def observe(self, age, root_xy, wheel_xy, bottom, support, force_z, height, velocity_z,
-                gravity, speed, cmd, nonwheel, com_vz, slip, jump_observer):
+                gravity, speed, cmd, nonwheel, com_vz, slip, jump_observer, *, leg_reach=None):
         from .terrain_curriculum import SPIN,JUMP
         s,t = self.s,self.s.terrain
         self.roll,self.pitch = roll_pitch_deg(gravity)
@@ -352,7 +427,8 @@ class TerrainObjectives:
         self.slope_event += passed*c["bonus"]
         self.spin_success |= passed
         self.spin_finished |= end
-        self.step_down.observe(age,wheel_xy,bottom,support,force_z,height,velocity_z,self.roll,self.pitch,speed,cmd,nonwheel)
+        self.step_down.observe(age,wheel_xy,bottom,support,force_z,height,velocity_z,self.roll,self.pitch,speed,cmd,nonwheel,
+                               leg_reach=leg_reach)
         self.bump.observe(age,wheel_xy,self.roll,self.pitch,speed,cmd,
                           height-s.height,nonwheel)
         hold_radius = torch.where(self.hold.valid,(root_xy-self.hold.anchor).norm(dim=-1),0.)

@@ -14,6 +14,7 @@ import torch
 TASKS = ("stand", "forward", "reverse", "height", "turn", "dash", "spin", "jump", "airborne")
 PLATFORM_TASKS = TASKS + ("platform",)
 TERRAIN_TASKS = PLATFORM_TASKS + ("slope", "step_down", "bump", "balls")
+TERRAIN_WITHOUT_PLATFORM_TASKS = TASKS + ("slope", "step_down", "bump", "balls")
 REWARD_NAMES = ("jump_height", "jump_push_velocity", "jump_air_placement", "jump_impact", "jump_events")
 PLATFORM_REWARD_NAMES = ("platform_clearance", "platform_events", "platform_impact")
 # Platform episode modes: locked lanes run a flat moving jump far from their box.
@@ -23,15 +24,17 @@ FLAT, OVER, DRIVE_OFF = 0, 1, 2
 def tasks_for(spec):
     """Contracts without an explicit list keep the historical nine-task order."""
     names = tuple(spec.get("tasks", TASKS))
-    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS):
+    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS):
         raise ValueError("Unsupported mixed task list")
     return names
 
 
 def reward_names(spec):
     sequence = ("jump_release_energy", "jump_clearance") if spec["jump"].get("reward_version", 1) >= 5 else ()
+    oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
+    cornering = tuple(spec.get("cornering", {}).get("reward_weights", {}))
     return (REWARD_NAMES+sequence+(PLATFORM_REWARD_NAMES if "platform" in tasks_for(spec) else ())
-        +tuple(spec.get("terrain_reward_weights", {}))+tuple(spec.get("motion_reward_weights", {})))
+        +tuple(spec.get("terrain_reward_weights", {}))+tuple(spec.get("motion_reward_weights", {}))+oscillation+cornering)
 
 
 def _validate_extensions(spec):
@@ -110,6 +113,12 @@ def validate(spec):
     if "motion" in spec:
         from .motion import validate_motion
         validate_motion(spec)
+    if "oscillation" in spec:
+        from .oscillation import validate_oscillation
+        validate_oscillation(spec["oscillation"])
+    if "cornering" in spec:
+        from .cornering import validate_cornering
+        validate_cornering(spec)
     return spec
 
 
@@ -342,6 +351,8 @@ class TaskSchedule:
     def support_height(self, xy):
         """Ground height under env-local points (..., 2); reward/acceptance only."""
         if not self.has_platform:
+            if self.terrain is not None:
+                return self.terrain.support_height(xy)
             return torch.zeros(xy.shape[:-1], device=xy.device)
         p = self.spec["platform"]
         near = p["near_edge_x_m"]
@@ -395,11 +406,26 @@ class TaskSchedule:
                 # acceleration stays below the configured wheel-slip margin.
                 lanes = (r == index("forward")) | (r == index("reverse")) | dash
                 vx = cmd[:, 0].abs()
-                limit = torch.minimum(torch.full_like(vx, yawmax), arc["max_centripetal_m_s2"]/vx.clamp_min(1e-3))
-                pick = (lanes & (self.random(n) < arc["probability"]) & (vx >= arc["min_speed_m_s"])
+                cap = arc["max_centripetal_m_s2"]
+                limit = torch.minimum(torch.full_like(vx, yawmax), cap/vx.clamp_min(1e-3))
+                turn_draw = self.random(n)
+                pick = (lanes & (turn_draw < arc["probability"]) & (vx >= arc["min_speed_m_s"])
                         & (limit > arc["min_yaw_rad_s"]))
                 yaw_sign = torch.where(self.random(n) < .5, 1., -1.)
-                yaw = yaw_sign*(arc["min_yaw_rad_s"]+(limit-arc["min_yaw_rad_s"]).clamp_min(0.)*self.random(n))
+                yaw_draw = self.random(n)
+                yaw_low = arc["min_yaw_rad_s"]
+                yaw = yaw_sign*(yaw_low+(limit-yaw_low).clamp_min(0.)*yaw_draw)
+                fast = arc.get("fast")
+                if fast is not None and vmax >= fast["minimum_phase_vx_m_s"]:
+                    p = arc["probability"]*fast["conditional_probability"]
+                    fraction = fast["speed_fraction_min"]
+                    fast_vx = vmax*(fraction+(1.-fraction)*(turn_draw/p).clamp_max(1.))
+                    fast_limit = torch.minimum(torch.full_like(vx, yawmax), cap/fast_vx)
+                    fast_pick = pick & ~low & (turn_draw < p) & (fast_limit > yaw_low)
+                    lateral = fast["lateral_fraction_min"]
+                    fast_yaw = yaw_sign*(yaw_low+(fast_limit-yaw_low)*(lateral+(1.-lateral)*yaw_draw))
+                    cmd[:, 0] = torch.where(fast_pick, cmd[:, 0].sign()*fast_vx, cmd[:, 0])
+                    yaw = torch.where(fast_pick, fast_yaw, yaw)
                 cmd[:, 2] = torch.where(pick, yaw, cmd[:, 2])
             self.commands[ids] = cmd
             hlow, hhigh = phase["height_range_m"]
@@ -451,6 +477,9 @@ class TaskSchedule:
             if cell.get("mode") == "brake":
                 self.commands[selected] = 0.
                 self.commands[selected,0] = torch.where(age[selected] < 2.5,.6,0.)
+            if cell.get("kind") == "arc":
+                turning = (age[selected] >= cell["entry_s"]) & (age[selected] < cell["exit_s"])
+                self.commands[selected, 2] = torch.where(turning, self.commands[selected, 2], 0.)
         hlow, hhigh = phase["height_range_m"]
         wave = (hlow+hhigh)/2+(hhigh-hlow)/2*torch.sin(
             2*math.pi*self.spec["sampling"]["height_wave_hz"]*age+self.wave_phase)

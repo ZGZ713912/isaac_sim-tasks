@@ -19,8 +19,9 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v7": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v7.json"),
                  "foundation-jump-v8": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v8.json"),
                  "foundation-jump-v9": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v9.json"),
-                 "foundation-jump-v10": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v10.json")}
-SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10")
+                 "foundation-jump-v10": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v10.json"),
+                 "foundation-jump-v11": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v11.json")}
+SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11")
 
 
 def solver_settings(spec, *, solver_type=None, position_iterations=None, velocity_iterations=None,
@@ -43,7 +44,7 @@ def specification(name="foundation-v1", course_updates=None):
     if course_updates is None:
         return spec
     if name not in SCALABLE or type(course_updates) is not int or course_updates <= 0:
-        raise ValueError("Course scaling requires foundation-jump-v4..v10 and a positive update budget")
+        raise ValueError("Course scaling requires foundation-jump-v4..v11 and a positive update budget")
     original = spec["total_updates"]
     scale = lambda update: round(update*course_updates/original)
     for row in spec["phases"]:
@@ -153,6 +154,10 @@ def configure_profile(cfg, name, *, course_updates=None):
     if "real2sim" in spec:
         from .real2sim import load
         cfg.port_real2sim = load(spec["real2sim"])
+    if name == "foundation-jump-v11":
+        from .real2sim import V11_SCHEMA
+        if (cfg.port_real2sim or {}).get("schema") != V11_SCHEMA:
+            raise ValueError("V11 requires the complete V11 real2sim calibration contract")
     cfg.port_ppo_overrides = dict(spec.get("ppo_overrides", {}))
     if set(cfg.port_ppo_overrides) - {"init_noise_std"}:
         raise ValueError("Only the declared PPO init_noise_std override is supported")
@@ -190,6 +195,8 @@ def configure_profile(cfg, name, *, course_updates=None):
         cfg.port_mixed_spec = spec
         cfg.rewards.update({key: 1. for key in reward_names(spec)})
         cfg.rewards.update(spec.get("terrain_reward_weights", {}))
+        cfg.rewards.update(spec.get("oscillation", {}).get("reward_weights", {}))
+        cfg.rewards.update(spec.get("cornering", {}).get("reward_weights", {}))
         if "motion" in spec:
             from .motion import observation_contract
             cfg.port_motion = deepcopy(spec["motion"])

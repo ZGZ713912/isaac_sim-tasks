@@ -109,7 +109,7 @@ class TerrainEnvironmentMixin:
         return ((data.body_com_pos_w[...,2]*weights).sum(-1)-self.terrain.env_origins[:,2],
                 (data.body_com_lin_vel_w[...,2]*weights).sum(-1))
 
-    def _observe_v9_terrain(self, age, xy, bottom, support, force_z, height, nonwheel):
+    def _observe_v9_terrain(self, age, xy, bottom, support, force_z, height, nonwheel, *, leg_reach):
         data = self.robot.data
         heading = quat_apply(data.root_quat_w,data.root_quat_w.new_tensor([1.,0.,0.]).expand(self.num_envs,-1))[:,:2]
         heading = heading/heading.norm(dim=-1,keepdim=True).clamp_min(1e-6)
@@ -124,14 +124,15 @@ class TerrainEnvironmentMixin:
         root_xy = data.root_pos_w[:,:2]-self.terrain.env_origins[:,:2]
         self.terrain_objectives.observe(age,root_xy,xy,bottom,support,force_z,height,
             data.root_lin_vel_w[:,2],data.projected_gravity_b,speed,self.command[:,0],nonwheel,
-            com_vz,slip,self.jump_observer)
+            com_vz,slip,self.jump_observer,leg_reach=leg_reach)
 
     def _log_v9_terrain(self, logs):
         from .terrain_curriculum import STAND,SPIN,DRIVE,JUMP
         s,t,o = self.task_schedule,self.task_schedule.terrain,self.terrain_objectives
         from .diagnostics import level_statistics
         difficulty = torch.where(s.mask("jump"),s.apex,0.)
-        difficulty = torch.where(s.mask("platform"),s.rise,difficulty)
+        if s.has_platform:
+            difficulty = torch.where(s.mask("platform"),s.rise,difficulty)
         difficulty = torch.where(s.mask("slope"),torch.rad2deg(t.slope_angle)*t.active,difficulty)
         difficulty = torch.where(s.mask("step_down") | s.mask("bump"),t.terrain_height*t.active,difficulty)
         difficulty = torch.where(s.mask("balls"),t.coverage,difficulty)
@@ -164,6 +165,12 @@ class TerrainEnvironmentMixin:
         logs["Mixed/step_down/landing_force_peak_bw"] = (down.force_peak[mask]/down.weight[mask]).mean()
         logs["Mixed/step_down/window_tilt_max_deg_mean"] = down.max_tilt_w[mask].mean()
         logs["Mixed/step_down/speed_ratio_min_mean"] = down.min_ratio_w[mask].mean()
+        if down.support_cfg is not None:
+            window = down.window & ~down.timeout
+            logs["Mixed/step_down/transfer_envs"] = (window & ~down.landed).sum().float()
+            logs["Mixed/step_down/post_landing_envs"] = (window & down.landed).sum().float()
+            logs["Mixed/step_down/lower_support_wheels_mean_count"] = (
+                (window[:, None] & down.lower_contact).sum()/window.sum().clamp_min(1))
         bump,mask = o.bump,s.mask("bump")
         logs["Mixed/bump/height_limit_m"] = scalar(limits["bump"])
         logs["Mixed/bump/strip_success_count_per_step"] = bump.success_count.sum()

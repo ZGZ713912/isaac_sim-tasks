@@ -25,6 +25,14 @@
 
 所有奖励都是每秒密度，由原 reward 入口乘一次 policy dt 和权重。事件先除以 policy dt。下台阶窗口抑制高度跟踪和竖直速度的旧项；坡面跳跃窗口使用专门水平项，避免叠加 slope_level。完成后的失败会撤销回合成功统计。完整验收使用合同参数及只读套件，不能用预检、reward 或训练完成代替行为验收。
 
+## V11 逐轮下阶支撑
+
+双轮在台面实测承重时记录车体世界高度，锚点限制在该台面目标高度的 ±4 cm 内。单轮越过远缘且失去上沿支撑后，开始考核该侧向下伸腿。先离边的一侧在低处支撑，另一侧等到自己离边才进入相同考核。离边期间追踪车体世界高度及其竖直速度，抑制下砸和向上弹跳。支撑高度超出 CAD 可达范围时，用 0.30 s 平滑过渡到可达高度。基于 40°–110° 机构查表、髋轴偏置与轮半径计算，并留 1 cm 行程余量，水平车体双轮在低处的目标上限约 42.7 cm。
+
+双轮都在低处承重后，车体保持相对下方地面的较高姿态 60 ms，随后用 0.40 s 将世界高度和双侧伸腿目标平滑回到下方地面的正常身高。下阶速度、水平姿态、冲击与成功判定继续参与训练。实际边缘、轮地接触、车体世界高度与各阶段参考仅用于奖励和诊断，actor、速度命令和控制接口沿用原合同。
+
+`step_down_body_height`、`step_down_leg_reach`、`step_down_vertical_speed` 分别以 4 cm、4 cm、0.35 m/s 归一化，使用 `sqrt(1 + error²) − 1`，其中 `error` 是归一化误差。逐轮采用车体坐标系的轮轴向下距离与超出可达限制的离地间隙，取误差较大者并按双轮均分权重。奖励在 200 Hz 物理步积分，按 50 Hz 策略步写入现有 RSL-RL event 的 `Mixed/reward/*_mean_per_step`（每策略步平均实付奖励）。`Mixed/step_down` 下的 `transfer_envs`、`post_landing_envs` 和 `lower_support_wheels_mean_count` 记录当前阶段环境数和窗口内平均承重轮数。
+
 使用 `scripts/train_wheelbipe_port.py --mode preflight --training-profile foundation-jump-v9 --iterations 20000 --num-envs 64 --physics-hz 200 --solver-type tgs --solver-position-iterations 64 --solver-velocity-iterations 0 --headless --output .codex/report/<run>/preflight` 检查原生接线。
 
 `--mode benchmark --iterations 50 --benchmark-course-update 20000` 从零构造诊断 PPO，并固定满难度课程时钟；`--benchmark-without-balls` 只允许此模式。比较相同机器、环境数的 V8、V9 无球和 V9 含球，使用 TensorBoard 的 `Perf/iteration_time_s` 后 30 更新均值。正式训练必须从已验证提交 `git archive` 冻结，scoped deployment manifest 小于 256 KB，然后用 `WheelbipeSession.create` 和 `trainctl wheelbipe` 管理。

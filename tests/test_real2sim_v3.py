@@ -105,6 +105,84 @@ def test_contract_pins_models_and_nominal_mapping():
     assert float(timing.alpha) == pytest.approx(1-math.exp(-5/4.5))
 
 
+def test_v11_profile_loads_all_identified_components():
+    from test_wheelbipe_foundation_profile import fake_cfg
+
+    cfg = fake_cfg()
+    configure_profile(cfg, "foundation-jump-v11")
+    spec = cfg.port_real2sim
+    assert spec["schema"] == real2sim.V11_SCHEMA
+    leg = real2sim.load(spec["leg_plant"]["contract_path"])
+    assert spec["leg_plant"]["contract_sha256"] == leg["contract_file_sha256"]
+    for key in ("leg_feedback", "leg_friction", "gas_spring_plant", "leg_armature"):
+        assert spec[key] == leg[key]
+    configure_profile(cfg, "foundation-jump-v10")
+    assert cfg.port_real2sim == leg
+
+
+@pytest.mark.parametrize("component", ["leg_plant", "wheel_response"])
+def test_v11_rejects_a_changed_calibration_binding(component, tmp_path):
+    declaration = json.loads((ROOT/specification("foundation-jump-v11")["real2sim"]).read_text())
+    field = "contract_sha256" if component == "leg_plant" else "model_sha256"
+    declaration[component][field] = "0"*64
+    changed = tmp_path/"changed.json"
+    changed.write_text(json.dumps(declaration))
+    with pytest.raises(ValueError, match="SHA differs|hash mismatch"):
+        real2sim.load(changed)
+
+
+def test_v11_wheel_response_is_directional_and_uses_200hz_delay_once():
+    from wheeled_tasks.chassis.identified_wheel_response_v210 import IdentifiedWheelResponseV210, WHEEL_NAMES
+
+    spec = real2sim.load(specification("foundation-jump-v11")["real2sim"])
+    wheels = IdentifiedWheelResponseV210(2, "cpu", .005, spec["wheel_response"], root=ROOT, dtype=torch.float64)
+    quantum = spec["wheel_speed_quantum_rad_s"]
+    assert quantum == pytest.approx(math.tau/(60*15.62))
+    speeds = wheels.inertia.new_tensor([-20.25, 100.75])*quantum
+    torch.testing.assert_close(real2sim.quantize_uniform(speeds, quantum),
+                               wheels.inertia.new_tensor([-20., 101.])*quantum)
+    command = torch.zeros(2, 6, dtype=torch.float64)
+    command[:, (2, 5)] = 1.
+    velocity = torch.zeros_like(command)
+    samples = torch.stack([wheels.apply_torque(command, velocity)[:, (2, 5)] for _ in range(3)])
+    torch.testing.assert_close(samples[:, 0], command.new_tensor([[0., 0.], [.9, .5], [1., 1.]]))
+
+    velocity[:, (2, 5)] = command.new_tensor([[6., 6.], [-6., -6.]])
+    wheels.apply_torque(command, velocity)
+    native = wheels.native_parameters()
+    for i, joint in enumerate(WHEEL_NAMES):
+        model = wheels.rows[i]
+        assert native["armature"][joint]+model["cad_inertia_kg_m2"] == pytest.approx(
+            (.004304949201946932, .004356882845371482)[i])
+        for lane, direction in enumerate(("positive", "negative")):
+            actual = native["dynamic_friction"][joint]+abs(float(wheels.passive_effort[lane, i]))
+            assert actual == pytest.approx(model[f"moving_friction_{direction}_nm"][2])
+
+
+def test_v11_dm_position_and_velocity_share_the_measured_feedback_model():
+    spec = real2sim.load(specification("foundation-jump-v11")["real2sim"])
+    timing = real2sim.LegFeedbackTiming(spec, 1, "cpu", .005, 0.)
+    assert timing.position_quantum == pytest.approx(2*math.pi/65535)
+    assert timing.quantum == pytest.approx(90/4095)
+    q0 = torch.tensor([[.1, -.2, 3.2, -3.3]])
+    observed_at_reset = timing.observe_position(q0)
+    torch.testing.assert_close(observed_at_reset, timing.quantize_position(q0))
+    assert observed_at_reset[0, 2] > math.pi and observed_at_reset[0, 3] < -math.pi
+    timing.update(q0, torch.zeros_like(q0))
+    q1 = q0 + .05
+    policy_position = timing.observe_position(q1)
+    current = timing.quantize_position(q1)
+    torch.testing.assert_close(policy_position,
+        timing.quantize_position(torch.lerp(current, observed_at_reset, .3)))
+    position_pd, _ = timing.update(q1, torch.zeros_like(q1))
+    torch.testing.assert_close(position_pd, torch.lerp(current, observed_at_reset, .8))
+    speeds = torch.tensor([[-48., -1.2, 1.2, 48.]])
+    quantized = timing.quantize(speeds)
+    assert quantized[0, (0, 3)].tolist() == pytest.approx([-45., 45.])
+    levels = (quantized+45.)/timing.quantum
+    torch.testing.assert_close(levels, levels.round())
+
+
 def test_random_lanes_stay_inside_measured_ranges():
     spec = real2sim.load()
     timing = real2sim.LegFeedbackTiming(spec, 4096, "cpu", .005, torch.ones(4096, 1))

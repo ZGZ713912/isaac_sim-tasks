@@ -16,6 +16,16 @@ from agent_tasks.direct.wheelbipe.wheelbipe_V14.env_cfg import (
 )
 
 
+def wheel_actuator_properties(response):
+    native = response.native_parameters()
+    return {
+        "armature": {JOINT_ALIASES[name]: value for name, value in native["armature"].items()},
+        "friction": {JOINT_ALIASES[name]: value for name, value in native["frictionloss"].items()},
+        "dynamic_friction": {JOINT_ALIASES[name]: value for name, value in native["dynamic_friction"].items()},
+        "viscous_friction": 0.,
+    }
+
+
 def configure(cfg):
     from wheeled_tasks.chassis.full_robot_v202 import FullRobotV202
     asset = FullRobotV202()
@@ -23,7 +33,6 @@ def configure(cfg):
     # vehicle probe, independently of the training curriculum.
     _, response = asset.components(1, "cpu")
     friction = asset.leg_friction(1, "cpu")
-    native = response.native_parameters()
     aliases = lambda names: [JOINT_ALIASES[n] for n in names]
     legs = [ACTIVE[i] for i in (0,1,3,4)]
     wheels = [ACTIVE[i] for i in (2,5)]
@@ -46,11 +55,7 @@ def configure(cfg):
             joint_vel={".*":0.}),
         actuators={
             "legs_act":actuator(legs,friction.native_effort_limit,armature=DEFAULT_LEG_ARMATURE_KG_M2),
-            "wheel":actuator(wheels,response.native_effort_limit,
-                armature={JOINT_ALIASES[n]:native["armature"][n] for n in wheels},
-                friction={JOINT_ALIASES[n]:native["frictionloss"][n] for n in wheels},
-                dynamic_friction={JOINT_ALIASES[n]:native["dynamic_friction"][n] for n in wheels},
-                viscous_friction=0.),
+            "wheel":actuator(wheels, response.native_effort_limit, **wheel_actuator_properties(response)),
             "legs_inact":actuator(passive,100.,damping=.002,armature=0.,friction=0.,dynamic_friction=0.),
             "spring":actuator(springs,1500.,damping=.002,armature=0.,friction=0.,dynamic_friction=0.),
         },soft_joint_pos_limit_factor=1.)

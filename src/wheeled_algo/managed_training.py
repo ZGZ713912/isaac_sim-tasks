@@ -138,7 +138,7 @@ class WheelbipeSession(ManagedSession):
         controller_init.write_text("")
         pins.append(file_pin(controller_init))
         spec = dict(protocol=PROTOCOL, kind=KIND, name=name or root.name,
-                    architecture=("Wheelbipe175->6 / RSL-PPO" if _option(arguments,"--training-profile") == "foundation-jump-v10"
+                    architecture=("Wheelbipe175->6 / RSL-PPO" if _option(arguments,"--training-profile") in ("foundation-jump-v10", "foundation-jump-v11")
                                   else "Wheelbipe35->6 / RSL-PPO"), source=str(source), script=str(script),
                     python=executable, supervisor_python=sys.executable,
                     training_args=arguments, updates=int(updates), num_envs=int(envs), seed=int(seed),

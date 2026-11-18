@@ -49,7 +49,7 @@ def main():
     parser.add_argument("--steps",type=int,default=500)
     parser.add_argument("--randomization-profile",default="requested")
     parser.add_argument("--randomization-strength",type=float,default=1.)
-    parser.add_argument("--training-profile",choices=("legacy","foundation-v1","foundation-v2","foundation-jump-v1","foundation-jump-v2","foundation-jump-v3","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10"),default="legacy")
+    parser.add_argument("--training-profile",choices=("legacy","foundation-v1","foundation-v2","foundation-jump-v1","foundation-jump-v2","foundation-jump-v3","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11"),default="legacy")
     parser.add_argument("--gas-feedforward",action=argparse.BooleanOptionalAction,default=None,
         help="Explicitly override cancellation of the physical spring torque; the spring itself is retained")
     parser.add_argument("--solver-type",choices=("tgs","pgs"),default=None,
@@ -217,7 +217,7 @@ def main():
             cfg.port_skip_balls_diagnostic = args.benchmark_without_balls
             cfg.port_benchmark_full_ball_coverage = True
         if args.training_profile in ("foundation-v1","foundation-v2","foundation-jump-v1",
-                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10"):
+                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11"):
             apply_phase(cfg,cfg.port_start_completed_updates+args.motion_update_offset)
         if args.gas_feedforward is not None:
             cfg.port_gas_feedforward = args.gas_feedforward
@@ -344,6 +344,12 @@ def main():
             if receipt["measured_controller_and_spring_calls"]!=args.steps*cfg.decimation:
                 raise ValueError("Feedback PD and spring must run once per physics tick")
             check_constraint_gap(peak_gap,gap_limit,"Preflight")
+            if getattr(env, "oscillation", None) is not None:
+                receipt["oscillation_metrics"] = {tag:float(value)
+                    for tag,value in env.oscillation.take_metrics().items()}
+            if getattr(env, "cornering", None) is not None:
+                receipt["cornering_metrics"] = {tag:float(value)
+                    for tag,value in env.cornering.take_metrics().items()}
         elif args.mode in ("train","benchmark"):
             env.port_sequence_metrics_in_runner = True
             runner = OnPolicyRunner(wrapped,agent.to_dict(),log_dir=str(args.output),device=args.device)
@@ -387,6 +393,12 @@ def main():
                                 print("RETENTION WARNING "+json.dumps(dict(task=task,advantage_ratio=ratio,consecutive_updates=500)),flush=True)
                     if env.jump_observer.sequence is not None:
                         for tag, value in env.jump_observer.sequence.metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.oscillation is not None:
+                        for tag, value in env.oscillation.take_metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.cornering is not None:
+                        for tag, value in env.cornering.take_metrics().items():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.terrain_objectives is not None:
                         for tag,value in env.terrain_objectives.metrics().items():
