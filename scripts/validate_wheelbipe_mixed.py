@@ -69,9 +69,12 @@ def main():
         torch.set_num_threads(4)
         cfg = WheelbipePortFlatCfg()
         cfg.scene.num_envs, cfg.seed = a.num_envs, a.seed
-        cfg.sim.dt, cfg.decimation, cfg.sim.render_interval = .005, 4, 4
-        from wheeled_tasks.wheelbipe_port.training_profile import solver_settings,specification
-        solver = solver_settings(specification(a.training_profile,a.course_updates),
+        from wheeled_tasks.wheelbipe_port.training_profile import (
+            apply_simulation_clock, physics_frequency, solver_settings, specification,
+        )
+        spec = specification(a.training_profile,a.course_updates)
+        apply_simulation_clock(cfg, physics_frequency(spec))
+        solver = solver_settings(spec,
             solver_type=a.solver_type,position_iterations=a.solver_position_iterations,
             velocity_iterations=a.solver_velocity_iterations,default_position_iterations=64,
             default_velocity_iterations=32)
@@ -100,10 +103,6 @@ def main():
             merge(cfg.port_mixed_spec, a.spec_override)
             validate(cfg.port_mixed_spec)
             receipt["scenario_override"] = a.spec_override
-        if cfg.port_real2sim is not None:
-            limit = cfg.port_real2sim["leg_friction"]["native_effort_limit_nm"]
-            cfg.robot_cfg.actuators["legs_act"].effort_limit = limit
-            cfg.robot_cfg.actuators["legs_act"].effort_limit_sim = limit
         cfg.port_start_completed_updates = a.course_update
         cfg.port_motion_update_offset = a.motion_update_offset
         apply_phase(cfg, a.course_update+a.motion_update_offset)
@@ -132,7 +131,7 @@ def main():
         ball_speed_peak = 0.
         ball_minimum_z = float("inf")
         receipt.update(status="sampling", allocated_envs=counts, expected_envs=expected,
-            policy_hz=1/env.step_dt, physics_hz=1/env.physics_dt,
+            policy_hz=1/env.step_dt, physics_hz=1/env.physics_dt, feedback_hz=1/env.feedback_dt,
             domain=env.domain_receipt, source_profile_sha256=cfg.port_profile_sha256)
         save()
         sums = {name: dict(samples=0, reward=0., reward_square=0., resets=0) for name in env.task_schedule.tasks}

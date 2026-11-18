@@ -92,9 +92,12 @@ def main():
         cfg.events.reset_base.params["pose_range"] = {}
         cfg.events.reset_base.params["velocity_range"] = {}
         if port:
-            from wheeled_tasks.wheelbipe_port.training_profile import configure_profile
+            from wheeled_tasks.wheelbipe_port.training_profile import (
+                apply_simulation_clock, configure_profile, physics_frequency,
+            )
             cfg.port_leg_kp, cfg.port_leg_kd = 60., 2.
             configure_profile(cfg, a.training_profile, course_updates=a.course_updates)
+            apply_simulation_clock(cfg, physics_frequency(getattr(cfg, "port_mixed_spec", None) or {}))
             from wheeled_tasks.wheelbipe_port.training_profile import apply_control_overrides
             apply_control_overrides(cfg,kp=a.leg_kp,kd=a.leg_kd,
                 overtravel=a.leg_target_overtravel_rad,

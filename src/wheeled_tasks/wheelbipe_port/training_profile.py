@@ -22,6 +22,24 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v10": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v10.json"),
                  "foundation-jump-v11": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v11.json")}
 SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11")
+POLICY_HZ = 50
+PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
+
+
+def physics_frequency(spec, requested=None):
+    """Select the native plant rate without changing the policy clock."""
+    model_hz = spec.get("native_physics_hz")
+    if model_hz is None and "real2sim" in spec:
+        model_hz = spec.get("physics_and_feedback_pd_hz", 200)
+    native_hz = (model_hz or 200) if requested is None else requested
+    if native_hz not in PHYSICS_CHOICES or (model_hz is not None and native_hz != model_hz):
+        raise ValueError(f"This profile requires --physics-hz {model_hz or PHYSICS_CHOICES}")
+    return native_hz
+
+
+def apply_simulation_clock(cfg, native_hz):
+    cfg.sim.dt = 1./native_hz
+    cfg.decimation = cfg.sim.render_interval = native_hz//POLICY_HZ
 
 
 def solver_settings(spec, *, solver_type=None, position_iterations=None, velocity_iterations=None,
@@ -156,7 +174,10 @@ def configure_profile(cfg, name, *, course_updates=None):
         cfg.port_real2sim = load(spec["real2sim"])
     if name == "foundation-jump-v11":
         from .real2sim import V11_SCHEMA
-        if (cfg.port_real2sim or {}).get("schema") != V11_SCHEMA:
+        calibration = cfg.port_real2sim or {}
+        if (calibration.get("schema") != V11_SCHEMA
+                or spec.get("native_physics_hz") != calibration["leg_transmission"]["native_physics_hz"]
+                or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
             raise ValueError("V11 requires the complete V11 real2sim calibration contract")
     cfg.port_ppo_overrides = dict(spec.get("ppo_overrides", {}))
     if set(cfg.port_ppo_overrides) - {"init_noise_std"}:

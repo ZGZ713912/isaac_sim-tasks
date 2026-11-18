@@ -13,7 +13,7 @@ from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_from_euler_
 from agent_tasks.direct.wheelbipe.wheelbipe_V14.env import WheelbipeV14Env
 
 from .model import ACTIVE, BODY_ALIASES, BUNDLE, JOINT_ALIASES, ROOT, CollisionSupport, PairedTargets, ResetLookup, digest
-from .real2sim import quantize_uniform
+from .real2sim import control_substeps, quantize_uniform
 
 
 class OfflineTerrainImporter(TerrainImporter):
@@ -50,7 +50,7 @@ class MappedArticulation(Articulation):
 class WheelbipePortEnv(WheelbipeV14Env):
     @property
     def feedback_dt(self):
-        return self.physics_dt
+        return self.physics_dt*self.feedback_substeps
 
     def __init__(self, cfg, *args, **kwargs):
         from wheeled_tasks.chassis.identified_wheel_response import IdentifiedWheelResponse
@@ -59,6 +59,11 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self._port_reset_q = None
         self.leg_transmission = None
         calibration = getattr(cfg, "port_real2sim", None) or {}
+        self.feedback_substeps = control_substeps(calibration, cfg.sim.dt, cfg.decimation)
+        if calibration:
+            # The software motor cap is applied before the native plant effort.
+            legs = cfg.robot_cfg.actuators["legs_act"]
+            legs.effort_limit = legs.effort_limit_sim = calibration["leg_friction"]["native_effort_limit_nm"]
         wheel_settings = calibration.get("wheel_response")
         self.wheel_speed_quantum = calibration.get("wheel_speed_quantum_rad_s")
         response_class = IdentifiedWheelResponse
@@ -67,7 +72,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
             from .config import wheel_actuator_properties
 
             response_class = IdentifiedWheelResponseV210
-            response = response_class(1, "cpu", cfg.sim.dt, wheel_settings, root=ROOT)
+            response = response_class(1, "cpu", cfg.sim.dt*self.feedback_substeps, wheel_settings, root=ROOT)
             wheel = cfg.robot_cfg.actuators["wheel"]
             for name, value in wheel_actuator_properties(response).items():
                 setattr(wheel, name, value)
@@ -111,6 +116,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self._initialize_domains()
         self._port_ready = True
         self.port_physics_calls = 0
+        self.port_control_calls = 0
         self.static_priv_obs = self._get_static_priv_obs()
         self._last_policy_tick = None
         self._policy_previous = None
@@ -327,7 +333,15 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self.leg_timing = real2sim.LegFeedbackTiming(spec,self.num_envs,self.device,self.feedback_dt,timing)
         base = float(self.cfg.robot_cfg.actuators["legs_act"].armature)
         self.leg_armature = base*real2sim.sample_armature_scale(spec,self.num_envs,amplitude,self.device)
-        self.robot.write_joint_armature_to_sim(self.leg_armature,joint_ids=[self.motor_ids[i] for i in (0,1,3,4)])
+        native_armature = self.leg_armature
+        if (settings := spec.get("leg_transmission")) is not None:
+            from .leg_transmission import LegTransmission
+            parameter = self.leg_armature.new_tensor
+            self.leg_transmission = LegTransmission(self.leg_armature, parameter(settings["rotor_fraction"]),
+                parameter(settings["stiffness_nm_rad"]), parameter(settings["damping_nm_s_rad"]),
+                self.physics_dt, backlash_rad=parameter(settings["backlash_total_deg"]).deg2rad())
+            native_armature = self.leg_transmission.native_armature
+        self.robot.write_joint_armature_to_sim(native_armature,joint_ids=[self.motor_ids[i] for i in (0,1,3,4)])
         stats = lambda x: [float(x.min()),float(x.mean()),float(x.max())]
         self.domain_receipt["real2sim"] = dict(contract=spec["contract_path"],
             contract_sha256=spec["contract_file_sha256"],timing=self.leg_timing.summary(),
@@ -338,6 +352,12 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if "leg_plant" in spec:
             self.domain_receipt["real2sim"].update(leg_plant=spec["leg_plant"],
                                                   pd_and_policy_share_leg_encoder_bias=True)
+        if self.leg_transmission is not None:
+            self.domain_receipt["real2sim"]["leg_transmission"] = dict(settings, motor_side_encoder=True,
+                native_armature_kg_m2=stats(native_armature),
+                rotor_inertia_kg_m2={kind:stats(self.leg_transmission.rotor_inertia[:, axes])
+                                    for kind, axes in (("hip", (0,2)), ("knee", (1,3)))},
+                feedback_substeps=self.feedback_substeps)
 
     def _update_obs(self, is_obs=False):
         super()._update_obs(is_obs)
@@ -385,9 +405,18 @@ class WheelbipePortEnv(WheelbipeV14Env):
         return torch.zeros(self.num_envs,device=self.device,dtype=torch.bool)
 
     def _apply_action(self):
+        control_tick = self.port_physics_calls % self.feedback_substeps == 0
         self.port_physics_calls += 1
         q = self.robot.data.joint_pos[:,self.motor_ids]
         dq = self.robot.data.joint_vel[:,self.motor_ids]
+        if control_tick:
+            self.port_control_calls += 1
+            self._apply_motor_control(q, dq)
+        # At intermediate native ticks the measured motor effort remains held.
+        self._apply_plant_efforts(q, dq)
+        self._update_obs()
+
+    def _apply_motor_control(self, q, dq):
         feedback = q.clone()
         pd_velocity = dq.clone() if self.leg_timing is not None or self.wheel_speed_quantum is not None else dq
         if self.leg_timing is not None:
@@ -441,8 +470,6 @@ class WheelbipePortEnv(WheelbipeV14Env):
             motor[:,(0,1,3,4)] = self.leg_timing.actuate(motor[:,(0,1,3,4)])
             motor[~enabled] = 0.
         self.motor_effort.copy_(motor)
-        self._apply_plant_efforts(q, dq)
-        self._update_obs()
 
     def _apply_plant_efforts(self, q, dq):
         physical = self.motor_effort.clone()
@@ -544,6 +571,17 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if self._port_ready:
             self._measure_constraint_peak()
             logs = self.extras.setdefault("log",{})
+            if self.leg_transmission is not None:
+                leg_ids = [self.motor_ids[i] for i in (0,1,3,4)]
+                q, dq = self.robot.data.joint_pos[:, leg_ids], self.robot.data.joint_vel[:, leg_ids]
+                rotor_q, rotor_dq = self.leg_transmission.feedback(q, dq)
+                limit = self.cfg.port_real2sim["leg_friction"]["native_effort_limit_nm"]
+                logs.update({
+                    "Port/leg_transmission/twist_abs_mean_rad": (rotor_q-q).abs().mean(),
+                    "Port/leg_transmission/rotor_speed_abs_max_rad_s": rotor_dq.abs().max(),
+                    "Port/leg_transmission/native_effort_request_over_limit_fraction":
+                        (self.applied_physical_effort[:, (0,1,3,4)].abs() > limit).float().mean(),
+                })
             projection = self._leg_target_projection_cost()
             observed_height = self._get_observed_height()
             relative_height = (observed_height if self._use_absolute_height() or self._use_leg_length_height()

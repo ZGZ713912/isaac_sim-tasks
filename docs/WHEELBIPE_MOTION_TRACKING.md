@@ -27,6 +27,7 @@ V11 随训练 profile 加载 `contracts/wheelbipe_real2sim_v11.json`。该合同
 - 腿部使用 DM 速度滤波、反馈年龄和力矩延迟的 200 Hz 等效模型，保留左右四轴实测动摩擦、11 月 12 日重拟合的物理气簧和髋／膝惯量范围。策略与腿 PD 使用同一轴的编码器零位偏置。位置使用 `2π/65535 rad` 的展开编码网格，速度使用 `90/4095 rad/s`，满量程为 ±45 rad/s。观测层继续使用 v2 噪声和帧龄，以覆盖未独立标定的偏差。
 - 轮侧在 15.62 输出轴坐标下使用左右独立的惯量与正反向动摩擦。名义总惯量为左 0.00430495、右 0.00435688 kg·m²。PhysX 只添加扣除已有 CAD 惯量后的部分。左 5.5 ms、右 7.5 ms 聚合延迟按物理步插值一次。右侧是置信度较弱的空载拟合。策略与轮速度环使用 C620 的一个转子 rpm 网格，折算为约 0.006704 rad/s 的轮轴速度步长。
 - 整车质量、质心和接触域使用认证 CAD 与 v2 随机化范围。静态脱开力和负载高速力矩包络仍使用 v2.0.2 先验。竖直重力录包、松链条站立估计、温度变化、负载摩擦和背隙仍需可分离的参数或独立验证。旧站立窗口拟合的轮侧神经残差保留在离线研究中。
+- V11 的 v2 real2sim 合同使用 1:1 串联弹性腿传动，四轴刚度为 950 N·m/rad、阻尼为 0.65 N·m·s/rad、总背隙为 0°。这些是固定策略的闭环拟合。原关节附加 armature 及其随机化全部转移到显式的电机侧。PhysX 保留连杆和轮的 CAD 惯量，DM 滤波、量化及反馈年龄均作用在电机侧编码器。普通训练显式选择 `--physics-hz 400 --policy-hz 50`。每两个 2.5 ms 物理步更新一次 PC 反馈 PD 和执行器延迟，间隔内重算弹性反力与物理气簧力。每个动作含八个原生物理步和四个反馈周期。
 
 原生回执的 `native.domain.wheel_response` 记录轮端读回值与时序，`native.real2sim` 记录实际加载的腿部合同、时序范围和两份气簧模型哈希。V8 和 V10 的 Wheelbipe 冻结训练已启用腿部 v3.2。旧 `flat_base_finetune_v10` 属于另一条训练入口，使用自己的合同。
 
@@ -38,13 +39,13 @@ V11 随训练 profile 加载 `contracts/wheelbipe_real2sim_v11.json`。该合同
 - 每次 20 ms 动作更新的首个物理步，在同一轮速反馈下比较新旧目标对应的未限幅力矩。新目标在当前方向增加的超帽力矩除以 4.5 N·m、逐轮截在 0–1，取两轮平均，权重为 −0.6。该成本允许目标退出饱和及减小超帽误差。继承的奖励入口对这三项统一乘一次策略周期。
 - 仅平地站立、前进、倒退、变高、转向、冲刺和自旋车道参与。首次双轮承载及速度或转向指令变化后各有 0.3 s 宽限，单次 ≥1 cm 的高度指令改变也触发宽限。首次承载后短时失载仍保留计量。跳跃、空降、坡道、下阶、颠簸和球堆继续使用各自的过程目标。
 
-训练 event 的 `Port/oscillation/all/*` 与 `Port/oscillation/stand/*` 记录带内 RMS、指令接近 4.5 N·m 的轮样本比例、大阶跃、新目标导致的跨帽比例及有效采样数。按控制频率分别取分母。独立场景回执以物理采样数汇总带内能量，零覆盖的指标记为缺测。该奖励使用现有部署 PD、轮端限制和观测动作合同。受载回差、静摩擦及轮车体模态的参数仍待独立辨识。训练效果以同工况振荡、速度跟踪、制动、跳跃和下阶的回归结果评估。
+训练 event 的 `Port/oscillation/all/*` 与 `Port/oscillation/stand/*` 记录带内 RMS、指令接近 4.5 N·m 的轮样本比例、大阶跃、新目标导致的跨帽比例及有效采样数。`eligible_physics_samples` 按 200 Hz 反馈时钟计数，策略阶跃按 50 Hz 计数。零覆盖的指标记为缺测。`Port/leg_transmission/*` 记录每个策略观测时刻的平均绝对扭角、最高电机侧转速及请求超过仿真连杆力矩上限的轴样本比例。`Perf/physics_steps_per_update` 和 `Perf/feedback_steps_per_update` 分别记录每个 PPO 更新的原生物理和反馈步数。训练效果以同工况振荡、速度跟踪、制动、跳跃和下阶的回归结果评估。
 
 ### V11 固定策略振荡复现
 
 只读入口 `scripts/evaluate_wheelbipe_oscillation.py` 可以用同一 V10 actor 并行评测刚性 V11 和 1:1 串联弹性模型。候选模型把每轴附加 armature 移到显式电机侧转动惯量，原生连杆、轮和闭链仍由 PhysX 求解。电机侧状态送入现有 DM 滤波、量化与时序，传动反力按两端转角差和转速差计算。电机端和连杆端分别承受反向和正向的同一反力。主动输入来自原有策略和控制器。
 
-评测矩阵 `contracts/wheelbipe_oscillation_probe_cases_v1.json` 含刚性对照与串联弹性候选。使用 `rotor1_k950_d0.65` 作为 400 Hz 评测的参考候选，每轴刚度 950 N·m/rad、阻尼 0.65 N·m·s/rad。参数用于复现指定工作点的闭环行为，刚度和阻尼仍需独立的机械辨识。默认评测按 200 Hz 反馈、200 Hz 原生物理和 50 Hz 策略运行。通过 `--physics-substeps 2` 可将原生物理提高到 400 Hz，反馈和策略频率仍为 200 Hz 和 50 Hz。串联模型由评测参数显式启用，正式训练 profile 的实车辨识合同独立维护。
+省略 `--cases` 时，评测直接构造正式 V11 的 400 Hz 串联弹性模型，回执中的工况名为 `training_real2sim`。使用 `--cases contracts/wheelbipe_oscillation_probe_cases_v1.json --physics-substeps 2` 可在 400 Hz 重跑刚性对照及其他候选。参数用于复现指定工作点的闭环行为，刚度和阻尼仍需独立的机械辨识。
 
 对照背隙时选择 `--cases contracts/wheelbipe_oscillation_backlash_probe_cases_v1.json`。矩阵在同一串联刚度和阻尼下比较多档机械背隙，并包含刚性对照。参数 `backlash_total_deg` 表示每轴两次啮合边界之间的总角宽，允许给一个标量或按左髋、左膝、右髋、右膝给四个量，缺省为零。例如总宽 0.10° 对应两侧各 0.05° 的游隙。游隙内传动反力为零，跨越啮合边界的步使用弹簧势能差求平均反力，并按啮合时间比例计入耗散。比较回执记录每轴的游隙内采样比例。该矩阵用于背隙敏感性评测，实车背隙宽度需要单独测量。
 
@@ -62,12 +63,12 @@ V11 随训练 profile 加载 `contracts/wheelbipe_real2sim_v11.json`。该合同
 
 ```sh
 "$WHEELED_RL_PYTHON" scripts/evaluate_wheelbipe_oscillation.py \
-  --checkpoint "$V10_CHECKPOINT" --cases contracts/wheelbipe_oscillation_probe_cases_v1.json \
+  --checkpoint "$V10_CHECKPOINT" \
   --output .codex/report/oscillation/stand --command 0 0 0.122239094 \
-  --physics-substeps 2 --repeats 3 --seed 220 --steps 400
+  --repeats 8 --seed 220 --steps 400
 "$WHEELED_RL_PYTHON" scripts/compare_wheelbipe_oscillation.py \
   --sim .codex/report/oscillation/stand --recording "$V10_RECORDING" \
-  --record-window 59.5 61.5 --sim-window 4 8 --require-case rotor1_k950_d0.65 \
+  --record-window 59.5 61.5 --sim-window 4 8 --require-case training_real2sim \
   --output .codex/report/oscillation/stand-comparison.json
 ```
 

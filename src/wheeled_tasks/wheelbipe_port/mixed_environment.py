@@ -45,7 +45,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if "oscillation" in spec:
             from .oscillation import FLAT_TASKS, OscillationObjectives
             flat = torch.stack([self.task_schedule.mask(task) for task in FLAT_TASKS]).any(0)
-            self.oscillation = OscillationObjectives(spec["oscillation"], flat, self.physics_dt, self.step_dt,
+            self.oscillation = OscillationObjectives(spec["oscillation"], flat, self.feedback_dt, self.step_dt,
                 self.control.wheel_prior["kd"], self.wheel_response.model["software_torque_cap_nm"])
         wheel_names = ("L_link3", "R_link3")
         bodies = {body["name"]: body for body in self.asset.spec["bodies"]}
@@ -376,10 +376,13 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             # This conservative chassis AABB diagnostic is not a collision or
             # success oracle. Wheel clearance uses the actual cylinders above.
             legs = (0, 1, 3, 4)
+            leg_ids = [self.motor_ids[i] for i in legs]
+            leg_velocity = data.joint_vel[:, leg_ids]
+            if self.leg_transmission is not None:
+                _, leg_velocity = self.leg_transmission.feedback(data.joint_pos[:, leg_ids], leg_velocity)
             kwargs["physics"] = JumpPhysics(com_height, com_vz,
                 self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2],
-                self.motor_effort[:, legs], data.joint_vel[:, [self.motor_ids[i] for i in legs]],
-                chassis_bottom)
+                self.motor_effort[:, legs], leg_velocity, chassis_bottom)
         self.jump_observer.observe(self._mixed_age(physics=True), height,
             self.robot.data.root_lin_vel_w, self.robot.data.projected_gravity_b,
             clearance, wheel_force, other_force, leg_lengths=leg_lengths, **kwargs)
@@ -482,7 +485,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             from .cornering import replace_level_terms
             replace_level_terms(terms, self.cornering, self.robot.data.projected_gravity_b,
                 self.command, self.cfg, self.cfg.port_mixed_spec["level"])
-            terms.update(self.cornering.reward_terms(self.cfg.decimation))
+            terms.update(self.cornering.reward_terms(self.cfg.decimation//self.feedback_substeps))
         return terms
 
     def _get_rewards(self):

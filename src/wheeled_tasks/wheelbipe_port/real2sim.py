@@ -1,4 +1,4 @@
-"""Identified plants and DM feedback for the 200 Hz Wheelbipe port."""
+"""Identified plants and 200 Hz DM feedback for the Wheelbipe port."""
 from __future__ import annotations
 
 import hashlib
@@ -10,7 +10,8 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 CONTRACT = "contracts/wheelbipe_real2sim_v3_20261110.json"
-V11_SCHEMA = "wheelbipe-real2sim-v11-v1"
+V11_RIGID_SCHEMA = "wheelbipe-real2sim-v11-v1"
+V11_SCHEMA = "wheelbipe-real2sim-v11-v2"
 MAX_FEEDBACK_TICKS = 2.
 
 
@@ -23,7 +24,7 @@ def load(path=CONTRACT, root=ROOT):
     spec = json.loads((root/path).read_text())
     spec["contract_path"] = str(path)
     spec["contract_file_sha256"] = digest(root/path)
-    if spec.get("schema") == V11_SCHEMA:
+    if spec.get("schema") in (V11_RIGID_SCHEMA, V11_SCHEMA):
         return _load_v11(spec, root)
     if spec.get("schema") != "wheelbipe-real2sim-v3":
         raise ValueError("Unsupported real2sim contract")
@@ -74,10 +75,38 @@ def _load_v11(spec, root):
     wheel_rpm_step = spec["wheel_feedback"]["motor_velocity_quantum_rpm"]
     if wheel_rpm_step != 1:
         raise ValueError("V11 C620 velocity feedback requires the one-RPM rotor grid")
-    return dict(leg, schema=V11_SCHEMA, contract_path=spec["contract_path"],
+    result = dict(leg, schema=spec["schema"], contract_path=spec["contract_path"],
                 contract_file_sha256=spec["contract_file_sha256"], leg_plant=link,
                 wheel_response=wheel_cfg, dm_feedback=encoder,
                 wheel_speed_quantum_rad_s=wheel_rpm_step*math.tau/(60.*wheel["gear_ratio"]))
+    if spec["schema"] == V11_SCHEMA:
+        transmission = spec.get("leg_transmission", {})
+        if (transmission.get("model") != "series_elastic_1to1"
+                or transmission.get("native_physics_hz") != 400
+                or transmission.get("rotor_fraction") != 1.
+                or not all(isinstance(transmission.get(key), (int, float)) and math.isfinite(transmission[key])
+                           for key in ("stiffness_nm_rad", "damping_nm_s_rad", "backlash_total_deg"))
+                or transmission["stiffness_nm_rad"] <= 0.
+                or min(transmission["damping_nm_s_rad"], transmission["backlash_total_deg"]) < 0.):
+            raise ValueError("V11 requires a valid series-elastic leg transmission at 400 Hz")
+        result["leg_transmission"] = transmission
+    return result
+
+
+def control_substeps(spec, physics_dt, decimation):
+    """How many native plant steps occur per calibrated controller sample."""
+    if not spec:
+        return 1
+    feedback_dt = spec["physics_dt_s"]
+    substeps = round(feedback_dt/physics_dt)
+    if substeps < 1 or not math.isclose(substeps*physics_dt, feedback_dt, abs_tol=1.e-9, rel_tol=0.):
+        raise ValueError("The calibrated 200 Hz real2sim feedback requires whole native substeps")
+    if decimation % substeps:
+        raise ValueError("Policy and feedback clocks need aligned sample boundaries")
+    if "leg_transmission" in spec and not math.isclose(
+            physics_dt, 1./spec["leg_transmission"]["native_physics_hz"], abs_tol=1.e-9, rel_tol=0.):
+        raise ValueError("The V11 elastic plant requires the native physics clock declared in its contract")
+    return substeps
 
 
 def friction_keys(spec):
@@ -123,7 +152,7 @@ def quantize_uniform(value, quantum):
 class LegFeedbackTiming:
     """Per-environment DM feedback and actuation timing on four leg axes.
 
-    Call update() once per physics tick before the PD, actuate() on the PD
+    Call update() once per 200 Hz feedback tick before the PD, actuate() on the PD
     output, and observe() at the policy boundary. All tensors are N x 4 in
     hip, knee, hip, knee order.
     """

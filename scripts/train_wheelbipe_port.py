@@ -30,6 +30,10 @@ def sha(path):
 
 
 def main():
+    from wheeled_tasks.wheelbipe_port.training_profile import (
+        PHYSICS_CHOICES, POLICY_HZ, apply_simulation_clock, physics_frequency, solver_settings, specification,
+    )
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode",choices=("preflight","train","evaluate","benchmark"),default="train")
     parser.add_argument("--benchmark-course-update",type=int,default=20000,
@@ -57,8 +61,10 @@ def main():
     parser.add_argument("--solver-position-iterations",type=int,default=None)
     parser.add_argument("--solver-velocity-iterations",type=int,default=None)
     parser.add_argument("--external-forces-every-iteration",action=argparse.BooleanOptionalAction,default=False)
-    parser.add_argument("--physics-hz",type=int,choices=(200,500,1000,2000),default=200,
-        help="Explicit integration/feedback frequency; the original policy stays at 50Hz")
+    parser.add_argument("--physics-hz",type=int,choices=PHYSICS_CHOICES,default=None,
+        help="Native integration frequency, using the selected profile's rate by default")
+    parser.add_argument("--policy-hz",type=int,choices=(POLICY_HZ,),default=POLICY_HZ,
+        help="The Wheelbipe policy and history clock")
     parser.add_argument("--leg-armature",type=float,default=.015795,
         help="Additional inertia on each of the four driven leg axes, kg*m^2")
     parser.add_argument("--leg-kp",type=float,default=None,help="Profile default; v4=80, other profiles=160")
@@ -90,28 +96,26 @@ def main():
         target_overtravel_rad,
     )
     try:
-        control_defaults = {}
+        profile = {}
         if args.training_profile != "legacy":
-            from wheeled_tasks.wheelbipe_port.training_profile import specification
-            control_defaults = specification(args.training_profile,args.course_updates).get("control",{})
+            profile = specification(args.training_profile,args.course_updates)
         elif args.course_updates is not None:
             raise ValueError("Legacy training does not support course scaling")
+        args.physics_hz = physics_frequency(profile, args.physics_hz)
+        control_defaults = profile.get("control", {})
         if args.mode == "train" and args.course_updates is not None and args.iterations != args.course_updates:
             raise ValueError("--iterations must match the explicit --course-updates budget")
         args.leg_kp = control_defaults.get("leg_kp_nm_per_rad",160.) if args.leg_kp is None else args.leg_kp
         args.leg_kd = control_defaults.get("leg_kd_nm_s_per_rad",2.5) if args.leg_kd is None else args.leg_kd
         if args.leg_target_projection_penalty is None:
-            args.leg_target_projection_penalty = (specification(args.training_profile,args.course_updates)
-                .get("leg_target_projection_penalty",1.) if args.training_profile != "legacy" else 1.)
+            args.leg_target_projection_penalty = profile.get("leg_target_projection_penalty",1.)
         if args.leg_target_overtravel_rad is not None:
             args.leg_target_overtravel_rad = target_overtravel_rad(args.leg_target_overtravel_rad)
         gap_limit = constraint_limit_m(args.max_constraint_gap_mm)
         args.leg_armature = leg_armature_kg_m2(args.leg_armature)
         args.leg_target_projection_penalty = projection_penalty(args.leg_target_projection_penalty)
         args.leg_kp,args.leg_kd = leg_pd_gains(args.leg_kp,args.leg_kd)
-        from wheeled_tasks.wheelbipe_port.training_profile import solver_settings
-        solver = solver_settings({} if args.training_profile == "legacy" else specification(args.training_profile,args.course_updates),
-            solver_type=args.solver_type,position_iterations=args.solver_position_iterations,
+        solver = solver_settings(profile,solver_type=args.solver_type,position_iterations=args.solver_position_iterations,
             velocity_iterations=args.solver_velocity_iterations)
         args.solver_type = solver["type"]
         args.solver_position_iterations = solver["position_iterations"]
@@ -187,8 +191,7 @@ def main():
         cfg = (WheelbipePortFlatCfg if args.task=="flat" else WheelbipePortRoughCfg)()
         cfg.scene.num_envs = args.num_envs
         cfg.sim.device = args.device
-        cfg.sim.dt,cfg.decimation = 1./args.physics_hz,args.physics_hz//50
-        cfg.sim.render_interval = cfg.decimation
+        apply_simulation_clock(cfg, args.physics_hz)
         cfg.sim.physx.solver_type = {"pgs":0,"tgs":1}[args.solver_type]
         cfg.robot_cfg.spawn.articulation_props.solver_position_iteration_count = args.solver_position_iterations
         cfg.robot_cfg.spawn.articulation_props.solver_velocity_iteration_count = args.solver_velocity_iterations
@@ -221,14 +224,6 @@ def main():
             apply_phase(cfg,cfg.port_start_completed_updates+args.motion_update_offset)
         if args.gas_feedforward is not None:
             cfg.port_gas_feedforward = args.gas_feedforward
-        if cfg.port_real2sim is not None:
-            if args.physics_hz != 200:
-                raise ValueError("The real2sim v3 leg timing is calibrated for --physics-hz 200 only")
-            # Motor stays capped at 40 Nm; the native limit must pass the
-            # largest randomized passive friction added after that cap.
-            limit = cfg.port_real2sim["leg_friction"]["native_effort_limit_nm"]
-            cfg.robot_cfg.actuators["legs_act"].effort_limit = limit
-            cfg.robot_cfg.actuators["legs_act"].effort_limit_sim = limit
         if args.mode=="evaluate":
             cfg.use_leg_random_start = False
             cfg.events.reset_base.params["pose_range"] = {}
@@ -250,6 +245,11 @@ def main():
         leg_armatures = torch.as_tensor(env.robot.root_physx_view.get_dof_armatures())[:,leg_ids]
         expected_armature = (torch.full_like(leg_armatures,args.leg_armature) if env.leg_armature is None
                              else env.leg_armature.detach().cpu().to(leg_armatures.dtype))
+        if env.leg_transmission is not None:
+            rotor = env.leg_transmission.rotor_inertia.to(leg_armatures)
+            if not torch.allclose(leg_armatures+rotor,expected_armature,atol=1.e-7,rtol=0.):
+                raise ValueError("V11 leg armature transfer changed the total modeled inertia")
+            expected_armature = env.leg_transmission.native_armature.to(leg_armatures)
         if not torch.allclose(leg_armatures,expected_armature,atol=1.e-7,rtol=0.):
             raise ValueError("Native leg armature differs from the requested per-axis inertia")
         native = dict(actor_dim=observation_abi["actor_dim"],critic_dim=78,action_dim=6,observation_shapes=dimensions,
@@ -260,7 +260,7 @@ def main():
             policy_action_order=[env.robot.cad_joint_names[i] for i in env._actuate_idx],
             default_joint_pos=env.robot.data.default_joint_pos[0].cpu().tolist(),
             leg_action_scale=env.leg_action_scale,wheel_action_scale=env.wheel_action_scale,
-            policy_dt_s=env.step_dt,physics_dt_s=env.physics_dt,domain=env.domain_receipt,
+            policy_dt_s=env.step_dt,physics_dt_s=env.physics_dt,feedback_dt_s=env.feedback_dt,domain=env.domain_receipt,
             leg_armature_kg_m2=args.leg_armature,leg_armature_joint_names=[ACTIVE[i] for i in (0,1,3,4)],
             leg_kp_Nm_per_rad=env.control.settings["leg_kp"],
             leg_kd_Nm_per_rad_s=env.control.settings["leg_kd"],
@@ -317,12 +317,17 @@ def main():
             minimum_spring = float("inf")
             maximum_spring = 0.
             terminated = 0
-            calls_before = env.port_physics_calls
+            plant_calls_before = env.port_physics_calls
+            control_calls_before = env.port_control_calls
+            transmission = env.leg_transmission
             for step in range(args.steps):
                 actions = torch.empty(args.num_envs,6,device=env.device).uniform_(-.2,.2)
                 observations,reward,done,extras = wrapped.step(actions)
-                state = torch.cat((env.robot.data.joint_pos,env.robot.data.joint_vel,
-                                   env.robot.data.root_state_w,env.motor_effort,env.spring_force),-1)
+                parts = (env.robot.data.joint_pos,env.robot.data.joint_vel,env.robot.data.root_state_w,
+                         env.motor_effort,env.spring_force,env.applied_physical_effort)
+                if transmission is not None:
+                    parts += (transmission.position, transmission.velocity)
+                state = torch.cat(parts, -1)
                 if not torch.isfinite(state).all() or not torch.isfinite(reward).all():
                     raise ValueError(f"Nonfinite native state/reward at policy step {step}")
                 if not all(torch.isfinite(v).all() for v in observations.values()):
@@ -340,9 +345,13 @@ def main():
                 spring_force_range_N=[minimum_spring,maximum_spring],resets=terminated,
                 all_state_reward_observation_finite=True)
             receipt["peak_diagnostic"] = env.port_peak_diagnostic
-            receipt["measured_controller_and_spring_calls"] = env.port_physics_calls-calls_before
-            if receipt["measured_controller_and_spring_calls"]!=args.steps*cfg.decimation:
-                raise ValueError("Feedback PD and spring must run once per physics tick")
+            plant_calls = env.port_physics_calls-plant_calls_before
+            control_calls = env.port_control_calls-control_calls_before
+            receipt.update(measured_plant_calls=plant_calls, measured_controller_calls=control_calls)
+            if env.feedback_substeps == 1:
+                receipt["measured_controller_and_spring_calls"] = plant_calls
+            if plant_calls != args.steps*cfg.decimation or control_calls*env.feedback_substeps != plant_calls:
+                raise ValueError("Native plant or feedback controller missed its scheduled sample")
             check_constraint_gap(peak_gap,gap_limit,"Preflight")
             if getattr(env, "oscillation", None) is not None:
                 receipt["oscillation_metrics"] = {tag:float(value)
@@ -415,6 +424,7 @@ def main():
                 iteration_time = values["collection_time"]+values["learn_time"]
                 runner.writer.add_scalar("Perf/iteration_time_s",iteration_time,values["it"])
                 runner.writer.add_scalar("Perf/physics_steps_per_update",24*cfg.decimation,values["it"])
+                runner.writer.add_scalar("Perf/feedback_steps_per_update",24*cfg.decimation//env.feedback_substeps,values["it"])
                 runner.writer.add_scalar("Port/constraint_gap_hard_limit_enabled",int(gap_limit is not None),values["it"])
                 if gap_limit is not None:
                     runner.writer.add_scalar("Port/constraint_gap_limit_m",gap_limit,values["it"])

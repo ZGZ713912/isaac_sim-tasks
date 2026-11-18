@@ -116,8 +116,18 @@ def test_v11_profile_loads_all_identified_components():
     assert spec["leg_plant"]["contract_sha256"] == leg["contract_file_sha256"]
     for key in ("leg_feedback", "leg_friction", "gas_spring_plant", "leg_armature"):
         assert spec[key] == leg[key]
+    plant = spec["leg_transmission"]
+    assert plant["rotor_fraction"] == 1.
+    assert plant["stiffness_nm_rad"] == 950. and plant["damping_nm_s_rad"] == .65
+    assert plant["backlash_total_deg"] == 0.
+    assert real2sim.control_substeps(spec, .0025, 8) == 2
+    with pytest.raises(ValueError, match="native physics clock"):
+        real2sim.control_substeps(spec, .005, 4)
+    with pytest.raises(ValueError, match="aligned"):
+        real2sim.control_substeps(spec, .0025, 7)
     configure_profile(cfg, "foundation-jump-v10")
     assert cfg.port_real2sim == leg
+    assert real2sim.control_substeps(cfg.port_real2sim, .005, 4) == 1
 
 
 @pytest.mark.parametrize("component", ["leg_plant", "wheel_response"])

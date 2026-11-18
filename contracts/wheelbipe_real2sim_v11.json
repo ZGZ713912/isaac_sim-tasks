@@ -1,6 +1,6 @@
 {
-  "schema": "wheelbipe-real2sim-v11-v1",
-  "scope": "V11 Wheelbipe training at 50 Hz policy and 200 Hz physics/feedback PD on the authenticated v2.0.2 mechanical asset.",
+  "schema": "wheelbipe-real2sim-v11-v2",
+  "scope": "V11 Wheelbipe training at 400 Hz plant, 200 Hz feedback PD and 50 Hz policy on the authenticated v2.0.2 mechanical asset.",
   "leg_plant": {
     "contract_path": "contracts/wheelbipe_real2sim_v3p2_20261112.json",
     "contract_sha256": "23a520ffdad15ab865d8eaa1efe8df2454268436bcfc622d52a1018f83a8276d"
@@ -28,9 +28,18 @@
     "motor_velocity_quantum_rpm": 1,
     "basis": "C620 signed integer rotor RPM in RMCS hardware/device/dji_motor.hpp. The 2026-11-08 sweep confirms the decoded 15.62 output-axis velocity grid on both wheels."
   },
+  "leg_transmission": {
+    "model": "series_elastic_1to1",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 0.0,
+    "native_physics_hz": 400,
+    "basis": "Fixed V10 actor reproduced the coupled 10–12 Hz mode in nominal near-stand, 0.83 m/s and 1.31 m/s probes. Plant parameters are a closed-loop fit; loaded chain compliance and backlash are not separately identified. The entire existing per-axis randomized armature is moved to the motor side."
+  },
   "coverage_limits": {
     "mass_com": "Use the authenticated CAD and v2 mass/CoM ranges. The 2026-11-11 old loose-chain standing estimate overlaps CAD within systematic uncertainty and does not identify vertical CoM.",
-    "leg_inertia_friction": "Retain the v3.2 armature and friction ranges. Open/close and common-rotation losses bound the model; loaded, temperature-dependent and static/Stribeck coefficients are not identified.",
+    "leg_inertia_friction": "Retain the v3.2 armature and friction ranges. Open/close and common-rotation losses bound the model; loaded, temperature-dependent and static/Stribeck coefficients are not identified. Series stiffness and damping are fixed in this contract.",
     "wheels": "Loaded torque-speed, tire contact and backlash remain priors or unmodeled. Use only one aggregate wheel delay.",
     "sensors": "Use the identified DM feedback timing and encoding. The v2 IMU and 0/1 policy-frame age ranges remain uncertainty models."
   }

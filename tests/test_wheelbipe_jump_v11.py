@@ -10,7 +10,7 @@ from wheeled_tasks.wheelbipe_port.mixed_curriculum import (
 from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid, scenario_override
 from wheeled_tasks.wheelbipe_port.terrain_objectives import STEP_DOWN_SUPPORT_TERMS, StepDownObserver
 from wheeled_tasks.wheelbipe_port.training_profile import (
-    configure_profile, phase_for_update, specification,
+    configure_profile, phase_for_update, physics_frequency, specification,
 )
 from test_wheelbipe_foundation_profile import fake_cfg
 
@@ -36,6 +36,17 @@ def test_v11_removes_platform_and_transfers_its_quota_to_jump():
     assert cfg.observation_space == 175 and cfg.port_motion == old["motion"]
     assert all(cfg.rewards[key] < 0. for key in STEP_DOWN_SUPPORT_TERMS)
     assert not set(STEP_DOWN_SUPPORT_TERMS).intersection(reward_names(old))
+
+
+def test_elastic_profile_uses_400hz_plant_with_original_policy_and_feedback():
+    old, new = specification("foundation-jump-v10"), specification("foundation-jump-v11")
+    assert physics_frequency(old) == old["physics_and_feedback_pd_hz"] == new["feedback_pd_hz"] == 200
+    assert physics_frequency(new) == physics_frequency(new, 400) == 400
+    assert new["policy_hz"] == old["policy_hz"] == 50
+    with pytest.raises(ValueError, match="requires --physics-hz 400"):
+        physics_frequency(new, 200)
+    with pytest.raises(ValueError, match="requires --physics-hz 200"):
+        physics_frequency(old, 400)
 
 
 def test_v11_schedule_keeps_terrain_and_samples_both_moving_jump_directions():
