@@ -102,6 +102,7 @@ def main():
                         target[key] = value
             merge(cfg.port_mixed_spec, a.spec_override)
             validate(cfg.port_mixed_spec)
+            cfg.rewards.update(cfg.port_mixed_spec.get("terrain_reward_weights", {}))
             receipt["scenario_override"] = a.spec_override
         cfg.port_start_completed_updates = a.course_update
         cfg.port_motion_update_offset = a.motion_update_offset
@@ -186,7 +187,7 @@ def main():
             receipt["observation_contract"] = observation_abi
             if obs["policy"].shape != (a.num_envs, observation_abi["actor_dim"]) or obs["critic"].shape != (a.num_envs, 78):
                 raise ValueError("Actor/critic ABI changed")
-            if env.terrain_objectives is not None:
+            if env.ball_field is not None:
                 receipt["ball_field_initial"] = env.ball_field.diagnostics(env.terrain.env_origins)
                 lane = env.task_schedule.mask("balls") & env.task_schedule.terrain.active
                 if lane.any():
@@ -198,6 +199,7 @@ def main():
                     receipt["ball_reset_minimum_collision_clearance_m"] = clearance
                     if clearance < env.ball_field.cfg["reset_clearance_m"]-1e-5:
                         raise ValueError("Robot reset collision hull intersects the declared ball clearance")
+            if env.terrain_objectives is not None:
                 receipt["slope_normal_min_dot"] = env._terrain_normal_readback_min_dot
                 lane = env.task_schedule.mask("slope") & env.task_schedule.terrain.active
                 gravity = env.robot.data.projected_gravity_b[lane]
@@ -211,7 +213,7 @@ def main():
                            env.robot.data.joint_vel, env.motor_effort]
                 if not all(torch.isfinite(t).all() for t in tensors):
                     raise ValueError("Nonfinite native state or payment")
-                if env.terrain_objectives is not None:
+                if env.ball_field is not None:
                     initial_lanes = (env.task_schedule.terrain.active
                         & (env.episode_length_buf*env.step_dt <= 1.))
                     diagnostic = env.ball_field.diagnostics(env.terrain.env_origins,initial_lanes=initial_lanes)
@@ -229,9 +231,10 @@ def main():
                     lane = env.task_schedule.mask("slope") & env.task_schedule.terrain.active
                     force = env.contact_sensor.data.net_forces_w[:,env._mixed_sensor_wheel_ids,2]
                     receipt["slope_support_0p5s_min_wheel_force_n"] = float(force[lane].min()) if lane.any() else None
-                    receipt["ball_field_0p5s"] = env.ball_field.diagnostics(env.terrain.env_origins)
+                    if env.ball_field is not None:
+                        receipt["ball_field_0p5s"] = env.ball_field.diagnostics(env.terrain.env_origins)
                     save()
-                if env.terrain_objectives is not None and step == 49:
+                if env.ball_field is not None and step == 49:
                     receipt["ball_field_1s"] = env.ball_field.diagnostics(env.terrain.env_origins)
                     save()
                 done = terminate | timeout
@@ -287,8 +290,9 @@ def main():
                 for tag, value in env.jump_observer.sequence.metrics().items()}
         if env.terrain_objectives is not None:
             receipt["terrain_metrics"] = {tag:float(value) for tag,value in env.terrain_objectives.metrics().items()}
-            receipt["ball_field"] = env.ball_field.diagnostics(env.terrain.env_origins)
             receipt["slope_normal_min_dot"] = env._terrain_normal_readback_min_dot
+        if env.ball_field is not None:
+            receipt["ball_field"] = env.ball_field.diagnostics(env.terrain.env_origins)
         if recorder is not None:
             receipt["scenario"] = recorder.summary()
         save()

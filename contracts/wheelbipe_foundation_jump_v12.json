@@ -1,6 +1,6 @@
 {
   "schema": "wheelbipe-foundation-jump-v12",
-  "status": "deferred_balls_stronger_oscillation_candidate_not_behavior_qualified",
+  "status": "stronger_oscillation_balls_evaluation_only_candidate_not_behavior_qualified",
   "policy_hz": 50,
   "native_physics_hz": 400,
   "feedback_pd_hz": 200,
@@ -142,10 +142,11 @@
     "Documented performance reduction step 2: balls quota 1.5 percent; released 1.5 percent goes to stand, with all 14 skill lanes retained and nonzero.",
     "Documented performance reduction step 3: ball solver position iterations 4 for training; retain original 8 for the independent 2m,30 percent evaluation.",
     "2026-11-13 user authorized V9-only numerical solver investigation; selected TGS128/0, preserving 17mm/3g, all original acceptance thresholds and 1.35x performance gate. Each ball keeps one velocity iteration; scene/island counts can therefore exceed the robot velocity count.",
-    "V11 removes platform/stair-jump training; slope jumps and other terrain tasks are retained. No platform capability is claimed."
+    "V11 removes platform/stair-jump training; slope jumps and other terrain tasks are retained. No platform capability is claimed.",
+    "V12 assigns the 1.5 percent ball quota to standing. Ball geometry and ball-specific rewards are only instantiated by the standalone balls evaluation."
   ],
   "task_fractions": {
-    "stand": 0.105,
+    "stand": 0.12,
     "forward": 0.08,
     "reverse": 0.08,
     "height": 0.05,
@@ -156,8 +157,7 @@
     "airborne": 0.05,
     "slope": 0.11,
     "step_down": 0.08,
-    "bump": 0.06,
-    "balls": 0.015
+    "bump": 0.06
   },
   "jump": {
     "standing_height_m": 0.305,
@@ -397,8 +397,7 @@
     "airborne",
     "slope",
     "step_down",
-    "bump",
-    "balls"
+    "bump"
   ],
   "arc_commands": {
     "probability": 0.5,
@@ -696,7 +695,10 @@
     }
   },
   "balls": {
-    "defer_simulation_until_unlock": true,
+    "evaluation_reward_weights": {
+      "balls_level": -1,
+      "balls_events": 1
+    },
     "diameter_m": 0.017,
     "mass_kg": 0.003,
     "coverage_final": 0.3,
@@ -779,9 +781,7 @@
     "bump_level": -1,
     "bump_speed": 1,
     "bump_body_vz": -2,
-    "bump_events": 1,
-    "balls_level": -1,
-    "balls_events": 1
+    "bump_events": 1
   },
   "retention": {
     "every_updates": 2000,

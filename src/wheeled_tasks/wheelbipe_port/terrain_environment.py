@@ -6,7 +6,6 @@ import math
 import torch
 from isaaclab.utils.math import quat_apply, quat_mul, quat_conjugate
 
-from .terrain_curriculum import TERRAIN_TASKS
 from .terrain_objectives import slope_geometry, slope_height, slope_leg_lengths
 
 
@@ -14,7 +13,6 @@ class TerrainEnvironmentMixin:
     def _spawn_v9_terrain(self, material):
         import isaaclab.sim as sim_utils
         from pxr import Gf, Usd, UsdGeom
-        from .ball_field import BallField
         s = self._early_schedule
         if s.terrain is None:
             return
@@ -52,10 +50,12 @@ class TerrainEnvironmentMixin:
                         cfg.func(path+f"/Bump_{k}",cfg,
                             translation=tuple((offset+offset.new_tensor([along*math.cos(yaw),along*math.sin(yaw),h/2])).tolist()),
                             orientation=(math.cos(yaw/2),0.,0.,math.sin(yaw/2)))
-        self.ball_field = BallField(s,self.cfg.seed)
-        self.ball_field.disabled = getattr(self.cfg,"port_skip_balls_diagnostic",False)
-        if not self.ball_field.disabled:
-            self.ball_field.spawn(self.sim.stage,self.scene.env_prim_paths,self.terrain.env_origins)
+        if "balls" in t.ids:
+            from .ball_field import BallField
+            self.ball_field = BallField(s, self.cfg.seed)
+            self.ball_field.disabled = getattr(self.cfg, "port_skip_balls_diagnostic", False)
+            if not self.ball_field.disabled:
+                self.ball_field.spawn(self.sim.stage, self.scene.env_prim_paths, self.terrain.env_origins)
 
     def _reset_v9_terrain(self, env_ids):
         s,t = self.task_schedule,self.task_schedule.terrain
@@ -77,12 +77,11 @@ class TerrainEnvironmentMixin:
         q = self.reset_lookup.sample(lengths,torch.zeros_like(lengths))
         minimum = self.collision_support.minimum_z(q,root[:,3:7])
         lift = torch.where(s.mask("step_down")[ids] & t.active[ids],t.terrain_height[ids],0.)
-        # Ball tops start at diameter + 1 mm. Allow the declared collision
-        # clearance above them, then let gravity establish support. The bare
-        # floor clearance added below is 2 mm, hence the 1 mm correction.
-        balls = s.spec["balls"]
-        ball_lift = balls["diameter_m"]+balls["reset_clearance_m"]-.001
-        lift += torch.where(s.mask("balls")[ids] & t.active[ids],ball_lift,0.)
+        if self.ball_field is not None:
+            # Account for ball tops and the 2 mm clearance already added to the floor.
+            balls = self.ball_field.cfg
+            ball_lift = balls["diameter_m"]+balls["reset_clearance_m"]-.001
+            lift += torch.where(s.mask("balls")[ids] & t.active[ids],ball_lift,0.)
         root[:,2] += -minimum+.002+lift
         if len(sid):
             cfg = s.spec["slope"]
@@ -102,7 +101,8 @@ class TerrainEnvironmentMixin:
         self.robot.write_joint_state_to_sim(q,torch.zeros_like(q),None,ids)
         self.robot.write_root_state_to_sim(root,ids)
         self.predefined_reset_ground_zero_torque_until_time[ids] = 0.
-        self.ball_field.reset(ids,self.terrain.env_origins)
+        if self.ball_field is not None:
+            self.ball_field.reset(ids,self.terrain.env_origins)
 
     def _com_state(self):
         data,weights = self.robot.data,self._mixed_mass_fractions
@@ -114,12 +114,14 @@ class TerrainEnvironmentMixin:
         heading = quat_apply(data.root_quat_w,data.root_quat_w.new_tensor([1.,0.,0.]).expand(self.num_envs,-1))[:,:2]
         heading = heading/heading.norm(dim=-1,keepdim=True).clamp_min(1e-6)
         speed = (data.root_lin_vel_w[:,:2]*heading).sum(-1)
-        offset = quat_apply(data.body_quat_w[:,self._mixed_wheel_ids],self._mixed_wheel_offset.expand(self.num_envs,-1,-1))
-        omega = data.body_ang_vel_w[:,self._mixed_wheel_ids]
-        center_velocity = data.body_lin_vel_w[:,self._mixed_wheel_ids]+torch.cross(omega,offset,dim=-1)
-        lateral = torch.stack((-heading[:,1],heading[:,0],torch.zeros_like(heading[:,0])),-1)
-        rolling_speed = (omega*lateral[:,None]).sum(-1)*self._mixed_wheel_radius
-        slip = (rolling_speed-(center_velocity[...,:2]*heading[:,None]).sum(-1)).abs().mean(-1)
+        slip = None
+        if self.ball_field is not None:
+            offset = quat_apply(data.body_quat_w[:,self._mixed_wheel_ids],self._mixed_wheel_offset.expand(self.num_envs,-1,-1))
+            omega = data.body_ang_vel_w[:,self._mixed_wheel_ids]
+            center_velocity = data.body_lin_vel_w[:,self._mixed_wheel_ids]+torch.cross(omega,offset,dim=-1)
+            lateral = torch.stack((-heading[:,1],heading[:,0],torch.zeros_like(heading[:,0])),-1)
+            rolling_speed = (omega*lateral[:,None]).sum(-1)*self._mixed_wheel_radius
+            slip = (rolling_speed-(center_velocity[...,:2]*heading[:,None]).sum(-1)).abs().mean(-1)
         _,com_vz = self._com_state()
         root_xy = data.root_pos_w[:,:2]-self.terrain.env_origins[:,:2]
         self.terrain_objectives.observe(age,root_xy,xy,bottom,support,force_z,height,
@@ -135,7 +137,8 @@ class TerrainEnvironmentMixin:
             difficulty = torch.where(s.mask("platform"),s.rise,difficulty)
         difficulty = torch.where(s.mask("slope"),torch.rad2deg(t.slope_angle)*t.active,difficulty)
         difficulty = torch.where(s.mask("step_down") | s.mask("bump"),t.terrain_height*t.active,difficulty)
-        difficulty = torch.where(s.mask("balls"),t.coverage,difficulty)
+        if o.balls is not None:
+            difficulty = torch.where(s.mask("balls"),t.coverage,difficulty)
         stats = level_statistics(s.role,s.task_counts,o.roll,o.pitch,o.hold.radius,o.hold.radius_max,
             o.flight_landing_window,self._mixed_age(),difficulty,self.cfg.port_mixed_spec["level"]["reset_grace_s"])
         for i,task in enumerate(s.tasks):
@@ -178,10 +181,11 @@ class TerrainEnvironmentMixin:
         logs["Mixed/bump/window_tilt_max_deg_mean"] = bump.max_tilt[mask].amax(-1).mean()
         logs["Mixed/bump/speed_ratio_min_mean"] = bump.min_ratio[mask].amin(-1).mean()
         logs["Mixed/bump/height_dev_max_m_mean"] = bump.max_hdev[mask].amax(-1).mean()
-        balls,mask = o.balls,s.mask("balls")
-        logs["Mixed/balls/coverage"] = t.coverage[mask].mean()
-        logs["Mixed/balls/tilt_max_deg_mean"] = balls.max_tilt[mask].mean()
-        logs["Mixed/balls/radius_max_m_mean"] = balls.max_radius[mask].mean()
-        logs["Mixed/balls/wheel_slip_mean_m_s"] = (balls.slip_sum[mask]/balls.samples[mask].clamp_min(1.)).mean()
+        if o.balls is not None:
+            balls,mask = o.balls,s.mask("balls")
+            logs["Mixed/balls/coverage"] = t.coverage[mask].mean()
+            logs["Mixed/balls/tilt_max_deg_mean"] = balls.max_tilt[mask].mean()
+            logs["Mixed/balls/radius_max_m_mean"] = balls.max_radius[mask].mean()
+            logs["Mixed/balls/wheel_slip_mean_m_s"] = (balls.slip_sum[mask]/balls.samples[mask].clamp_min(1.)).mean()
         if not getattr(self,"port_sequence_metrics_in_runner",False):
             logs.update(o.metrics())

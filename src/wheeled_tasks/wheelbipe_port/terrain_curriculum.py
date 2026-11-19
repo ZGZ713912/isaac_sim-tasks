@@ -84,8 +84,9 @@ class TerrainSchedule:
         self.s, self.spec = schedule, schedule.spec
         z = schedule.height
         self.rank = {}
-        self.ids = {task:schedule.mask(task).nonzero().flatten() for task in TERRAIN_TASKS}
-        for task in TERRAIN_TASKS:
+        self.ids = {task:schedule.mask(task).nonzero().flatten()
+                    for task in TERRAIN_TASKS if task in schedule.tasks}
+        for task in self.ids:
             mask = schedule.mask(task)
             self.rank[task] = torch.where(mask, mask.long().cumsum(0)-1, -1)
         for name in ("yaw", "start_x", "start_y", "speed", "yaw_rate", "spin_rpm", "coverage",
@@ -97,7 +98,7 @@ class TerrainSchedule:
         self.terrain_lane = torch.zeros_like(self.active)
         self.segment = torch.full_like(self.mode, -1)
         self.force_full_ball_coverage = False
-        for task in TERRAIN_TASKS:
+        for task in self.ids:
             self.terrain_lane |= schedule.mask(task)
         self.slope_angle = self.fixed("slope", "lane_angles_deg")*math.pi/180.
         self.slope_yaw = 2*math.pi*torch.frac(self.rank["slope"].clamp_min(0)*.6180339887)
@@ -124,7 +125,8 @@ class TerrainSchedule:
             spin_rpm=ramp(u, p["spin"]["rpm_ramp"], p["spin"]["rpm_start"], p["spin"]["rpm_final"]),
             jump_probability=ramp(u, j["probability_ramp"], 0., j["probability_final"]),
             jump_angle=ramp(u, j["angle_limit_ramp"], j["angle_limit_start_deg"], j["angle_limit_final_deg"]),
-            coverage=0. if u < b["coverage_ramp"][0] else ramp(u, b["coverage_ramp"], b["coverage_start"], b["coverage_final"]))
+            coverage=ramp(u, b["coverage_ramp"], b["coverage_start"], b["coverage_final"])
+                if "balls" in self.ids and u >= b["coverage_ramp"][0] else 0.)
 
     def uniform(self, ids, bounds):
         return bounds[0]+(bounds[1]-bounds[0])*self.s.random(len(ids))
@@ -132,7 +134,7 @@ class TerrainSchedule:
     def reset(self, ids, update):
         limits = self.limits(update)
         s = self.s
-        for task in TERRAIN_TASKS:
+        for task in self.ids:
             lane = ids[s.mask(task)[ids]]
             if not len(lane):
                 continue
@@ -206,7 +208,7 @@ class TerrainSchedule:
 
     def update_commands(self, age):
         s = self.s
-        for task in TERRAIN_TASKS:
+        for task in self.ids:
             ids = self.ids[task]
             c, t = self.spec[task], age[ids]
             mode = self.mode[ids]

@@ -351,7 +351,7 @@ class TerrainObjectives:
         self.hold = PositionHold(schedule)
         self.step_down = StepDownObserver(schedule, dt, mass, max_leg_reach=max_leg_reach)
         self.bump = BumpObserver(schedule, dt)
-        self.balls = BallsObserver(schedule)
+        self.balls = BallsObserver(schedule) if "balls" in schedule.tasks else None
         z = schedule.height
         for name in ("air_land_time", "slope_land_time", "jump_land_time", "slope_jump_tilt", "slope_jump_offset",
                      "slope_spin_radius", "slope_spin_tilt", "episode_max_tilt", "speed", "com_vz",
@@ -361,21 +361,28 @@ class TerrainObjectives:
         for name in ("air_landed", "slope_landed", "jump_landed", "spin_started", "spin_finished", "spin_success",
                      "slope_jump_window", "slope_interval_window", "slope_requested", "flight_landing_window"):
             setattr(self,name,torch.zeros_like(z,dtype=torch.bool))
+        outcomes = ("slope", "slope_jump", "step_down", "bump")
+        if self.balls is not None:
+            outcomes += ("balls",)
         self.totals = {task: {key: torch.zeros((),device=z.device,dtype=torch.float64)
             for key in ("completed", "success", "terminated", "tilt_sum", "radius_sum")}
-            for task in ("slope","slope_jump","step_down","bump","balls")}
+            for task in outcomes}
 
     def reset(self, ids):
-        for observer in (self.hold,self.step_down,self.bump,self.balls):
+        for observer in (self.hold,self.step_down,self.bump):
             observer.reset(ids)
+        if self.balls is not None:
+            self.balls.reset(ids)
         for value in vars(self).values():
             if isinstance(value,torch.Tensor):
                 value[ids] = 0
 
     def begin_interval(self, age, xy, command, jump_observer, policy_dt):
         from .terrain_curriculum import JUMP
-        for observer in (self.step_down,self.bump,self.balls):
+        for observer in (self.step_down,self.bump):
             observer.begin_interval()
+        if self.balls is not None:
+            self.balls.begin_interval()
         self.slope_event.zero_()
         self.slope_interval_window.zero_()
         slope_jump = self.s.mask("slope") & (self.s.terrain.mode == JUMP)
@@ -431,12 +438,14 @@ class TerrainObjectives:
                                leg_reach=leg_reach)
         self.bump.observe(age,wheel_xy,self.roll,self.pitch,speed,cmd,
                           height-s.height,nonwheel)
-        hold_radius = torch.where(self.hold.valid,(root_xy-self.hold.anchor).norm(dim=-1),0.)
-        self.balls.observe(root_xy,self.roll,self.pitch,slip,hold_radius=hold_radius)
+        if self.balls is not None:
+            hold_radius = torch.where(self.hold.valid,(root_xy-self.hold.anchor).norm(dim=-1),0.)
+            self.balls.observe(root_xy,self.roll,self.pitch,slip,hold_radius=hold_radius)
 
     def finish(self, timeout, terminated, jump_observer):
         from .terrain_curriculum import JUMP
-        self.balls.finish(timeout,terminated)
+        if self.balls is not None:
+            self.balls.finish(timeout,terminated)
         self.step_down.success_event &= ~terminated
         self.step_down.success &= ~terminated
         self.spin_success &= ~terminated
@@ -480,7 +489,8 @@ class TerrainObjectives:
         terms.update(self.hold.reward_terms())
         terms.update(self.step_down.reward_terms(r,p,self.speed,s.commands[:,0],self.com_vz,policy_dt))
         terms.update(self.bump.reward_terms(r,p,self.speed,s.commands[:,0],self.body_vz,policy_dt))
-        terms.update(self.balls.reward_terms(r,p,policy_dt))
+        if self.balls is not None:
+            terms.update(self.balls.reward_terms(r,p,policy_dt))
         return terms
 
     def metrics(self):

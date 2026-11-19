@@ -63,7 +63,7 @@ def scenario_grid(suite, *, update=20000, tasks=None):
             add("balls","balls",friction=.35,mode="spin100",coverage=.3,height=.305)
     else:
         raise ValueError("Unknown V9 evaluation suite: "+suite)
-    if tasks is not None:
+    if tasks is not None and suite != "balls":
         cells = [cell for cell in cells if cell["task"] in tasks]
     for index,cell in enumerate(cells):
         cell["name"] = cell["kind"]+"_"+"_".join(f"{k}={v}" for k,v in cell.items() if k not in ("kind","task","name"))
@@ -74,8 +74,14 @@ def scenario_grid(suite, *, update=20000, tasks=None):
 def scenario_override(spec, cell, target_envs):
     """Keep one control lane per other task and exactly target_envs test lanes."""
     task = cell["task"]
-    count = target_envs+len(spec["tasks"])-1
-    patch = dict(task_fractions={name:(target_envs if name == task else 1)/count for name in spec["tasks"]})
+    tasks = spec["tasks"]
+    patch = {}
+    if task == "balls" and task not in tasks:
+        tasks = [*tasks, task]
+        patch["tasks"] = tasks
+        patch["terrain_reward_weights"] = spec["balls"]["evaluation_reward_weights"]
+    count = target_envs+len(tasks)-1
+    patch["task_fractions"] = {name:(target_envs if name == task else 1)/count for name in tasks}
     duration = 8. if task in ("slope","bump") else 6.
     if cell.get("motion_probe"):
         duration = 10.
@@ -206,7 +212,8 @@ class ScenarioRecorder:
         if o is not None:
             v["strip_success"] += o.bump.success_count
             v["strip_failure"] += o.bump.failure_count
-            v["slip_sum"] += o.balls.slip_sum/o.balls.samples.clamp_min(1.)*active
+            if o.balls is not None:
+                v["slip_sum"] += o.balls.slip_sum/o.balls.samples.clamp_min(1.)*active
             landed = self.mask & o.slope_landed
             first_land = landed & ~self.slide_seen
             self.landing_xy[first_land] = xy[first_land]

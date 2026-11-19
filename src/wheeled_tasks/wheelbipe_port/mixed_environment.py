@@ -81,7 +81,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 max_leg_reach = reaches-reaches.new_tensor([hips["L_joint1"], hips["R_joint1"]])
             self.terrain_objectives = TerrainObjectives(self.task_schedule, self.physics_dt, mass,
                                                        max_leg_reach=max_leg_reach)
-            self.ball_field.bind(self.sim, course_update=getattr(self.cfg, "port_start_completed_updates", 0))
+            if self.ball_field is not None:
+                self.ball_field.bind(self.sim, course_update=getattr(self.cfg, "port_start_completed_updates", 0))
 
     def _mixed_enabled(self):
         return self.task_schedule is not None and not hasattr(self, "eval_command")
@@ -429,7 +430,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 timeout |= schedule.mask("platform") & (
                     self._mixed_age() >= self.cfg.port_mixed_spec["platform"]["episode_seconds"])
             if self.terrain_objectives is not None:
-                for task in ("slope","step_down","bump","balls"):
+                for task in schedule.terrain.ids:
                     timeout |= schedule.mask(task) & (self._mixed_age() >= self.cfg.port_mixed_spec[task]["episode_seconds"])
                 self.terrain_objectives.finish(timeout,terminate,self.jump_observer)
             evaluation = self.cfg.port_mixed_spec.get("evaluation")

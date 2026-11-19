@@ -84,13 +84,11 @@ V11 随训练 profile 加载 `contracts/wheelbipe_real2sim_v11.json`。该合同
 
 `Port/cornering/*` 用原有训练 event 记录内倾、伸达差、速度与偏航误差和轮端承载。独立 `--suite arc` 专测 1.5/2.7 m/s、0.305/0.42 m 高度命令和四个前后左右方向。先直行 2 s，再入弯，8 s 时回直行。专项判据同时检查持续行驶、偏航、终止和腿部伸达差。较轻轮承载及 ≤2 N 的 5 ms 样本占比单列为诊断，实际离地和 2 ms 容差仍按长期验收口径测量。
 
-## V12 延后小球模拟和减振权重
+## V12 减振权重和小球专项评测
 
-训练入口用 `--training-profile foundation-jump-v12 --physics-hz 400 --policy-hz 50` 选择该版本，反馈 PD 为 200 Hz。V12 沿用 V11 的 real2sim、观测和课程任务。针对 V10 录包中腿与轮力矩在约 10 Hz 的同频摆动，V12 将 6–14 Hz 腿共转和轮力矩带通奖励权重由 −0.6、−0.4 调为 −1.2、−0.8。新轮目标致饱和代价权重为 −0.6，沿用 V11 的计分条件。三项仍通过现有 `Mixed/reward/*` 和 `Port/oscillation/*` TensorBoard 指标观察，站立三档高度和直行分别做固定指令回放。
+训练入口用 `--training-profile foundation-jump-v12 --physics-hz 400 --policy-hz 50` 选择该版本，反馈 PD 为 200 Hz。针对 V10 录包中腿与轮力矩在约 10 Hz 的同频摆动，V12 将 6–14 Hz 腿共转和轮力矩带通奖励权重由 −0.6、−0.4 调为 −1.2、−0.8。新轮目标致饱和代价权重为 −0.6。三项通过现有 `Mixed/reward/*` 和 `Port/oscillation/*` TensorBoard 指标观察，站立三档高度和直行分别做固定指令回放。
 
-`balls.defer_simulation_until_unlock` 在 V12 启用。场景初始化创建小球和张量视图，锁定阶段停用刚体模拟和碰撞并跳过姿态及速度写入。默认 20,000 次更新的课程在第 12,000 次更新解锁。之后第一次重置小球车道时启用并唤醒刚体，沿用课程的覆盖率、布局及随机数序列。缩放课程仍使用同一解锁时钟。
-
-`BallField/simulated_bodies` 记录实际参与模拟的小球数。训练按 PPO 更新记录，评测按策略步记录。小球速度和最低高度在刚体启用后开始记录。
+V12 将原来小球的 1.5% 训练配额转给站立，站立配额为 12%。主训练用 `BallField/simulated_bodies` 记录零小球刚体。球场的几何、材料和判据由 `scripts/evaluate_wheelbipe_scenarios.py --suite balls --training-profile foundation-jump-v12` 的独立 0-PPO 评测加载。
 
 ## 普通平移目标
 

@@ -359,8 +359,9 @@ def main():
             if getattr(env, "cornering", None) is not None:
                 receipt["cornering_metrics"] = {tag:float(value)
                     for tag,value in env.cornering.take_metrics().items()}
-            if getattr(env, "ball_field", None) is not None:
-                receipt["ball_field"] = env.ball_field.diagnostics(env.terrain.env_origins)
+            if getattr(env, "terrain_objectives", None) is not None:
+                receipt["ball_field"] = (env.ball_field.diagnostics(env.terrain.env_origins)
+                    if env.ball_field is not None else dict(count=0, simulated_bodies=0))
         elif args.mode in ("train","benchmark"):
             env.port_sequence_metrics_in_runner = True
             runner = OnPolicyRunner(wrapped,agent.to_dict(),log_dir=str(args.output),device=args.device)
@@ -414,7 +415,8 @@ def main():
                     if env.terrain_objectives is not None:
                         for tag,value in env.terrain_objectives.metrics().items():
                             runner.writer.add_scalar(tag,value,values["it"])
-                        field = env.ball_field.diagnostics(env.terrain.env_origins)
+                        field = (env.ball_field.diagnostics(env.terrain.env_origins)
+                            if env.ball_field is not None else dict(count=0, simulated_bodies=0))
                         receipt["ball_field_update_sample"] = field
                         runner.writer.add_scalar("BallField/simulated_bodies",field["simulated_bodies"],values["it"])
                         if field["simulated_bodies"]:
