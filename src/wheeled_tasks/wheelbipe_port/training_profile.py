@@ -20,8 +20,9 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v8": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v8.json"),
                  "foundation-jump-v9": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v9.json"),
                  "foundation-jump-v10": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v10.json"),
-                 "foundation-jump-v11": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v11.json")}
-SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11")
+                 "foundation-jump-v11": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v11.json"),
+                 "foundation-jump-v12": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v12.json")}
+SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12")
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
 
@@ -62,7 +63,7 @@ def specification(name="foundation-v1", course_updates=None):
     if course_updates is None:
         return spec
     if name not in SCALABLE or type(course_updates) is not int or course_updates <= 0:
-        raise ValueError("Course scaling requires foundation-jump-v4..v11 and a positive update budget")
+        raise ValueError("Course scaling requires foundation-jump-v4..v12 and a positive update budget")
     original = spec["total_updates"]
     scale = lambda update: round(update*course_updates/original)
     for row in spec["phases"]:
@@ -172,13 +173,13 @@ def configure_profile(cfg, name, *, course_updates=None):
     if "real2sim" in spec:
         from .real2sim import load
         cfg.port_real2sim = load(spec["real2sim"])
-    if name == "foundation-jump-v11":
+    if name in ("foundation-jump-v11", "foundation-jump-v12"):
         from .real2sim import V11_SCHEMA
         calibration = cfg.port_real2sim or {}
         if (calibration.get("schema") != V11_SCHEMA
                 or spec.get("native_physics_hz") != calibration["leg_transmission"]["native_physics_hz"]
                 or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
-            raise ValueError("V11 requires the complete V11 real2sim calibration contract")
+            raise ValueError(f"{name} requires the complete V11 real2sim calibration contract")
     cfg.port_ppo_overrides = dict(spec.get("ppo_overrides", {}))
     if set(cfg.port_ppo_overrides) - {"init_noise_std"}:
         raise ValueError("Only the declared PPO init_noise_std override is supported")

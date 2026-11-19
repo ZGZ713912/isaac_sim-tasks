@@ -81,7 +81,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 max_leg_reach = reaches-reaches.new_tensor([hips["L_joint1"], hips["R_joint1"]])
             self.terrain_objectives = TerrainObjectives(self.task_schedule, self.physics_dt, mass,
                                                        max_leg_reach=max_leg_reach)
-            self.ball_field.bind(self.sim)
+            self.ball_field.bind(self.sim, course_update=getattr(self.cfg, "port_start_completed_updates", 0))
 
     def _mixed_enabled(self):
         return self.task_schedule is not None and not hasattr(self, "eval_command")

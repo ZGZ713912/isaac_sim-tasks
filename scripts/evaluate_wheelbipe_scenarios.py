@@ -48,15 +48,16 @@ def main():
     p.add_argument("--rise", type=float, default=.2)
     p.add_argument("--speeds", type=float, nargs="+", default=[.5, .75, 1.])
     p.add_argument("--randomization-strength", type=float, default=0.)
-    p.add_argument("--training-profile", choices=("foundation-jump-v7", "foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11"), default="foundation-jump-v7")
+    p.add_argument("--training-profile", choices=("foundation-jump-v7", "foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12"), default="foundation-jump-v7")
     p.add_argument("--python", default=sys.executable)
     a = p.parse_args()
-    if a.suite == "arc" and a.training_profile != "foundation-jump-v11":
+    no_platform_profiles = ("foundation-jump-v11", "foundation-jump-v12")
+    if a.suite == "arc" and a.training_profile not in no_platform_profiles:
         p.error("The arc suite requires the V11 cornering objective")
     if a.suite != "platform":
         return evaluate_suite(a)
-    if a.training_profile == "foundation-jump-v11":
-        raise ValueError("V11 does not train or evaluate the platform task")
+    if a.training_profile in no_platform_profiles:
+        raise ValueError(f"{a.training_profile} does not train or evaluate the platform task")
     a.output.mkdir(parents=True, exist_ok=False)
     rows = []
     for speed in a.speeds:
@@ -86,7 +87,7 @@ def evaluate_suite(a):
     from wheeled_tasks.wheelbipe_port.training_profile import specification
     from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid,scenario_override,retention_warnings
     from torch.utils.tensorboard import SummaryWriter
-    if a.training_profile not in ("foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11") and not (a.suite == "regression" and a.training_profile == "foundation-jump-v8"):
+    if a.training_profile not in ("foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12") and not (a.suite == "regression" and a.training_profile == "foundation-jump-v8"):
         raise ValueError("V9 suites require --training-profile foundation-jump-v9")
     if a.episodes < 1 or a.num_envs < 1:
         raise ValueError("Positive episode and target-lane counts are required")
