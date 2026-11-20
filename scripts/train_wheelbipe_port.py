@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -31,7 +32,7 @@ def sha(path):
 
 def main():
     from wheeled_tasks.wheelbipe_port.training_profile import (
-        PHYSICS_CHOICES, POLICY_HZ, apply_simulation_clock, physics_frequency, solver_settings, specification,
+        PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS, apply_simulation_clock, physics_frequency, solver_settings, specification,
     )
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -53,7 +54,11 @@ def main():
     parser.add_argument("--steps",type=int,default=500)
     parser.add_argument("--randomization-profile",default="requested")
     parser.add_argument("--randomization-strength",type=float,default=1.)
-    parser.add_argument("--training-profile",choices=("legacy","foundation-v1","foundation-v2","foundation-jump-v1","foundation-jump-v2","foundation-jump-v3","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12"),default="legacy")
+    parser.add_argument("--training-profile",choices=("legacy", *PROFILE_PATHS),default="legacy")
+    parser.add_argument("--caps-spatial-weight", type=float,
+        help="V13 spatial action smoothness weight; 0 disables this loss term")
+    parser.add_argument("--caps-temporal-weight", type=float,
+        help="V13 temporal action smoothness weight; 0 disables this loss term")
     parser.add_argument("--gas-feedforward",action=argparse.BooleanOptionalAction,default=None,
         help="Explicitly override cancellation of the physical spring torque; the spring itself is retained")
     parser.add_argument("--solver-type",choices=("tgs","pgs"),default=None,
@@ -101,6 +106,15 @@ def main():
             profile = specification(args.training_profile,args.course_updates)
         elif args.course_updates is not None:
             raise ValueError("Legacy training does not support course scaling")
+        caps = profile.get("caps")
+        for key, value in (("spatial_weight", args.caps_spatial_weight),
+                           ("temporal_weight", args.caps_temporal_weight)):
+            if value is not None:
+                if caps is None or args.mode not in ("train", "benchmark"):
+                    raise ValueError("CAPS weight overrides require the V13 learner")
+                if not math.isfinite(value) or value < 0.:
+                    raise ValueError("CAPS weights must be finite and nonnegative")
+                caps[key] = value
         args.physics_hz = physics_frequency(profile, args.physics_hz)
         control_defaults = profile.get("control", {})
         if args.mode == "train" and args.course_updates is not None and args.iterations != args.course_updates:
@@ -206,6 +220,10 @@ def main():
         cfg.rewards["port_leg_target_projection"] = -args.leg_target_projection_penalty
         from wheeled_tasks.wheelbipe_port.training_profile import configure_profile,apply_phase
         configure_profile(cfg,args.training_profile,course_updates=args.course_updates)
+        if caps is not None:
+            from wheeled_tasks.wheelbipe_port.action_smoothness import validate_settings
+            validate_settings(caps, args.policy_hz)
+            cfg.port_mixed_spec["caps"] = caps
         from wheeled_tasks.wheelbipe_port.training_profile import apply_control_overrides
         apply_control_overrides(cfg,kp=args.leg_kp,kd=args.leg_kd,
             overtravel=args.leg_target_overtravel_rad,
@@ -220,7 +238,7 @@ def main():
             cfg.port_skip_balls_diagnostic = args.benchmark_without_balls
             cfg.port_benchmark_full_ball_coverage = True
         if args.training_profile in ("foundation-v1","foundation-v2","foundation-jump-v1",
-                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12"):
+                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13"):
             apply_phase(cfg,cfg.port_start_completed_updates+args.motion_update_offset)
         if args.gas_feedforward is not None:
             cfg.port_gas_feedforward = args.gas_feedforward
@@ -300,6 +318,8 @@ def main():
             raise ValueError("A loop was inserted into the reduced-coordinate tree")
         if env.robot.num_joints!=18 or env.robot.num_bodies!=21:
             raise ValueError("Full v2.0.2 topology differs")
+        if caps is not None:
+            native["caps"] = caps
         receipt.update(status="native_started",native=native)
         save(path,receipt)
         agent = (WheelbipeV14FlatPPORunnerCfg if args.task=="flat" else WheelbipeV14RoughPPORunnerCfg)()
@@ -364,7 +384,12 @@ def main():
                     if env.ball_field is not None else dict(count=0, simulated_bodies=0))
         elif args.mode in ("train","benchmark"):
             env.port_sequence_metrics_in_runner = True
-            runner = OnPolicyRunner(wrapped,agent.to_dict(),log_dir=str(args.output),device=args.device)
+            if caps is not None and (caps["spatial_weight"] or caps["temporal_weight"]):
+                from wheeled_tasks.wheelbipe_port.smoothness_ppo import ActionSmoothnessRunner
+                runner = ActionSmoothnessRunner(wrapped, agent.to_dict(), plant=env, settings=caps,
+                    log_dir=str(args.output), device=args.device)
+            else:
+                runner = OnPolicyRunner(wrapped,agent.to_dict(),log_dir=str(args.output),device=args.device)
             if runner.alg.optimizer.state and args.resume is None:
                 raise ValueError("A fresh experiment must start with empty Adam")
             runner._prepare_logging_writer()
@@ -386,6 +411,8 @@ def main():
             original_log = runner.log
             def log_progress(values,*log_args,**log_kwargs):
                 original_log(values,*log_args,**log_kwargs)
+                for tag, value in getattr(runner.alg, "smoothness_metrics", {}).items():
+                    runner.writer.add_scalar(tag, value, values["it"])
                 if args.training_profile.startswith("foundation-jump-"):
                     from wheeled_tasks.wheelbipe_port.mixed_curriculum import rollout_metrics
                     storage = runner.alg.storage

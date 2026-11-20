@@ -1,0 +1,150 @@
+# Copyright (c) 2021-2025, ETH Zurich and NVIDIA CORPORATION
+# SPDX-License-Identifier: BSD-3-Clause
+# PPO update adapted from RSL-RL v3.0.1. See docs/third_party/rsl_rl/LICENSE.
+"""Add CAPS to the feed-forward Wheelbipe actor's native PPO objective."""
+from __future__ import annotations
+
+from functools import partial
+
+import torch
+from rsl_rl.algorithms import PPO
+from rsl_rl.modules import ActorCritic
+from rsl_rl.runners import OnPolicyRunner
+
+from .action_smoothness import (
+    FRAME_SIZE, HISTORY_LENGTH, STANDING_TASKS, WHEEL_ACTIONS,
+    ObservationPerturbation, StandstillGate, temporal_indices,
+)
+
+
+class ActionSmoothnessPPO(PPO):
+    def __init__(self, policy, *, settings, gate, sample_gate, policy_dt, **kwargs):
+        super().__init__(policy, **kwargs)
+        self.gate = gate
+        self.sample_gate = sample_gate
+        self.spatial_weight = settings["spatial_weight"]
+        self.temporal_weight = settings["temporal_weight"]
+        self.sample_limit = settings["max_samples_per_batch"]
+        self.perturb = ObservationPerturbation(settings, policy_dt, self.device)
+        self.smoothness_metrics = {}
+
+    def init_storage(self, training_type, num_envs, num_transitions_per_env, obs, actions_shape):
+        super().init_storage(training_type, num_envs, num_transitions_per_env, obs, actions_shape)
+        self.quiet = torch.zeros((num_transitions_per_env, num_envs, 2),
+                                 dtype=torch.bool, device=self.device)
+
+    def act(self, obs):
+        self.quiet[self.storage.step].copy_(self.sample_gate())
+        return super().act(obs)
+
+    def process_env_step(self, obs, rewards, dones, extras):
+        finished = dones.reshape(-1).bool()
+        self.quiet[self.storage.step].masked_fill_(finished[:, None], False)
+        self.gate.reset(finished)
+        super().process_env_step(obs, rewards, dones, extras)
+
+    def _draw(self, indices):
+        if len(indices) <= self.sample_limit:
+            return indices
+        offsets = torch.randint(len(indices), (self.sample_limit,), device=self.device)
+        return indices[offsets]
+
+    def _wheel_pair_loss(self, first, second):
+        means = self.policy.act_inference({"policy": torch.cat((first, second))})
+        first_wheels, second_wheels = means[:, WHEEL_ACTIONS].chunk(2)
+        return (first_wheels-second_wheels).square().mean()
+
+    def _regularization(self, policy_obs, spatial_ids, temporal_ids):
+        spatial = temporal = policy_obs.new_zeros(())
+        if self.spatial_weight and len(spatial_ids):
+            obs = policy_obs[self._draw(spatial_ids)]
+            spatial = self._wheel_pair_loss(obs, self.perturb(obs))
+        if self.temporal_weight and len(temporal_ids):
+            ids = self._draw(temporal_ids)
+            temporal = self._wheel_pair_loss(policy_obs[ids], policy_obs[ids-self.storage.num_envs])
+        return spatial, temporal, self.spatial_weight*spatial+self.temporal_weight*temporal
+
+    def _adapt_learning_rate(self, mu, sigma, old_mu, old_sigma):
+        if self.desired_kl is None or self.schedule != "adaptive":
+            return
+        with torch.inference_mode():
+            kl = torch.sum(
+                torch.log(sigma/old_sigma+1.e-5)
+                + (torch.square(old_sigma)+torch.square(old_mu-mu))/(2.*torch.square(sigma))
+                - .5, dim=-1).mean()
+            if kl > self.desired_kl*2.:
+                self.learning_rate = max(1.e-5, self.learning_rate/1.5)
+            elif kl < self.desired_kl/2. and kl > 0.:
+                self.learning_rate = min(1.e-2, self.learning_rate*1.5)
+            for group in self.optimizer.param_groups:
+                group["lr"] = self.learning_rate
+
+    def update(self):
+        # RSL-RL provides storage, sampling, GAE and the optimizer. The pinned
+        # feed-forward update inserts the extra loss before the shared backward.
+        policy_obs = self.storage.observations["policy"].flatten(0, 1)
+        spatial_ids = self.quiet[:, :, 0].flatten().nonzero().flatten()
+        temporal_ids = temporal_indices(self.quiet[:, :, 1], self.storage.dones)
+        total_samples = policy_obs.shape[0]
+        self.smoothness_metrics = {
+            "CAPS/spatial_samples": len(spatial_ids),
+            "CAPS/spatial_sample_fraction": len(spatial_ids)/total_samples,
+            "CAPS/temporal_pairs": len(temporal_ids),
+            "CAPS/temporal_pair_fraction": len(temporal_ids)/total_samples,
+        }
+        metrics = policy_obs.new_zeros(6)
+        batches = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        for obs, actions, old_values, advantages, returns, old_log_prob, old_mu, old_sigma, _, _ in batches:
+            if self.normalize_advantage_per_mini_batch:
+                with torch.no_grad():
+                    advantages = (advantages-advantages.mean())/(advantages.std()+1.e-8)
+            self.policy.act(obs)
+            log_prob = self.policy.get_actions_log_prob(actions)
+            value = self.policy.evaluate(obs)
+            entropy = self.policy.entropy.mean()
+            self._adapt_learning_rate(self.policy.action_mean, self.policy.action_std, old_mu, old_sigma)
+
+            ratio = torch.exp(log_prob-old_log_prob.squeeze())
+            advantage = advantages.squeeze()
+            surrogate_loss = torch.maximum(
+                -advantage*ratio, -advantage*ratio.clamp(1.-self.clip_param, 1.+self.clip_param)).mean()
+            value_error = (value-returns).square()
+            if self.use_clipped_value_loss:
+                clipped = old_values+(value-old_values).clamp(-self.clip_param, self.clip_param)
+                value_error = torch.maximum(value_error, (clipped-returns).square())
+            value_loss = value_error.mean()
+            spatial, temporal, smoothness = self._regularization(policy_obs, spatial_ids, temporal_ids)
+            loss = surrogate_loss+self.value_loss_coef*value_loss-self.entropy_coef*entropy+smoothness
+            self.optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
+            self.optimizer.step()
+            metrics += torch.stack((value_loss, surrogate_loss, entropy, spatial, temporal, smoothness)).detach()
+
+        self.storage.clear()
+        names = ("value_function", "surrogate", "entropy", "caps_spatial", "caps_temporal", "caps_weighted")
+        return dict(zip(names, (metrics/(self.num_mini_batches*self.num_learning_epochs)).tolist(), strict=True))
+
+
+class ActionSmoothnessRunner(OnPolicyRunner):
+    """Keep the stock runner and select the standing objective for this profile."""
+
+    def __init__(self, env, train_cfg, *, plant, settings, **kwargs):
+        self.plant = plant
+        self.smoothness_settings = settings
+        super().__init__(env, train_cfg, **kwargs)
+
+    def _construct_algorithm(self, obs):
+        if (self.is_distributed or self.policy_cfg.pop("class_name") != "ActorCritic"
+                or self.alg_cfg.pop("class_name") != "PPO" or self.alg_cfg.get("rnd_cfg") is not None
+                or self.alg_cfg.get("symmetry_cfg") is not None or self.cfg["obs_groups"]["policy"] != ["policy"]
+                or obs["policy"].shape[-1] != FRAME_SIZE*HISTORY_LENGTH or self.env.num_actions != 6):
+            raise ValueError("Standing action smoothness requires the single-device Wheelbipe feed-forward PPO ABI")
+        policy = ActorCritic(obs, self.cfg["obs_groups"], self.env.num_actions, **self.policy_cfg)
+        flat_lanes = torch.stack([self.plant.task_schedule.mask(task) for task in STANDING_TASKS]).any(0)
+        gate = StandstillGate(self.smoothness_settings, flat_lanes, self.plant.step_dt)
+        alg = ActionSmoothnessPPO(policy, settings=self.smoothness_settings, gate=gate,
+            sample_gate=partial(self.plant.sample_standstill, gate), policy_dt=self.plant.step_dt,
+            device=self.device, **self.alg_cfg)
+        alg.init_storage("rl", self.env.num_envs, self.num_steps_per_env, obs, [self.env.num_actions])
+        return alg
