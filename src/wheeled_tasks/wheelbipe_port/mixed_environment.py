@@ -307,11 +307,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 eligible &= ~self.terrain_objectives.step_down.interval_window
         return speed,eligible
 
-    def sample_standstill(self, gate):
+    def sample_action_smoothness(self, gate):
         data = self.robot.data
         force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
-        return gate.sample(self.command, self.height_cmd, data.root_lin_vel_w,
-            data.root_ang_vel_b[:, 2], data.projected_gravity_b[:, 2], force_z)
+        return gate.sample(self.command, self.height_cmd, data.root_lin_vel_b[:, :2],
+            data.root_lin_vel_w[:, 2], data.root_ang_vel_b[:, 2], data.projected_gravity_b[:, 2], force_z)
 
     def _pre_physics_step(self, actions):
         if self.oscillation is not None:

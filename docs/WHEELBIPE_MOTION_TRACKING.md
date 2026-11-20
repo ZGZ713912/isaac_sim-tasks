@@ -90,14 +90,15 @@ V11 随训练 profile 加载 `contracts/wheelbipe_real2sim_v11.json`。该合同
 
 V12 将原来小球的 1.5% 训练配额转给站立，站立配额为 12%。主训练用 `BallField/simulated_bodies` 记录零小球刚体。球场的几何、材料和判据由 `scripts/evaluate_wheelbipe_scenarios.py --suite balls --training-profile foundation-jump-v12` 的独立 0-PPO 评测加载。
 
-## V13 平地近静止动作平滑
+## V13 平地站立和匀速行驶的动作平滑
 
 用 `--training-profile foundation-jump-v13 --physics-hz 400 --policy-hz 50` 启用 CAPS。V13 沿用 V12 的课程、real2sim、200 Hz 反馈和带通振荡奖励。CAPS 用确定性 actor 均值的最后两个输出计算轮速目标差，在 PPO 更新的同一次反向传播中计入损失。回报、探索采样和价值目标沿用原训练流程。部署继续使用五帧 175D 观测与六维动作。[CAPS 原论文](https://arxiv.org/abs/2012.06644)
 
 - 空间项对五帧观测施加 10–12 Hz 的连续相位扰动。俯仰陀螺幅值为 0.05 rad/s，每侧髋膝共转速度幅值为 0.10 rad/s。同侧两轴共享扰动。轮速目标的尺度使用归一化动作单位，初始损失权重为 0.2。
 - 时间项比较同环境、同回合的相邻合格帧，初始权重为 0.002。每个 PPO mini-batch 分别从该 rollout 的合格观测和连续帧对中均匀抽取至多 256 份。两项权重可分别通过 `--caps-spatial-weight` 和 `--caps-temporal-weight` 选择，零权重关闭对应计算。
-- 平地站立、前进和倒退车道需要连续 0.5 s 双轮承重、接近直立、低车身速度且指令稳定。空间项覆盖前后指令绝对值不超过 0.25 m/s 的近静止段，时间项只覆盖不超过 0.04 m/s 的指令。两项都要求实际平面速度不超过 0.06 m/s，偏航指令绝对值不超过 0.20 rad/s。指令变化、单轮失载、车速升高和复位会重新开始计时。高速冲刺、急转、跳跃和地形车道由原 PPO 目标引导。急刹时，零速指令与实际减速分别检测，回到低速并稳定后才计入正则。
-- `CAPS/spatial_samples` 与 `CAPS/temporal_pairs` 记录每轮 rollout 覆盖量，`Loss/caps_spatial`、`Loss/caps_temporal` 记录归一化轮动作平方差，`Loss/caps_weighted` 记录计入 PPO 的加权损失。回放验收分别观察中位站立 10–12 Hz 腿轮 RMS、平面漂移、低速起步，以及跳跃、急停和转向的响应。
+- 合格样本来自平地站立、前进和倒退车道。两轮连续承重、接近直立、指令稳定以及同一种运动状态都需要持续 0.5 s，偏航指令绝对值须在 0.20 rad/s 内。指令变化、单轮失载和复位会重新计时。近静止空间样本要求实际平面速度不超过 0.06 m/s、平面指令不超过 0.25 m/s。时间项只用近静止且指令不超过 0.04 m/s 的相邻样本。
+- 匀速直行和倒退只使用空间项。前后指令绝对值至少为 0.08 m/s，实际纵向速度同向且低通速度至少为 0.08 m/s。平面速度跟踪误差容差为 0.09 m/s 加前后指令绝对值的 12%。用两级时间常数各为 0.12 s 的速度低通估计加速度，平面低频加速度须在 0.35 m/s² 内，瞬时速度与低通速度差须在 0.18 m/s 内。低通仅用于挑选训练样本，抖动仍保留在 actor 的传感器观测中。启动、刹车、急转、跳跃和地形课目保留原 PPO 目标。切零后的刹车段须等实际速度降下来并满足近静止条件，才重新加入正则。
+- `CAPS/spatial_standstill_samples` 与 `CAPS/spatial_cruise_samples` 分别记录两种空间样本数，`CAPS/temporal_pairs` 记录时间帧对覆盖量。 `Loss/caps_spatial`、`Loss/caps_temporal` 记录归一化轮动作平方差，`Loss/caps_weighted` 记录计入 PPO 的加权损失。回放验收分别观察站立、匀速前进和匀速倒退的 10–12 Hz 腿轮 RMS，也检查平面漂移、速度跟踪、起步、急停、转向和跳跃。
 
 ## 普通平移目标
 

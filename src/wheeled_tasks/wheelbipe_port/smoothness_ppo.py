@@ -12,8 +12,8 @@ from rsl_rl.modules import ActorCritic
 from rsl_rl.runners import OnPolicyRunner
 
 from .action_smoothness import (
-    FRAME_SIZE, HISTORY_LENGTH, STANDING_TASKS, WHEEL_ACTIONS,
-    ObservationPerturbation, StandstillGate, temporal_indices,
+    FLAT_TRANSLATION_TASKS, FRAME_SIZE, HISTORY_LENGTH, WHEEL_ACTIONS,
+    ObservationPerturbation, SteadyMotionGate, temporal_indices,
 )
 
 
@@ -30,16 +30,16 @@ class ActionSmoothnessPPO(PPO):
 
     def init_storage(self, training_type, num_envs, num_transitions_per_env, obs, actions_shape):
         super().init_storage(training_type, num_envs, num_transitions_per_env, obs, actions_shape)
-        self.quiet = torch.zeros((num_transitions_per_env, num_envs, 2),
-                                 dtype=torch.bool, device=self.device)
+        self.eligibility = torch.zeros(
+            (num_transitions_per_env, num_envs, 3), dtype=torch.bool, device=self.device)
 
     def act(self, obs):
-        self.quiet[self.storage.step].copy_(self.sample_gate())
+        self.eligibility[self.storage.step].copy_(self.sample_gate())
         return super().act(obs)
 
     def process_env_step(self, obs, rewards, dones, extras):
         finished = dones.reshape(-1).bool()
-        self.quiet[self.storage.step].masked_fill_(finished[:, None], False)
+        self.eligibility[self.storage.step].masked_fill_(finished[:, None], False)
         self.gate.reset(finished)
         super().process_env_step(obs, rewards, dones, extras)
 
@@ -83,11 +83,15 @@ class ActionSmoothnessPPO(PPO):
         # RSL-RL provides storage, sampling, GAE and the optimizer. The pinned
         # feed-forward update inserts the extra loss before the shared backward.
         policy_obs = self.storage.observations["policy"].flatten(0, 1)
-        spatial_ids = self.quiet[:, :, 0].flatten().nonzero().flatten()
-        temporal_ids = temporal_indices(self.quiet[:, :, 1], self.storage.dones)
+        spatial_mask, temporal_mask, cruising_mask = self.eligibility.unbind(dim=-1)
+        spatial_ids = spatial_mask.flatten().nonzero().flatten()
+        temporal_ids = temporal_indices(temporal_mask, self.storage.dones)
+        cruise_samples = int(cruising_mask.sum())
         total_samples = policy_obs.shape[0]
         self.smoothness_metrics = {
             "CAPS/spatial_samples": len(spatial_ids),
+            "CAPS/spatial_standstill_samples": len(spatial_ids)-cruise_samples,
+            "CAPS/spatial_cruise_samples": cruise_samples,
             "CAPS/spatial_sample_fraction": len(spatial_ids)/total_samples,
             "CAPS/temporal_pairs": len(temporal_ids),
             "CAPS/temporal_pair_fraction": len(temporal_ids)/total_samples,
@@ -127,7 +131,7 @@ class ActionSmoothnessPPO(PPO):
 
 
 class ActionSmoothnessRunner(OnPolicyRunner):
-    """Keep the stock runner and select the standing objective for this profile."""
+    """Keep the stock runner and select the CAPS objective for this profile."""
 
     def __init__(self, env, train_cfg, *, plant, settings, **kwargs):
         self.plant = plant
@@ -139,12 +143,12 @@ class ActionSmoothnessRunner(OnPolicyRunner):
                 or self.alg_cfg.pop("class_name") != "PPO" or self.alg_cfg.get("rnd_cfg") is not None
                 or self.alg_cfg.get("symmetry_cfg") is not None or self.cfg["obs_groups"]["policy"] != ["policy"]
                 or obs["policy"].shape[-1] != FRAME_SIZE*HISTORY_LENGTH or self.env.num_actions != 6):
-            raise ValueError("Standing action smoothness requires the single-device Wheelbipe feed-forward PPO ABI")
+            raise ValueError("CAPS requires the single-device Wheelbipe feed-forward PPO ABI")
         policy = ActorCritic(obs, self.cfg["obs_groups"], self.env.num_actions, **self.policy_cfg)
-        flat_lanes = torch.stack([self.plant.task_schedule.mask(task) for task in STANDING_TASKS]).any(0)
-        gate = StandstillGate(self.smoothness_settings, flat_lanes, self.plant.step_dt)
+        flat_lanes = torch.stack([self.plant.task_schedule.mask(task) for task in FLAT_TRANSLATION_TASKS]).any(0)
+        gate = SteadyMotionGate(self.smoothness_settings, flat_lanes, self.plant.step_dt)
         alg = ActionSmoothnessPPO(policy, settings=self.smoothness_settings, gate=gate,
-            sample_gate=partial(self.plant.sample_standstill, gate), policy_dt=self.plant.step_dt,
+            sample_gate=partial(self.plant.sample_action_smoothness, gate), policy_dt=self.plant.step_dt,
             device=self.device, **self.alg_cfg)
         alg.init_storage("rl", self.env.num_envs, self.num_steps_per_env, obs, [self.env.num_actions])
         return alg

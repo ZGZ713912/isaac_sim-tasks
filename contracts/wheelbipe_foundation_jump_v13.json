@@ -1,6 +1,6 @@
 {
   "schema": "wheelbipe-foundation-jump-v13",
-  "status": "standing_action_smoothness_candidate_not_behavior_qualified",
+  "status": "steady_motion_action_smoothness_candidate_not_behavior_qualified",
   "policy_hz": 50,
   "native_physics_hz": 400,
   "feedback_pd_hz": 200,
@@ -383,14 +383,24 @@
   },
   "caps": {
     "settle_s": 0.5,
-    "spatial_max_command_m_s": 0.25,
+    "standstill_max_command_m_s": 0.25,
     "temporal_max_command_m_s": 0.04,
     "max_command_yaw_rad_s": 0.2,
-    "max_body_planar_m_s": 0.06,
+    "standstill_max_speed_m_s": 0.06,
     "max_body_vertical_m_s": 0.1,
     "max_body_yaw_rad_s": 0.3,
     "max_tilt_deg": 12.0,
     "min_wheel_force_n": 2.0,
+    "cruise": {
+      "min_command_m_s": 0.08,
+      "min_actual_speed_m_s": 0.08,
+      "max_lateral_command_m_s": 0.03,
+      "velocity_filter_tau_s": 0.12,
+      "max_acceleration_m_s2": 0.35,
+      "max_velocity_residual_m_s": 0.18,
+      "tracking_error_floor_m_s": 0.09,
+      "tracking_error_fraction": 0.12
+    },
     "command_tolerance": [
       0.005,
       0.005,

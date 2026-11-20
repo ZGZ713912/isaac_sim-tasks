@@ -1,4 +1,4 @@
-"""Training-only eligibility and observation pairs for standing action smoothness."""
+"""Training-only eligibility and observation pairs for steady action smoothness."""
 from __future__ import annotations
 
 import math
@@ -6,19 +6,24 @@ import math
 import torch
 
 
-STANDING_TASKS = ("stand", "forward", "reverse")
+FLAT_TRANSLATION_TASKS = ("stand", "forward", "reverse")
 FRAME_SIZE = 35
 HISTORY_LENGTH = 5
 WHEEL_ACTIONS = slice(4, 6)
 
 
 def validate_settings(settings, policy_hz):
-    positive = ("settle_s", "spatial_max_command_m_s", "temporal_max_command_m_s",
-                "max_command_yaw_rad_s", "max_body_planar_m_s", "max_body_vertical_m_s",
+    positive = ("settle_s", "standstill_max_command_m_s", "temporal_max_command_m_s",
+                "max_command_yaw_rad_s", "standstill_max_speed_m_s", "max_body_vertical_m_s",
                 "max_body_yaw_rad_s", "max_tilt_deg", "min_wheel_force_n",
                 "pitch_rate_amplitude_rad_s", "leg_common_amplitude_rad_s")
+    cruise_keys = ("min_command_m_s", "min_actual_speed_m_s", "max_lateral_command_m_s",
+                   "velocity_filter_tau_s", "max_acceleration_m_s2", "max_velocity_residual_m_s",
+                   "tracking_error_floor_m_s", "tracking_error_fraction")
+    cruise = settings["cruise"]
     weights = ("spatial_weight", "temporal_weight")
-    if any(not math.isfinite(settings[k]) or settings[k] <= 0 for k in positive):
+    if (any(not math.isfinite(settings[k]) or settings[k] <= 0 for k in positive)
+            or any(not math.isfinite(cruise[k]) or cruise[k] <= 0 for k in cruise_keys)):
         raise ValueError("CAPS eligibility and perturbation scales must be positive and finite")
     if any(not math.isfinite(settings[k]) or settings[k] < 0 for k in weights):
         raise ValueError("CAPS loss weights must be finite and nonnegative")
@@ -26,48 +31,87 @@ def validate_settings(settings, policy_hz):
     tolerance = settings["command_tolerance"]
     sample_count = settings["max_samples_per_batch"]
     if (not 0 < lower < upper < policy_hz/2
-            or not settings["temporal_max_command_m_s"] <= settings["spatial_max_command_m_s"]
+            or settings["temporal_max_command_m_s"] > settings["standstill_max_command_m_s"]
+            or cruise["min_actual_speed_m_s"] <= settings["standstill_max_speed_m_s"]
+            or cruise["min_command_m_s"] <= settings["temporal_max_command_m_s"]
             or not 0 < settings["max_tilt_deg"] < 90
             or len(tolerance) != 4 or any(not math.isfinite(v) or v <= 0 for v in tolerance)
             or type(sample_count) is not int or sample_count < 1):
         raise ValueError("Invalid CAPS band, command thresholds, or sample budget")
 
 
-class StandstillGate:
-    """Require uninterrupted quiet time after changes in command, support or motion."""
+class SteadyMotionGate:
+    """Identify settled standstill and straight travel at the policy clock."""
 
     def __init__(self, settings, flat_lanes, policy_dt):
         self.settings = settings
         self.flat_lanes = flat_lanes
+        self.policy_dt = policy_dt
         self.settle_steps = math.ceil(settings["settle_s"]/policy_dt-1.e-9)
         self.upright_limit = math.cos(math.radians(settings["max_tilt_deg"]))
+        self.velocity_blend = -math.expm1(-policy_dt/settings["cruise"]["velocity_filter_tau_s"])
         self.anchor = torch.zeros((len(flat_lanes), 4), device=flat_lanes.device)
         self.tolerance = self.anchor.new_tensor(settings["command_tolerance"])
-        self.quiet_steps = torch.full_like(flat_lanes, -1, dtype=torch.long)
+        self.velocity_stage = torch.zeros_like(self.anchor[:, :2])
+        self.filtered_velocity = torch.zeros_like(self.velocity_stage)
+        self.velocity_ready = torch.zeros_like(flat_lanes)
+        self.mode = torch.zeros_like(flat_lanes, dtype=torch.long)
+        self.quiet_steps = torch.zeros_like(self.mode)
 
     def reset(self, dones):
-        self.quiet_steps.masked_fill_(dones, -1)
+        self.velocity_ready.masked_fill_(dones, False)
+        self.mode.masked_fill_(dones, 0)
+        self.quiet_steps.masked_fill_(dones, 0)
 
-    def sample(self, command, height, linear_velocity, yaw_rate, gravity_z, wheel_force_z):
-        s = self.settings
+    def sample(self, command, height, planar_velocity, vertical_velocity, yaw_rate, gravity_z, wheel_force_z):
+        """Return spatial, temporal, and cruising-spatial eligibility per lane."""
+        s, c = self.settings, self.settings["cruise"]
         reference = torch.cat((command, height[:, None]), dim=1)
-        command_speed = command[:, :2].norm(dim=1)
-        steady = (self.flat_lanes
-                  & (command_speed <= s["spatial_max_command_m_s"])
-                  & (command[:, 2].abs() <= s["max_command_yaw_rad_s"])
-                  & (linear_velocity[:, :2].norm(dim=1) <= s["max_body_planar_m_s"])
-                  & (linear_velocity[:, 2].abs() <= s["max_body_vertical_m_s"])
-                  & (yaw_rate.abs() <= s["max_body_yaw_rad_s"])
-                  & (-gravity_z >= self.upright_limit)
-                  & (wheel_force_z >= s["min_wheel_force_n"]).all(dim=1)
-                  & torch.isfinite(height))
-        same = (steady & (self.quiet_steps >= 0)
+        command_xy = command[:, :2]
+        commanded_speed = command_xy.norm(dim=1)
+        grounded = (self.flat_lanes
+                    & (command[:, 2].abs() <= s["max_command_yaw_rad_s"])
+                    & (vertical_velocity.abs() <= s["max_body_vertical_m_s"])
+                    & (yaw_rate.abs() <= s["max_body_yaw_rad_s"])
+                    & (-gravity_z >= self.upright_limit)
+                    & (wheel_force_z >= s["min_wheel_force_n"]).all(dim=1)
+                    & torch.isfinite(height))
+        stationary = (grounded
+                      & (commanded_speed <= s["standstill_max_command_m_s"])
+                      & (planar_velocity.norm(dim=1) <= s["standstill_max_speed_m_s"]))
+
+        # Two low-pass stages attenuate the 10–12 Hz component before
+        # differentiating speed for eligibility. The actor observes its usual history.
+        ready = self.velocity_ready[:, None]
+        previous = self.filtered_velocity
+        self.velocity_stage.copy_(torch.where(ready,
+            torch.lerp(self.velocity_stage, planar_velocity, self.velocity_blend), planar_velocity))
+        filtered = torch.where(ready,
+            torch.lerp(previous, self.velocity_stage, self.velocity_blend), planar_velocity)
+        accel = (filtered-previous).norm(dim=1)/self.policy_dt
+        forward_command = command[:, 0]
+        forward_speed = filtered[:, 0]*forward_command.sign()
+        max_error = c["tracking_error_floor_m_s"]+c["tracking_error_fraction"]*forward_command.abs()
+        cruising = (grounded
+                    & (forward_command.abs() >= c["min_command_m_s"])
+                    & (command[:, 1].abs() <= c["max_lateral_command_m_s"])
+                    & (forward_speed >= c["min_actual_speed_m_s"])
+                    & (planar_velocity[:, 0]*forward_command > 0.)
+                    & ((filtered-command_xy).norm(dim=1) <= max_error)
+                    & ((planar_velocity-filtered).norm(dim=1) <= c["max_velocity_residual_m_s"])
+                    & ((accel <= c["max_acceleration_m_s2"]) | ~self.velocity_ready))
+        self.filtered_velocity.copy_(filtered)
+        self.velocity_ready.fill_(True)
+
+        mode = torch.where(cruising, 2, stationary.long())
+        same = ((mode != 0) & (mode == self.mode)
                 & ((reference-self.anchor).abs() <= self.tolerance).all(dim=1))
         self.anchor.copy_(torch.where(same[:, None], self.anchor, reference))
-        self.quiet_steps.copy_(torch.where(same, self.quiet_steps+1, steady.long()-1))
-        spatial = self.quiet_steps >= self.settle_steps
-        temporal = spatial & (command_speed <= s["temporal_max_command_m_s"])
-        return torch.stack((spatial, temporal), dim=1)
+        self.quiet_steps.copy_(torch.where(same, self.quiet_steps+1, 0))
+        self.mode.copy_(mode)
+        settled = self.quiet_steps >= self.settle_steps
+        temporal = settled & (mode == 1) & (commanded_speed <= s["temporal_max_command_m_s"])
+        return torch.stack((settled, temporal, settled & (mode == 2)), dim=1)
 
 
 class ObservationPerturbation:
