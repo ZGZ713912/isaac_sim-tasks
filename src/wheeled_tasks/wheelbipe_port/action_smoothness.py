@@ -42,7 +42,8 @@ def validate_settings(settings, policy_hz):
         raise ValueError("Invalid CAPS band, command thresholds, or sample budget")
     if (recovery := settings.get("recovery")) is not None:
         values = (recovery["support_memory_s"], recovery["low_stance_height_m"],
-                  recovery["slow_reverse_max_m_s"], recovery["min_arc_yaw_rad_s"])
+                  recovery["slow_reverse_max_m_s"], recovery["min_arc_yaw_rad_s"],
+                  recovery["height_motion_max_rate_m_s"])
         if (any(not math.isfinite(value) or value <= 0. for value in values)
                 or sample_count < len(RECOVERY_BUCKETS)):
             raise ValueError("Invalid command-conditioned CAPS coverage")
@@ -151,6 +152,8 @@ class GroundedRecoveryGate:
         self.height_lanes = height_lanes
         self.anchor = torch.zeros((len(lanes), 4), device=lanes.device)
         self.tolerance = self.anchor.new_tensor(settings["command_tolerance"])
+        self.previous_height = torch.zeros(len(lanes), device=lanes.device)
+        self.height_step_limit = settings["recovery"]["height_motion_max_rate_m_s"]*policy_dt
         self.settle_steps = math.ceil(settings["settle_s"]/policy_dt)
         self.support_steps = math.ceil(settings["recovery"]["support_memory_s"]/policy_dt)
         self.reference_ticks = torch.zeros_like(lanes, dtype=torch.int32)
@@ -165,24 +168,28 @@ class GroundedRecoveryGate:
         s = self.settings
         r = s["recovery"]
         reference = torch.cat((command, height[:, None]), dim=1)
-        stable = (self.reference_ticks > 0) & ((reference-self.anchor).abs() <= self.tolerance).all(-1)
+        inside = (reference-self.anchor).abs() <= self.tolerance
+        gentle_height = self.height_lanes & ((height-self.previous_height).abs() <= self.height_step_limit)
+        stable = (self.reference_ticks > 0) & inside[:, :3].all(-1) & (inside[:, 3] | gentle_height)
+        self.previous_height.copy_(height)
         self.anchor.copy_(torch.where(stable[:, None], self.anchor, reference))
         self.reference_ticks.copy_(torch.where(stable, (self.reference_ticks+1).clamp_max(self.settle_steps+1), 1))
         supported = (wheel_force_z >= s["min_wheel_force_n"]).all(-1)
         self.support_ticks_left.copy_(torch.where(supported, self.support_steps, (self.support_ticks_left-1).clamp_min(0)))
         spatial = (self.lanes & (self.support_ticks_left > 0) & (self.reference_ticks > self.settle_steps)
                    & (-gravity_z >= .5) & torch.isfinite(reference).all(-1))
-        temporal = spatial & supported & (-gravity_z >= self.temporal_upright)
+        temporal = spatial & supported & (-gravity_z >= self.temporal_upright) & ~self.height_lanes
         speed = command[:, :2].norm(dim=-1)
         cruising = spatial & (speed > s["temporal_max_command_m_s"])
         turning = command[:, 2].abs() >= r["min_arc_yaw_rad_s"]
-        low = spatial & ~turning & (speed <= s["temporal_max_command_m_s"]) & (height <= r["low_stance_height_m"])
-        reverse = spatial & ~turning & (command[:, 0] < -s["temporal_max_command_m_s"]) & (
+        heights = spatial & self.height_lanes
+        steady = spatial & ~heights
+        low = steady & ~turning & (speed <= s["temporal_max_command_m_s"]) & (height <= r["low_stance_height_m"])
+        reverse = steady & ~turning & (command[:, 0] < -s["temporal_max_command_m_s"]) & (
             command[:, 0] >= -r["slow_reverse_max_m_s"])
-        arc = spatial & turning & (command[:, 0].abs() >= s["cruise"]["min_command_m_s"])
-        remaining = spatial & ~(low | reverse | arc)
-        heights = remaining & self.height_lanes
-        return torch.stack((spatial, temporal, cruising, low, reverse, arc, heights, remaining & ~heights), dim=-1)
+        arc = steady & turning & (command[:, 0].abs() >= s["cruise"]["min_command_m_s"])
+        remaining = steady & ~(low | reverse | arc)
+        return torch.stack((spatial, temporal, cruising, low, reverse, arc, heights, remaining), dim=-1)
 
 
 def temporal_indices(mask, dones):

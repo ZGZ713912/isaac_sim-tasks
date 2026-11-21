@@ -211,6 +211,29 @@ def test_common_wheel_loss_preserves_differential_signal():
     assert ActionSmoothnessPPO._wheel_pair_loss(Projection(), base, forward).item() == 4.
 
 
+def test_continuous_height_lanes_sample_slow_spatial_windows_only():
+    root = Path(__file__).resolve().parents[1]
+    study = json.loads((root/"contracts/wheelbipe_oscillation_recovery_v1.json").read_text())
+    cfg = settings() | study["caps"]
+    gate = GroundedRecoveryGate(cfg, torch.tensor([True, True]), torch.tensor([True, False]), .02)
+    command = torch.zeros((2, 3))
+    zero = torch.zeros(2)
+    gravity = -torch.ones(2)
+    support = torch.full((2, 2), 20.)
+    admitted = []
+    for tick in range(200):
+        rate_limited_wave = .325+.095*math.sin(tick*.02*math.tau*.25)
+        height = torch.full((2,), rate_limited_wave)
+        masks = gate.sample(command, height, command[:, :2], zero, zero, gravity, support)
+        admitted.append(masks)
+    admitted = torch.stack(admitted)
+    assert admitted[:, 0, 6].sum() > 15
+    assert not admitted[:, 0, 1].any()
+    # A large new height request interrupts spatial samples immediately.
+    masks = gate.sample(command, height+.04, command[:, :2], zero, zero, gravity, support)
+    assert not masks.any()
+
+
 @pytest.mark.parametrize("eligibility", [[False, False, False], [True, True, False], [True, False, True]])
 def test_actor_update_with_and_without_eligible_samples(eligibility):
     td = pytest.importorskip("tensordict")

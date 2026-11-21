@@ -46,6 +46,8 @@ class BodyRingingObjectives:
         self.tolerance = self.anchor.new_tensor([.005, .005, .01, .003])
         self.command_ticks = torch.zeros(count, dtype=torch.int32, device=device)
         self.support_ticks = torch.zeros_like(self.command_ticks)
+        self.contact_ticks_left = torch.zeros_like(self.command_ticks)
+        self.support_acquired = torch.zeros_like(self.command_ticks, dtype=torch.bool)
         self.filter_ready = torch.zeros_like(self.command_ticks, dtype=torch.bool)
         self.z1 = torch.zeros((count, len(coefficients), len(SIGNALS)), device=device)
         self.z2 = torch.zeros_like(self.z1)
@@ -58,6 +60,8 @@ class BodyRingingObjectives:
     def reset(self, ids):
         self.command_ticks[ids] = 0
         self.support_ticks[ids] = 0
+        self.contact_ticks_left[ids] = 0
+        self.support_acquired[ids] = False
         self.filter_ready[ids] = False
 
     def begin_interval(self, command, height):
@@ -71,11 +75,13 @@ class BodyRingingObjectives:
 
     def observe(self, signal, wheel_force_z, ready):
         usable = ready & torch.isfinite(signal).all(-1)
-        support = (wheel_force_z >= self.settings["min_wheel_force_n"]).all(-1)
-        increased = (self.support_ticks+1).clamp_max(self.support_grace+self.support_memory)
-        decreased = (self.support_ticks-1).clamp_min(0)
-        self.support_ticks.copy_(torch.where(usable, torch.where(support, increased, decreased), 0))
-        paid = usable & (self.support_ticks >= self.support_grace)
+        contact = wheel_force_z >= self.settings["min_wheel_force_n"]
+        self.support_acquired.copy_(usable & (self.support_acquired | contact.all(-1)))
+        contact_memory = torch.where(contact.any(-1), self.support_memory, (self.contact_ticks_left-1).clamp_min(0))
+        self.contact_ticks_left.copy_(torch.where(self.support_acquired, contact_memory, 0))
+        recent_support = self.contact_ticks_left > 0
+        self.support_ticks.copy_(torch.where(recent_support, (self.support_ticks+1).clamp_max(self.support_grace), 0))
+        paid = recent_support & (self.support_ticks >= self.support_grace)
         valid = usable[:, None, None]
         drive = self.b*torch.where(valid, signal[:, None, :], 0.)
         initialized = self.filter_ready[:, None, None] & valid

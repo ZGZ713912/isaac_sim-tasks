@@ -58,3 +58,25 @@ def test_step_discounts_first_frames_and_support_survives_single_dropout():
     force[0, 0] = 20.
     term.observe(torch.full((2, 3), 2.), force, valid)
     assert term.samples.tolist() == [0, 1]
+
+
+def test_repeated_asymmetric_support_does_not_hide_ringing():
+    root = Path(__file__).resolve().parents[1]
+    config = json.loads((root/"contracts/wheelbipe_oscillation_recovery_v1.json").read_text())["body_ringing"]
+    term = BodyRingingObjectives(config, 2, .005, .02, "cpu")
+    cmd = torch.zeros((2, 3))
+    h = torch.full((2,), .305)
+    ready = torch.ones(2, dtype=torch.bool)
+    force = torch.tensor([[20., 20.], [20., 0.]])
+    rate = torch.ones((2, 3))
+    term.begin_interval(cmd, h)
+    term.observe(rate, force, ready)
+    for tick in range(term.support_grace+5):
+        force[0] = force.new_tensor([20., 0.] if tick%2 else [0., 20.])
+        term.observe(rate, force, ready)
+    assert term.samples.tolist() == [7, 0]
+    term.begin_interval(cmd, h)
+    term.observe(rate, force, torch.zeros_like(ready))
+    for _ in range(term.support_grace+5):
+        term.observe(rate, force, ready)
+    assert term.samples.tolist() == [0, 0]
