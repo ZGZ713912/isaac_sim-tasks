@@ -59,6 +59,8 @@ def main():
         help="V13 spatial action smoothness weight; 0 disables this loss term")
     parser.add_argument("--caps-temporal-weight", type=float,
         help="V13 temporal action smoothness weight; 0 disables this loss term")
+    parser.add_argument("--oscillation-study", choices=("caps", "caps-and-ringing"),
+        help="Compare command-conditioned CAPS with and without the V14 chassis ringing costs")
     parser.add_argument("--gas-feedforward",action=argparse.BooleanOptionalAction,default=None,
         help="Explicitly override cancellation of the physical spring torque; the spring itself is retained")
     parser.add_argument("--solver-type",choices=("tgs","pgs"),default=None,
@@ -107,6 +109,18 @@ def main():
         elif args.course_updates is not None:
             raise ValueError("Legacy training does not support course scaling")
         caps = profile.get("caps")
+        study = None
+        body_ringing = None
+        if args.oscillation_study is not None:
+            study_path = ROOT/"contracts/wheelbipe_oscillation_recovery_v1.json"
+            study = json.loads(study_path.read_text())
+            if (study["schema"] != "wheelbipe-oscillation-recovery-v1"
+                    or args.training_profile != study["base_profile"] or args.mode not in ("train", "preflight")):
+                raise ValueError("The oscillation study requires the V13 mixed profile in train or preflight mode")
+            caps = {**caps, **study["caps"]}
+            study_pin = dict(variant=args.oscillation_study, schema=study["schema"], sha256=sha(study_path))
+            if args.oscillation_study == "caps-and-ringing":
+                body_ringing = study["body_ringing"]
         for key, value in (("spatial_weight", args.caps_spatial_weight),
                            ("temporal_weight", args.caps_temporal_weight)):
             if value is not None:
@@ -224,6 +238,13 @@ def main():
             from wheeled_tasks.wheelbipe_port.action_smoothness import validate_settings
             validate_settings(caps, args.policy_hz)
             cfg.port_mixed_spec["caps"] = caps
+        if study is not None:
+            cfg.port_mixed_spec["oscillation_study"] = study_pin
+            if body_ringing is not None:
+                cfg.port_mixed_spec["body_ringing"] = body_ringing
+                cfg.rewards.update(body_ringing["reward_weights"])
+            effective = json.dumps(cfg.port_mixed_spec, sort_keys=True, separators=(",", ":")).encode()
+            cfg.port_profile_sha256 = hashlib.sha256(effective).hexdigest()
         from wheeled_tasks.wheelbipe_port.training_profile import apply_control_overrides
         apply_control_overrides(cfg,kp=args.leg_kp,kd=args.leg_kd,
             overtravel=args.leg_target_overtravel_rad,
@@ -320,6 +341,8 @@ def main():
             raise ValueError("Full v2.0.2 topology differs")
         if caps is not None:
             native["caps"] = caps
+        if study is not None:
+            native["oscillation_study"] = study_pin
         receipt.update(status="native_started",native=native)
         save(path,receipt)
         agent = (WheelbipeV14FlatPPORunnerCfg if args.task=="flat" else WheelbipeV14RoughPPORunnerCfg)()
@@ -376,6 +399,9 @@ def main():
             if getattr(env, "oscillation", None) is not None:
                 receipt["oscillation_metrics"] = {tag:float(value)
                     for tag,value in env.oscillation.take_metrics().items()}
+            if getattr(env, "body_ringing", None) is not None:
+                receipt["body_ringing_metrics"] = {tag:float(value)
+                    for tag,value in env.body_ringing.take_metrics().items()}
             if getattr(env, "cornering", None) is not None:
                 receipt["cornering_metrics"] = {tag:float(value)
                     for tag,value in env.cornering.take_metrics().items()}
@@ -435,6 +461,9 @@ def main():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.oscillation is not None:
                         for tag, value in env.oscillation.take_metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.body_ringing is not None:
+                        for tag, value in env.body_ringing.take_metrics().items():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.cornering is not None:
                         for tag, value in env.cornering.take_metrics().items():

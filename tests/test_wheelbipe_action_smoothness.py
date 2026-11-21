@@ -1,12 +1,14 @@
 from copy import deepcopy
 from importlib.metadata import version
 import math
+import json
+from pathlib import Path
 
 import pytest
 import torch
 
 from wheeled_tasks.wheelbipe_port.action_smoothness import (
-    ObservationPerturbation, SteadyMotionGate, temporal_indices, validate_settings,
+    GroundedRecoveryGate, ObservationPerturbation, SteadyMotionGate, temporal_indices, validate_settings,
 )
 from wheeled_tasks.wheelbipe_port.training_profile import specification
 
@@ -152,6 +154,61 @@ def test_temporal_pairs_join_consecutive_samples_of_the_same_lane():
     mask = torch.tensor([[True, True], [True, True], [False, True], [True, True]])
     done = torch.tensor([[True, False], [False, False], [False, True], [False, False]])[:, :, None]
     assert temporal_indices(mask, done).tolist() == [3, 5]
+
+
+def test_grounded_recovery_samples_unsteady_motion_and_preserves_command_transients():
+    root = Path(__file__).resolve().parents[1]
+    study = json.loads((root/"contracts/wheelbipe_oscillation_recovery_v1.json").read_text())
+    cfg = settings() | study["caps"]
+    validate_settings(cfg, 50)
+    gate = GroundedRecoveryGate(cfg, torch.tensor([True]*4+[False]),
+                                torch.tensor([False]*3+[True, False]), .02)
+    command = torch.tensor([[0., 0., 0.], [-.2, 0., 0.], [-.2, 0., .7], [0., 0., 0.], [0., 0., 0.]])
+    height = torch.tensor([.23, .305, .305, .34, .305])
+    gravity_z = -torch.ones(5)
+    support = torch.full((5, 2), 20.)
+
+    def measure():
+        # Large actual rates must not exclude the spatial loss for steady intent.
+        return gate.sample(command, height, torch.full((5, 2), .5), torch.full((5,), .2),
+                           torch.full((5,), .7), gravity_z, support)
+
+    for _ in range(gate.settle_steps):
+        assert not measure().any()
+    active = measure()
+    assert active[:, 0].tolist() == [True]*4+[False]
+    torch.testing.assert_close(active[:, 3:], torch.eye(5, dtype=torch.bool) & active[:, :1])
+
+    support[0, 0] = 0.
+    command[1, 0] = .8
+    height[3] += .03
+    active = measure()
+    assert active[0, :2].tolist() == [True, False]
+    assert not active[[1, 3]].any()
+    for _ in range(gate.support_steps):
+        active = measure()
+    assert not active[0].any()
+    gate.reset(torch.arange(5) == 2)
+    assert not measure()[2].any()
+
+
+def test_common_wheel_loss_preserves_differential_signal():
+    pytest.importorskip("rsl_rl")
+    from wheeled_tasks.wheelbipe_port.smoothness_ppo import ActionSmoothnessPPO
+
+    class Identity:
+        def act_inference(self, obs):
+            return obs["policy"]
+
+    class Projection:
+        policy = Identity()
+        wheel_forward_sign = torch.tensor([1., -1.])
+
+    base = torch.zeros((1, 6))
+    yaw = torch.tensor([[0., 0., 0., 0., 2., 2.]])
+    forward = torch.tensor([[0., 0., 0., 0., 2., -2.]])
+    assert ActionSmoothnessPPO._wheel_pair_loss(Projection(), base, yaw).item() == 0.
+    assert ActionSmoothnessPPO._wheel_pair_loss(Projection(), base, forward).item() == 4.
 
 
 @pytest.mark.parametrize("eligibility", [[False, False, False], [True, True, False], [True, False, True]])

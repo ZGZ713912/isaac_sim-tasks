@@ -7,6 +7,8 @@ import torch
 
 
 FLAT_TRANSLATION_TASKS = ("stand", "forward", "reverse")
+RECOVERY_TASKS = (*FLAT_TRANSLATION_TASKS, "height", "turn", "dash", "spin")
+RECOVERY_BUCKETS = ("low_stance", "slow_reverse", "arc", "height", "other")
 FRAME_SIZE = 35
 HISTORY_LENGTH = 5
 WHEEL_ACTIONS = slice(4, 6)
@@ -38,6 +40,12 @@ def validate_settings(settings, policy_hz):
             or len(tolerance) != 4 or any(not math.isfinite(v) or v <= 0 for v in tolerance)
             or type(sample_count) is not int or sample_count < 1):
         raise ValueError("Invalid CAPS band, command thresholds, or sample budget")
+    if (recovery := settings.get("recovery")) is not None:
+        values = (recovery["support_memory_s"], recovery["low_stance_height_m"],
+                  recovery["slow_reverse_max_m_s"], recovery["min_arc_yaw_rad_s"])
+        if (any(not math.isfinite(value) or value <= 0. for value in values)
+                or sample_count < len(RECOVERY_BUCKETS)):
+            raise ValueError("Invalid command-conditioned CAPS coverage")
 
 
 class SteadyMotionGate:
@@ -132,6 +140,49 @@ class ObservationPerturbation:
         phase = 2*math.pi*torch.rand((len(obs), 1, 3), device=obs.device)
         wave = torch.sin(phase+2*math.pi*frequency*self.history_time_s[None, :, None])
         return obs+(wave@self.scales).flatten(1)
+
+
+class GroundedRecoveryGate:
+    """Use settled intent and recent support to include struggling trajectories."""
+
+    def __init__(self, settings, lanes, height_lanes, policy_dt):
+        self.settings = settings
+        self.lanes = lanes
+        self.height_lanes = height_lanes
+        self.anchor = torch.zeros((len(lanes), 4), device=lanes.device)
+        self.tolerance = self.anchor.new_tensor(settings["command_tolerance"])
+        self.settle_steps = math.ceil(settings["settle_s"]/policy_dt)
+        self.support_steps = math.ceil(settings["recovery"]["support_memory_s"]/policy_dt)
+        self.reference_ticks = torch.zeros_like(lanes, dtype=torch.int32)
+        self.support_ticks_left = torch.zeros_like(self.reference_ticks)
+        self.temporal_upright = math.cos(math.radians(settings["max_tilt_deg"]))
+
+    def reset(self, dones):
+        self.reference_ticks.masked_fill_(dones, 0)
+        self.support_ticks_left.masked_fill_(dones, 0)
+
+    def sample(self, command, height, _planar_velocity, _vertical_velocity, _yaw_rate, gravity_z, wheel_force_z):
+        s = self.settings
+        r = s["recovery"]
+        reference = torch.cat((command, height[:, None]), dim=1)
+        stable = (self.reference_ticks > 0) & ((reference-self.anchor).abs() <= self.tolerance).all(-1)
+        self.anchor.copy_(torch.where(stable[:, None], self.anchor, reference))
+        self.reference_ticks.copy_(torch.where(stable, (self.reference_ticks+1).clamp_max(self.settle_steps+1), 1))
+        supported = (wheel_force_z >= s["min_wheel_force_n"]).all(-1)
+        self.support_ticks_left.copy_(torch.where(supported, self.support_steps, (self.support_ticks_left-1).clamp_min(0)))
+        spatial = (self.lanes & (self.support_ticks_left > 0) & (self.reference_ticks > self.settle_steps)
+                   & (-gravity_z >= .5) & torch.isfinite(reference).all(-1))
+        temporal = spatial & supported & (-gravity_z >= self.temporal_upright)
+        speed = command[:, :2].norm(dim=-1)
+        cruising = spatial & (speed > s["temporal_max_command_m_s"])
+        turning = command[:, 2].abs() >= r["min_arc_yaw_rad_s"]
+        low = spatial & ~turning & (speed <= s["temporal_max_command_m_s"]) & (height <= r["low_stance_height_m"])
+        reverse = spatial & ~turning & (command[:, 0] < -s["temporal_max_command_m_s"]) & (
+            command[:, 0] >= -r["slow_reverse_max_m_s"])
+        arc = spatial & turning & (command[:, 0].abs() >= s["cruise"]["min_command_m_s"])
+        remaining = spatial & ~(low | reverse | arc)
+        heights = remaining & self.height_lanes
+        return torch.stack((spatial, temporal, cruising, low, reverse, arc, heights, remaining & ~heights), dim=-1)
 
 
 def temporal_indices(mask, dones):

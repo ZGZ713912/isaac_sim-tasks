@@ -1,0 +1,29 @@
+{
+  "schema": "wheelbipe-oscillation-recovery-v1",
+  "base_profile": "foundation-jump-v13",
+  "caps": {
+    "settle_s": 0.34,
+    "perturbation_band_hz": [5.5, 14.0],
+    "recovery": {
+      "support_memory_s": 0.12,
+      "low_stance_height_m": 0.27,
+      "slow_reverse_max_m_s": 0.32,
+      "min_arc_yaw_rad_s": 0.2
+    }
+  },
+  "body_ringing": {
+    "bands_hz": [[5.5, 9.0], [9.0, 14.0]],
+    "command_grace_s": 0.24,
+    "transition_scale": 0.2,
+    "support_grace_s": 0.10,
+    "support_memory_s": 0.12,
+    "min_wheel_force_n": 2.0,
+    "normalization": [0.18, 0.025, 1.25],
+    "deadband": [0.02, 0.002, 0.15],
+    "reward_weights": {
+      "chassis_pitch_ringing": -0.65,
+      "chassis_roll_ringing": -0.35,
+      "wheel_common_ringing": -0.35
+    }
+  }
+}
