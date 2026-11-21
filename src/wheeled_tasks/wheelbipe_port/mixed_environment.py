@@ -56,8 +56,6 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             if not self._step_up_leg_sensor_ids:
                 raise ValueError("Step-up requires the named leg contact bodies")
             allowed = {base, *self._step_up_leg_sensor_ids}
-            self._step_up_support_reset_ids = [i for i in self._reset_contact_link_idx if i in allowed]
-            self._reset_contact_link_idx = [i for i in self._reset_contact_link_idx if i not in allowed]
             self._step_up_other_undesired_ids = [i for i in self._undesired_contact_link_idx if i not in allowed]
             self._step_up_hip_ids = [self.motor_ids[i] for i in (0, 3)]
             lower, _ = self.collision_support.bounds["base_link"]
@@ -172,9 +170,6 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         value = super()._get_height_reward_target_height()
         if self.cornering is not None:
             value = torch.where(self.cornering.active, self.cornering.height, value)
-        if self.step_up_observer is not None:
-            step = self.step_up_observer
-            value = torch.where(step.high_stance_target_mask(), step.c["high_stance_height_m"], value)
         return value
 
     def _tuck_compensation_eligible(self):
@@ -505,12 +500,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
 
     def _apply_termination_duration(self, terminate, **kwargs):
         step = self.step_up_observer
-        if step is not None and self._step_up_support_reset_ids:
-            # Restore the inherited contact test for every lane outside the
-            # ascent support window, before the original duration filter.
-            forces = self.contact_sensor.data.net_forces_w[:, self._step_up_support_reset_ids]
-            contact = (forces.norm(dim=-1) > 1.).any(-1)
-            terminate = terminate | (contact & ~step.support_allowed() & ~self._numerical_safety_reset_buf)
+        if step is not None:
+            # Inherited immediate numerical checks are combined after this hook.
+            terminate = step.mask_physical_termination(terminate)
         return super()._apply_termination_duration(terminate, **kwargs)
 
     def _get_dones(self):
@@ -521,8 +513,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             jump = schedule.mask("jump") | schedule.mask("airborne")
             timeout |= jump & (self._mixed_age() >= self.cfg.port_mixed_spec["jump"]["episode_seconds"])
             if schedule.has_platform:
-                timeout |= schedule.mask("platform") & (
-                    self._mixed_age() >= self.cfg.port_mixed_spec["platform"]["episode_seconds"])
+                platform_end = self._mixed_age() >= self.cfg.port_mixed_spec["platform"]["episode_seconds"]
+                timeout |= schedule.mask("platform") & platform_end
+                if self.step_up_observer is not None:
+                    timeout = torch.where(self.step_up_observer.lanes(), platform_end, timeout)
             if self.terrain_objectives is not None:
                 for task in schedule.terrain.ids:
                     timeout |= schedule.mask(task) & (self._mixed_age() >= self.cfg.port_mixed_spec[task]["episode_seconds"])
@@ -558,12 +552,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             step = self.step_up_observer
             transient = transient | step.transitioning
             scale = torch.where(step.transitioning, step.c["transition_longitudinal_scale"], 1.)
-            scale = torch.where(step.preparing(), 0., scale)
+            scale = torch.where(step.preparing() & (self.command[:, 0] > 0.), 0., scale)
             for name in ("motion_tracking", "motion_error", "track_lin_vel_xy", "track_lin_vel_xy_square"):
                 if name in terms:
                     terms[name] = terms[name]*scale
             if "undesired_contact" in terms:
-                allowed = step.support_allowed()
+                allowed = step.lanes()
                 forces = self.contact_sensor.data.net_forces_w_history[:, :, self._step_up_other_undesired_ids]
                 threshold = float(getattr(self.cfg, "undesired_contact_force_threshold", 5.))
                 contact = (forces.norm(dim=-1) > threshold).any(dim=(1, 2))

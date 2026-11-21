@@ -19,6 +19,8 @@
     "episode_seconds": 7.0,
     "step_up": {
       "high_stance_height_m": 0.42,
+      "stand_before_drive_s": 1.20,
+      "forward_ramp_s": 0.40,
       "high_stance_height_tolerance_m": 0.02,
       "high_stance_hold_s": 0.12,
       "high_stance_start_radius_m": 0.10,

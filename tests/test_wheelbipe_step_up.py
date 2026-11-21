@@ -23,10 +23,16 @@ def test_v15_is_an_opt_in_course_with_v12_io_and_no_step_command():
     schedule = TaskSchedule(104, "cpu", 17, spec)
     lane = schedule.mask("platform")
     ages = torch.full((104,), 3.)
-    cmd, height = schedule.update_commands(ages, spec["phases"][-1])
+    phase = spec["phases"][-1]
+    cmd, height = schedule.update_commands(torch.zeros_like(ages), phase)
+    assert (cmd[lane, :] == 0.).all()
+    assert torch.allclose(height[lane], torch.full_like(height[lane], .42))
+    cmd, height = schedule.update_commands(torch.full_like(ages, 1.40), phase)
+    assert torch.allclose(cmd[lane, 0], .5*schedule.platform_speed[lane])
+    cmd, height = schedule.update_commands(ages, phase)
     assert cmd[lane, 0].min() >= .65 and cmd[lane, 0].max() <= .95
     assert (cmd[lane, 1:] == 0.).all()
-    assert torch.allclose(height[lane], torch.full_like(height[lane], .305))
+    assert torch.allclose(height[lane], torch.full_like(height[lane], .42))
     aux = torch.zeros(104, 7)
     assert not schedule.reference(ages)["requested"][lane].any()
     assert torch.equal(schedule.context(aux, ages)[lane], aux[lane])
@@ -44,7 +50,7 @@ class Trial:
         spec = specification(STEP_UP_PROFILE)
         self.schedule = TaskSchedule(104, "cpu", 17, spec)
         self.lane = int((self.schedule.mask("platform") & (self.schedule.mode == OVER)).nonzero()[0])
-        self.schedule.update_commands(torch.zeros(104), spec["phases"][-1])
+        self.schedule.update_commands(torch.full((104,),2.), spec["phases"][-1])
         self.dt = .0025
         self.time = 0.
         self.observer = StepUpObserver(self.schedule, self.dt, torch.full((104,), 20.))
@@ -64,7 +70,7 @@ class Trial:
             return torch.tensor(values, dtype=torch.float32).expand(size, -1)
         self.observer.begin_interval()
         if root_z is None:
-            root_z = self.rise+(.305 if standing else gap+.181)
+            root_z = self.rise+(.42 if standing else gap+.181)
         velocity = self.schedule.commands[:, 0] if vx is None else torch.full((size,), vx)
         sample = StepUpPhysics(
             chassis=rows([self.edge+depth, 0., root_z]),
@@ -114,7 +120,7 @@ def test_positive_body_depth_increments_and_early_lift_is_diagnostic():
     t.prepare()
     t.observe(depth=-.02, wheel_x=-.2, root_z=.42)
     first = t.observe(depth=.03)["platform_progress"]
-    delta = t.observe(depth=.15)["platform_progress"]
+    delta = t.observe(depth=.15, wheel_x=-.064, fx=-10.)["platform_progress"]
     assert delta > first > 0. and t.stage == LIFT
     expected = .95*(1.-math.exp(-.15/.12))
     assert first+delta == pytest.approx(expected, abs=1e-6)
@@ -137,6 +143,9 @@ def test_rim_gate_and_knee_then_hip_sequence_cannot_be_skipped():
     t.observe()
     assert t.stage == LIFT
     airborne = dict(wheel_x=-.09,bottom=t.rise+.12,fz=0.,rel_x=-.22)
+    t.observe(**airborne)
+    assert t.stage == LIFT and not t.observer.riser_touched[t.lane]
+    t.observe(wheel_x=-.064, fx=-10.)
     t.observe(**airborne, knee=.50, hip=.7)
     assert t.stage == FOLD
     # The already folded knee and turned hip are the new baselines, so only
@@ -153,18 +162,18 @@ def test_rim_gate_and_knee_then_hip_sequence_cannot_be_skipped():
     t.observe(**upper,knee=.18,hip=1.16)
     assert t.stage == SETTLE
     t.observe(**upper,knee=1.06,hip=1.16,base=(0.,0.,120.),ticks=121)
-    assert t.stage == SETTLE and t.observer.support_allowed()[t.lane]
+    assert t.stage == SETTLE
     t.observe(**upper,knee=1.06,hip=1.16,ticks=121)
-    assert bool(t.observer.success[t.lane]) and not t.observer.support_allowed()[t.lane]
+    assert bool(t.observer.success[t.lane])
+    t.observe(**upper,knee=1.06,hip=1.16,leg=(0.,0.,120.))
     done = torch.zeros_like(t.observer.finished)
     done[t.lane] = True
-    t.observer.finish(done, done)
+    t.observer.finish(done, torch.zeros_like(done))
     assert not t.observer.success[t.lane]
 
 
 def test_belly_and_leg_support_work_before_the_chassis_reaches_the_upper_deck():
     t = Trial()
-    assert t.observer.support_allowed().sum() == t.observer.lanes().sum()
     t.prepare()
     t.observe(depth=-.05, fz=0., base=(0.,0.,120.), wheel_x=-.062, fx=-80.)
     assert t.stage == APPROACH and t.observer.base_touch[t.lane] and t.observer.struck[t.lane]
@@ -178,7 +187,7 @@ def test_belly_and_leg_support_work_before_the_chassis_reaches_the_upper_deck():
 def test_retreat_from_riser_does_not_authorize_lifting_at_a_distance():
     t = Trial()
     t.prepare()
-    t.observe()
+    t.observe(wheel_x=-.064,fx=-10.)
     t.observe(depth=.06,wheel_x=-.23,ticks=60)
     raised = dict(wheel_x=-.26,bottom=t.rise+.12,fz=0.,rel_x=-.28)
     assert t.observe(**raised)["platform_progress"] == 0.
@@ -192,12 +201,28 @@ def test_wheel_swing_uses_the_last_supported_pose_after_sending_body():
     t = Trial()
     t.prepare()
     t.observe(rel_x=-.14)
-    t.observe(depth=.16, rel_x=-.24)
+    t.observe(depth=.16, rel_x=-.24, wheel_x=-.064, fx=-10.)
     lift = dict(depth=.16, bottom=t.rise+.12, fz=0.)
     assert t.observe(**lift, rel_x=-.25)["platform_progress"] < .15
     assert t.stage == LIFT
     t.observe(**lift, rel_x=-.30)
     assert t.stage == FOLD
+
+
+def test_contact_or_tilt_done_is_masked_only_for_active_ascent_lanes():
+    t = Trial()
+    mask = t.observer.lanes()
+    candidate = torch.ones_like(mask)
+    assert torch.equal(t.observer.mask_physical_termination(candidate), ~mask)
+    assert torch.equal(t.observer.events["physical_done_candidate"], mask)
+    t.observer.begin_interval()
+    t.observer.mask_physical_termination(candidate)
+    assert not t.observer.events["physical_done_candidate"].any()
+    # The caller still delivers any immediate numerical early termination.
+    terminated = torch.zeros_like(mask)
+    terminated[t.lane] = True
+    t.observer.finish(terminated, terminated)
+    assert t.observer.events["early_termination"][t.lane]
 
 
 def test_step_up_read_only_cells_fix_geometry_and_speed():
@@ -208,6 +233,7 @@ def test_step_up_read_only_cells_fix_geometry_and_speed():
     assert count == 16+len(spec["tasks"])-1
     assert patch["platform"]["lane_heights_m"] == [.27]
     assert patch["platform"]["speed_range_m_s"] == [.95,.95]
+    assert patch["evaluation"]["cell"]["height"] == .42
     assert patch["evaluation"]["duration_s"] == spec["platform"]["episode_seconds"]
 
 

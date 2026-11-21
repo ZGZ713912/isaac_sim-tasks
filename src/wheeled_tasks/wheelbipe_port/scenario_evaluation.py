@@ -29,8 +29,10 @@ def scenario_grid(suite, *, update=20000, tasks=None):
         for rise,speed,yaw in itertools.product((.20,.25),(.5,1.,1.5),(0,-15,15)):
             add(suite,"step_down",rise=rise,speed=speed,yaw_deg=yaw,height=.305)
     elif suite == "step_up":
+        from .training_profile import STEP_UP_PROFILE, specification
+        height = specification(STEP_UP_PROFILE)["platform"]["step_up"]["high_stance_height_m"]
         for rise, speed in itertools.product((.15, .17, .19, .21, .23, .25, .27), (.65, .95)):
-            add(suite, "platform", rise=rise, speed=speed, height=.305)
+            add(suite, "platform", rise=rise, speed=speed, height=height)
     elif suite == "bump":
         for rise,speed,yaw,reverse in itertools.product((.03,.05,.07),(.5,1.,1.5),(0,-30,30),(False,True)):
             add(suite,"bump",rise=rise,speed=speed,yaw_deg=yaw,reverse=reverse,height=.33)
@@ -246,6 +248,8 @@ class ScenarioRecorder:
                 step = e.step_up_observer
                 row.update(step_up_stage=int(step.stage[i]), step_up_success=bool(step.success[i]),
                            step_up_early_lift=bool(step.early_lift[i]), step_up_strike=bool(step.struck[i]),
+                           step_up_riser_contact=bool(step.riser_touched[i]),
+                           step_up_physical_done_candidate=bool(step.physical_done_seen[i]),
                            step_up_base_touch=bool(step.base_touch[i]), step_up_leg_touch=bool(step.leg_touch[i]),
                            step_up_preparation_height_m=float(step.preparation_height_peak_m[i]),
                            step_up_body_push_m=float(step.body_push_depth_m[i]),
@@ -335,6 +339,9 @@ class ScenarioRecorder:
                             for r in rows) for stage, name in enumerate(MILESTONES[:-1], 1)})
             metrics.update(early_lift_episodes=sum(r["step_up_early_lift"] for r in rows),
                            strike_episodes=sum(r["step_up_strike"] for r in rows),
+                           riser_contact_episodes=sum(r["step_up_riser_contact"] for r in rows),
+                           physical_done_candidate_episodes=sum(r["step_up_physical_done_candidate"] for r in rows),
+                           early_termination_episodes=sum(r["terminated"] for r in rows),
                            base_touch_episodes=sum(r["step_up_base_touch"] for r in rows),
                            leg_touch_episodes=sum(r["step_up_leg_touch"] for r in rows),
                            preparation_height_peak_m=maximum("step_up_preparation_height_m"),

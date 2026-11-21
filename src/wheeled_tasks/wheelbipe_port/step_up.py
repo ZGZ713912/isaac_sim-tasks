@@ -10,7 +10,7 @@ STEP_UP_REWARD_NAMES = ("platform_progress", "platform_events", "platform_impact
 MILESTONES = ("high_stance", "body_up", "wheels_up", "knees_folded", "hips_under", "success")
 PREPARE, APPROACH, LIFT, FOLD, RETURN_HIP, SETTLE = range(len(MILESTONES))
 PROGRESS_TERMS = ("raise", "approach", "body_push", "wheel_lift", "knee_flex", "hip_return")
-CONTACT_EVENTS = ("strike", "base_touch", "leg_touch")
+CONTACT_EVENTS = ("riser_contact", "strike", "base_touch", "leg_touch")
 
 
 def validate_step_up(platform, jump, max_stance_height):
@@ -33,7 +33,8 @@ def validate_step_up(platform, jump, max_stance_height):
             or c["settle_tilt_deg"] >= 45.
             or not jump["standing_height_m"] < c["high_stance_height_m"] <= max_stance_height
             or c["high_stance_height_m"]-c["high_stance_height_tolerance_m"] <= jump["standing_height_m"]
-            or c["high_stance_hold_s"] >= platform["episode_seconds"]
+            or not c["high_stance_hold_s"] <= c["stand_before_drive_s"]
+            or c["stand_before_drive_s"]+c["forward_ramp_s"]+c["settle_seconds"] >= platform["episode_seconds"]
             or c["high_stance_start_radius_m"] >= start[0]-c["body_approach_zone_m"]
             or c["high_stance_max_speed_m_s"] >= speed[0]
             or c["transition_longitudinal_scale"] > 1.
@@ -76,12 +77,12 @@ class StepUpObserver:
         self.weight = mass*9.81
         self.stage = torch.zeros_like(mass, dtype=torch.long)
         self.events = {key: torch.zeros_like(mass, dtype=torch.bool)
-                       for key in (*MILESTONES, *CONTACT_EVENTS, "failed")}
+                       for key in (*MILESTONES, *CONTACT_EVENTS, "physical_done_candidate", "early_termination", "failed")}
         self.interval = {key: torch.zeros_like(mass) for key in ("progress", "impact", "recovery")}
         self.progress_weights = mass.new_tensor([self.c["progress_bonuses"][name] for name in PROGRESS_TERMS])
         self.best_progress = mass.new_zeros((len(mass), len(PROGRESS_TERMS)))
-        for key in ("struck", "base_touch", "leg_touch", "early_lift", "success", "finished", "finish_event", "touch_seen",
-                    "transitioning", "body_push_closed"):
+        for key in ("riser_touched", "struck", "base_touch", "leg_touch", "early_lift", "success", "finished",
+                    "finish_event", "touch_seen", "transitioning", "body_push_closed", "physical_done_seen"):
             setattr(self, key, torch.zeros_like(mass, dtype=torch.bool))
         for key in ("entry_x", "entry_gap", "knee_at_lift", "hip_at_tuck"):
             setattr(self, key, torch.zeros_like(mass[:, None].expand(-1, 2)))
@@ -105,15 +106,15 @@ class StepUpObserver:
         from .mixed_curriculum import OVER
         return self.s.mask("platform") & (self.s.mode == OVER)
 
-    def support_allowed(self):
-        """Permit legs and chassis to bear weight until the upper stance is recovered."""
-        return self.lanes() & ~self.success
-
     def preparing(self):
         return self.lanes() & (self.stage == PREPARE)
 
-    def high_stance_target_mask(self):
-        return self.lanes() & (self.stage <= APPROACH) & ~self.transitioning
+    def mask_physical_termination(self, terminate):
+        lanes = self.lanes()
+        masked = lanes & terminate
+        self.events["physical_done_candidate"] |= masked & ~self.physical_done_seen
+        self.physical_done_seen |= masked
+        return terminate & ~lanes
 
     def observe(self, age, state):
         c, p, j = self.c, self.p, self.j
@@ -134,9 +135,10 @@ class StepUpObserver:
         base_load = state.base_force.norm(dim=-1)
         leg_load = state.leg_force.norm(dim=-1).amax(-1)
         contact_threshold = j["force_threshold_n"]
-        wheel_strike = ((rim_gap <= .006) & (wheel_x < near+.02)
-                        & (state.wheel_bottom < rise[:, None]-.015)
-                        & (state.wheel_force[..., 0] < -c["wheel_strike_force_n"])).any(-1)
+        at_face = (at_riser & (rim_gap <= .006) & (state.wheel_bottom < rise[:, None]-.015))
+        force_x = state.wheel_force[..., 0]
+        wheel_touch = (at_face & (force_x < -contact_threshold)).any(-1)
+        wheel_strike = (at_face & (force_x < -c["wheel_strike_force_n"])).any(-1)
         for event, contact, seen in (("strike", wheel_strike, self.struck),
                                      ("base_touch", base_load > contact_threshold, self.base_touch),
                                      ("leg_touch", leg_load > contact_threshold, self.leg_touch)):
@@ -180,11 +182,15 @@ class StepUpObserver:
         upward_support = ((body_and_legs[..., 2] > contact_threshold)
                           & (body_and_legs[..., 2] > body_and_legs[..., :2].norm(dim=-1))).any(-1)
         at_edge_supported = at_riser.all(-1) & low_wheels & (loaded.all(-1) | upward_support)
+        contact_at_edge = (active & (stage >= APPROACH)
+                           & (wheel_touch | (at_edge_supported & body_on_deck & upward_support)))
+        self.events["riser_contact"] |= contact_at_edge & ~self.riser_touched
+        self.riser_touched |= contact_at_edge
         rim_support = (active & ((stage == APPROACH) | (stage == LIFT)) & at_edge_supported
                        & ~self.body_push_closed)
         self.last_rim_support_time = torch.where(rim_support, age, self.last_rim_support_time)
         wheel_high_unloaded = ~loaded & (state.wheel_bottom > c["early_lift_height_m"])
-        lift_start = (active & (stage == LIFT) & body_on_deck & wheel_high_unloaded.any(-1)
+        lift_start = (active & (stage == LIFT) & self.riser_touched & body_on_deck & wheel_high_unloaded.any(-1)
                       & (age-self.last_rim_support_time <= c["lift_after_rim_support_s"]))
         self.body_push_closed |= lift_start
         pushing_body = (rim_support & (belly_clear >= -c["belly_clearance_tolerance_m"])
@@ -234,7 +240,7 @@ class StepUpObserver:
         self.interval["impact"] += (peak-soft).clamp_min(0.)-(self.landing_impact_bw-soft).clamp_min(0.)
         self.landing_impact_bw.copy_(peak)
 
-        height_error = chassis_z-rise-j["standing_height_m"]
+        height_error = chassis_z-rise-high_target
         speed_error = state.velocity[:, 0]-self.s.commands[:, 0]
         landed_under = active & (stage >= SETTLE) & (under & support).all(-1)
         stable = (landed_under & upright & (base_load <= contact_threshold)
@@ -261,8 +267,10 @@ class StepUpObserver:
     def finish(self, done, terminated):
         finished = done & self.lanes() & ~self.finished
         self.finish_event |= finished
-        self.success &= ~(finished & terminated)
-        self.events["success"] &= ~(finished & terminated)
+        failed_finish = finished & (terminated | (self.support_time < self.c["settle_seconds"]-1e-7))
+        self.success &= ~failed_finish
+        self.events["success"] &= ~failed_finish
+        self.events["early_termination"] |= finished & terminated
         self.events["failed"] |= finished & ~self.success
         self.finished |= finished
 

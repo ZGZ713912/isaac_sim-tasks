@@ -539,8 +539,12 @@ def main():
             runner.save = save_progress
             if managed is None:
                 env.set_training_progress(iteration=0)
+            fresh = args.resume is None and args.continue_from is None
+            # The timed high-stance and forward inputs must start at episode zero.
+            random_episode_age = fresh and getattr(env, "step_up_observer", None) is None
+            receipt["initial_episode_age_randomized"] = random_episode_age
             runner.learn(num_learning_iterations=args.iterations-start_completed,
-                init_at_random_ep_len=args.resume is None and args.continue_from is None)
+                init_at_random_ep_len=random_episode_age)
             final = runner.alg.policy.state_dict()
             changed = [k for k,v in initial.items() if not torch.equal(v,final[k].detach().cpu())]
             finite = all(torch.isfinite(v).all() for v in final.values())
