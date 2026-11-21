@@ -51,7 +51,14 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.step_up_observer is not None:
             base, = self._find_contact_sensor_indices("base_link")
             self._step_up_base_sensor_id = base
-            self._step_up_other_sensor_ids = [i for i in self._mixed_sensor_other_ids if i != base]
+            self._step_up_leg_sensor_ids = [i for i in self._find_contact_sensor_indices(("left_", "right_"))
+                if i not in self._mixed_sensor_wheel_ids]
+            if not self._step_up_leg_sensor_ids:
+                raise ValueError("Step-up requires the named leg contact bodies")
+            allowed = {base, *self._step_up_leg_sensor_ids}
+            self._step_up_support_reset_ids = [i for i in self._reset_contact_link_idx if i in allowed]
+            self._reset_contact_link_idx = [i for i in self._reset_contact_link_idx if i not in allowed]
+            self._step_up_other_undesired_ids = [i for i in self._undesired_contact_link_idx if i not in allowed]
             self._step_up_hip_ids = [self.motor_ids[i] for i in (0, 3)]
             lower, _ = self.collision_support.bounds["base_link"]
             self._step_up_belly = torch.zeros_like(lower)
@@ -165,6 +172,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         value = super()._get_height_reward_target_height()
         if self.cornering is not None:
             value = torch.where(self.cornering.active, self.cornering.height, value)
+        if self.step_up_observer is not None:
+            step = self.step_up_observer
+            value = torch.where(step.high_stance_target_mask(), step.c["high_stance_height_m"], value)
         return value
 
     def _tuck_compensation_eligible(self):
@@ -441,7 +451,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 wheel_extent_x=extent_x, wheel_body_x=wheel_body[..., 0],
                 wheel_force=sensor[:, self._mixed_sensor_wheel_ids],
                 base_force=sensor[:, self._step_up_base_sensor_id],
-                other_force=forces[:, self._step_up_other_sensor_ids].amax(-1),
+                leg_force=sensor[:, self._step_up_leg_sensor_ids],
                 knee=knee, hip=data.joint_pos[:, self._step_up_hip_ids],
                 velocity=data.root_lin_vel_w, gravity=data.projected_gravity_b))
 
@@ -493,6 +503,16 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.cornering is not None:
             self.cornering.observe_support(force_z, enabled)
 
+    def _apply_termination_duration(self, terminate, **kwargs):
+        step = self.step_up_observer
+        if step is not None and self._step_up_support_reset_ids:
+            # Restore the inherited contact test for every lane outside the
+            # ascent support window, before the original duration filter.
+            forces = self.contact_sensor.data.net_forces_w[:, self._step_up_support_reset_ids]
+            contact = (forces.norm(dim=-1) > 1.).any(-1)
+            terminate = terminate | (contact & ~step.support_allowed() & ~self._numerical_safety_reset_buf)
+        return super()._apply_termination_duration(terminate, **kwargs)
+
     def _get_dones(self):
         self._observe_jump()
         terminate, timeout = super()._get_dones()
@@ -535,12 +555,19 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         ref = self.task_schedule.reference(age)
         transient = ref["active"]
         if self.step_up_observer is not None:
-            step = self.step_up_observer.transitioning
-            transient = transient | step
-            scale = self.step_up_observer.c["transition_longitudinal_scale"]
+            step = self.step_up_observer
+            transient = transient | step.transitioning
+            scale = torch.where(step.transitioning, step.c["transition_longitudinal_scale"], 1.)
+            scale = torch.where(step.preparing(), 0., scale)
             for name in ("motion_tracking", "motion_error", "track_lin_vel_xy", "track_lin_vel_xy_square"):
                 if name in terms:
-                    terms[name] = terms[name]*torch.where(step, scale, 1.)
+                    terms[name] = terms[name]*scale
+            if "undesired_contact" in terms:
+                allowed = step.support_allowed()
+                forces = self.contact_sensor.data.net_forces_w_history[:, :, self._step_up_other_undesired_ids]
+                threshold = float(getattr(self.cfg, "undesired_contact_force_threshold", 5.))
+                contact = (forces.norm(dim=-1) > threshold).any(dim=(1, 2))
+                terms["undesired_contact"] = torch.where(allowed, contact, terms["undesired_contact"])
         for name in self.cfg.port_mixed_spec["reward_policy"]["suppressed_during_jump_request"]:
             if name in terms:
                 terms[name] = terms[name]*(~transient)

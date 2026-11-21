@@ -75,7 +75,8 @@ def specification(name="foundation-v1", course_updates=None):
         spec["changes"] = [
             "Add chassis-first ascent to the V12 plant and six-axis policy interface.",
             "Share the pool with all V12 tasks; dedicate 30% to staged 15–27 cm platforms.",
-            "Pay increasing pre-swing chassis push depth and ordered knee/hip recovery.",
+            "Raise to the highest standing posture before the high approach and chassis push.",
+            "Allow leg and belly support through ascent; pay increasing push depth and ordered knee/hip recovery.",
         ]
         spec["tasks"].insert(spec["tasks"].index("slope"), "platform")
         spec["task_fractions"] = {key: value*(1.-fraction) for key, value in spec["task_fractions"].items()}

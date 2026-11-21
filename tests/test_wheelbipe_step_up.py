@@ -9,7 +9,9 @@ from wheeled_algo.trainctl_shared.training_control import file_pin
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import OVER, TaskSchedule, reward_names
 from wheeled_tasks.wheelbipe_port.motion import observation_contract
 from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid, scenario_override
-from wheeled_tasks.wheelbipe_port.step_up import StepUpObserver, StepUpPhysics
+from wheeled_tasks.wheelbipe_port.step_up import (
+    APPROACH, FOLD, LIFT, PREPARE, RETURN_HIP, SETTLE, StepUpObserver, StepUpPhysics,
+)
 from wheeled_tasks.wheelbipe_port.training_profile import STEP_UP_PROFILE, specification
 
 
@@ -47,6 +49,7 @@ class Trial:
         self.time = 0.
         self.observer = StepUpObserver(self.schedule, self.dt, torch.full((104,), 20.))
         self.edge = spec["platform"]["near_edge_x_m"]
+        self.start = float(self.schedule.start_x[self.lane])-self.edge
         self.rise = float(self.schedule.rise[self.lane])
 
     @property
@@ -54,98 +57,147 @@ class Trial:
         return int(self.observer.stage[self.lane])
 
     def observe(self, *, depth=.06, gap=.018, wheel_x=-.08, bottom=0., rel_x=-.14,
-                knee=1.06, hip=0., fz=100., fx=0., base=(0., 0., 0.), standing=False, ticks=1):
+                knee=1.06, hip=0., fz=100., fx=0., base=(0., 0., 0.), leg=(0., 0., 0.),
+                root_z=None, vx=None, standing=False, ticks=1):
         size = self.schedule.height.numel()
         def rows(values):
             return torch.tensor(values, dtype=torch.float32).expand(size, -1)
         self.observer.begin_interval()
-        belly = self.rise+gap
+        if root_z is None:
+            root_z = self.rise+(.305 if standing else gap+.181)
+        velocity = self.schedule.commands[:, 0] if vx is None else torch.full((size,), vx)
         sample = StepUpPhysics(
-            chassis=rows([self.edge+depth, 0., self.rise+.305 if standing else belly+.181]),
-            belly_z=torch.full((size,), belly),
+            chassis=rows([self.edge+depth, 0., root_z]),
+            belly_z=torch.full((size,), root_z-.181),
             wheel_xy=rows([self.edge+wheel_x, 0.])[:, None, :].expand(-1,2,-1),
             wheel_bottom=rows([bottom,bottom]), wheel_extent_x=rows([.06,.06]),
             wheel_body_x=rows([rel_x,rel_x]),
             wheel_force=rows([fx,0.,fz])[:,None,:].expand(-1,2,-1), base_force=rows(base),
-            other_force=torch.zeros(size), knee=rows([knee,knee]), hip=rows([hip,hip]),
-            velocity=torch.column_stack((self.schedule.commands[:,0],torch.zeros((size,2)))),
+            leg_force=rows(leg)[:, None, :], knee=rows([knee,knee]), hip=rows([hip,hip]),
+            velocity=torch.column_stack((velocity,torch.zeros((size,2)))),
             gravity=rows([0.,0.,-1.]))
         for _ in range(ticks):
             self.time += self.dt
             self.observer.observe(torch.full((size,), self.time), sample)
         return {name: float(term[self.lane]*.02) for name,term in self.observer.reward_terms(.02).items()}
 
+    def prepare(self, **settings):
+        stance = dict(depth=self.start, wheel_x=self.start+.02, root_z=.42, vx=0., ticks=48)
+        return self.observe(**(stance | settings))
+
+
+def test_high_stance_requires_quiet_bilateral_support_before_approach():
+    t = Trial()
+    assert t.observe(root_z=.43)["platform_progress"] == 0.
+    assert t.stage == PREPARE
+    partial = t.prepare(root_z=.38)["platform_progress"]
+    assert 0. < partial < .65 and t.stage == PREPARE
+    assert t.prepare(vx=.32)["platform_progress"] == 0.
+    assert t.prepare(fz=0.)["platform_progress"] == 0.
+    assert t.prepare(ticks=24)["platform_progress"] > 0.
+    t.prepare(fz=0.,ticks=1)
+    t.prepare(ticks=47)
+    assert t.stage == PREPARE
+    assert t.prepare(ticks=1)["platform_events"] == pytest.approx(.30)
+    assert t.stage == APPROACH
+    advancing = dict(depth=-.36, wheel_x=-.36, root_z=.42)
+    assert t.observe(**advancing)["platform_progress"] > 0.
+    assert t.observe(**advancing)["platform_progress"] == 0.
+    assert t.observer.body_push_depth_m[t.lane] == 0.
+
 
 def test_positive_body_depth_increments_and_early_lift_is_diagnostic():
     t = Trial()
     reward_early = t.observe(depth=-.1, wheel_x=-.3, bottom=.10, fz=0., rel_x=-.23)
-    assert t.stage == 0 and t.observer.early_lift[t.lane]
+    assert t.stage == PREPARE and t.observer.early_lift[t.lane]
     assert all(value == 0. for value in reward_early.values())
+    t.prepare()
+    t.observe(depth=-.02, wheel_x=-.2, root_z=.42)
     first = t.observe(depth=.03)["platform_progress"]
     delta = t.observe(depth=.15)["platform_progress"]
-    assert delta > first > 0. and t.stage == 1
+    assert delta > first > 0. and t.stage == LIFT
     expected = .95*(1.-math.exp(-.15/.12))
     assert first+delta == pytest.approx(expected, abs=1e-6)
     assert t.observe(depth=.12)["platform_progress"] == 0.
     assert t.observe(depth=.15)["platform_progress"] == 0.
     assert t.observer.body_push_depth_m[t.lane] == pytest.approx(.15)
     t.observe(depth=.16,wheel_x=-.09,bottom=t.rise+.12,fz=0.,rel_x=-.22)
-    assert t.stage == 2
+    assert t.stage == FOLD
     t.observe(depth=.25)
     assert t.observer.body_push_depth_m[t.lane] == pytest.approx(.15)
 
 
 def test_rim_gate_and_knee_then_hip_sequence_cannot_be_skipped():
     t = Trial()
+    t.prepare()
     t.observe(depth=.12, wheel_x=-.20)
-    assert t.stage == 0
+    assert t.stage == APPROACH
     t.observe(wheel_x=-.08, fz=0., bottom=.08)
-    assert t.stage == 0
+    assert t.stage == APPROACH
     t.observe()
-    assert t.stage == 1
+    assert t.stage == LIFT
     airborne = dict(wheel_x=-.09,bottom=t.rise+.12,fz=0.,rel_x=-.22)
     t.observe(**airborne, knee=.50, hip=.7)
-    assert t.stage == 2
+    assert t.stage == FOLD
     # The already folded knee and turned hip are the new baselines, so only
     # observed motions after each milestone can count.
     t.observe(**airborne,knee=.50,hip=.7)
-    assert t.stage == 2
+    assert t.stage == FOLD
     t.observe(**airborne,knee=.18,hip=.7)
-    assert t.stage == 3
+    assert t.stage == RETURN_HIP
     t.observe(**dict(airborne, rel_x=0.), knee=.18, hip=1.16)
-    assert t.stage == 3  # Fore-aft alignment above the chassis is insufficient.
+    assert t.stage == RETURN_HIP  # Fore-aft alignment above the chassis is insufficient.
     upper = dict(depth=.38,wheel_x=.36,bottom=t.rise,rel_x=-.02,standing=True)
     t.observe(**upper,knee=.18,hip=.7,ticks=130)
-    assert t.stage == 3
+    assert t.stage == RETURN_HIP
     t.observe(**upper,knee=.18,hip=1.16)
-    assert t.stage == 4
+    assert t.stage == SETTLE
+    t.observe(**upper,knee=1.06,hip=1.16,base=(0.,0.,120.),ticks=121)
+    assert t.stage == SETTLE and t.observer.support_allowed()[t.lane]
     t.observe(**upper,knee=1.06,hip=1.16,ticks=121)
-    assert t.stage == 5 and bool(t.observer.success[t.lane])
+    assert bool(t.observer.success[t.lane]) and not t.observer.support_allowed()[t.lane]
     done = torch.zeros_like(t.observer.finished)
     done[t.lane] = True
     t.observer.finish(done, done)
     assert not t.observer.success[t.lane]
 
 
-def test_base_support_on_upper_surface_and_impacts_are_distinct():
+def test_belly_and_leg_support_work_before_the_chassis_reaches_the_upper_deck():
     t = Trial()
-    t.observe(base=(0.,0.,120.))
-    assert t.stage == 1 and not t.observer.struck[t.lane]
-    t = Trial()
-    t.observe(base=(-80.,0.,5.))
-    assert t.stage == 0 and t.observer.struck[t.lane]
+    assert t.observer.support_allowed().sum() == t.observer.lanes().sum()
+    t.prepare()
+    t.observe(depth=-.05, fz=0., base=(0.,0.,120.), wheel_x=-.062, fx=-80.)
+    assert t.stage == APPROACH and t.observer.base_touch[t.lane] and t.observer.struck[t.lane]
+    result = t.observe(fz=0., leg=(0.,0.,120.))
+    assert t.stage == LIFT and t.observer.leg_touch[t.lane]
+    assert t.observer.body_push_depth_m[t.lane] == pytest.approx(.06)
+    assert result["platform_events"] == pytest.approx(.25)
+    assert t.observe(depth=.14, fz=0., leg=(-120.,0.,15.))["platform_progress"] == 0.
 
 
 def test_retreat_from_riser_does_not_authorize_lifting_at_a_distance():
     t = Trial()
+    t.prepare()
     t.observe()
     t.observe(depth=.06,wheel_x=-.23,ticks=60)
     raised = dict(wheel_x=-.26,bottom=t.rise+.12,fz=0.,rel_x=-.28)
     assert t.observe(**raised)["platform_progress"] == 0.
-    assert t.stage == 1 and t.observer.early_lift[t.lane]
+    assert t.stage == LIFT and t.observer.early_lift[t.lane]
     t.observe()
     t.observe(**raised)
-    assert t.stage == 2
+    assert t.stage == FOLD
+
+
+def test_wheel_swing_uses_the_last_supported_pose_after_sending_body():
+    t = Trial()
+    t.prepare()
+    t.observe(rel_x=-.14)
+    t.observe(depth=.16, rel_x=-.24)
+    lift = dict(depth=.16, bottom=t.rise+.12, fz=0.)
+    assert t.observe(**lift, rel_x=-.25)["platform_progress"] < .15
+    assert t.stage == LIFT
+    t.observe(**lift, rel_x=-.30)
+    assert t.stage == FOLD
 
 
 def test_step_up_read_only_cells_fix_geometry_and_speed():

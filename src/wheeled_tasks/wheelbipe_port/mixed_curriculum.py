@@ -58,7 +58,7 @@ def _validate_extensions(spec):
         p = spec["platform"]
         if "step_up" in p:
             from .step_up import validate_step_up
-            validate_step_up(p, spec["jump"])
+            validate_step_up(p, spec["jump"], min(phase["height_range_m"][1] for phase in spec["phases"]))
             return
         heights = p["lane_heights_m"]
         unlock = p["unlock"]

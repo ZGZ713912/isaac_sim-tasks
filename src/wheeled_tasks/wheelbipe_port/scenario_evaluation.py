@@ -246,6 +246,8 @@ class ScenarioRecorder:
                 step = e.step_up_observer
                 row.update(step_up_stage=int(step.stage[i]), step_up_success=bool(step.success[i]),
                            step_up_early_lift=bool(step.early_lift[i]), step_up_strike=bool(step.struck[i]),
+                           step_up_base_touch=bool(step.base_touch[i]), step_up_leg_touch=bool(step.leg_touch[i]),
+                           step_up_preparation_height_m=float(step.preparation_height_peak_m[i]),
                            step_up_body_push_m=float(step.body_push_depth_m[i]),
                            step_up_landing_impact_bw=float(step.landing_impact_bw[i]),
                            step_up_drive_on_m=float(step.progress_m[i]))
@@ -333,6 +335,9 @@ class ScenarioRecorder:
                             for r in rows) for stage, name in enumerate(MILESTONES[:-1], 1)})
             metrics.update(early_lift_episodes=sum(r["step_up_early_lift"] for r in rows),
                            strike_episodes=sum(r["step_up_strike"] for r in rows),
+                           base_touch_episodes=sum(r["step_up_base_touch"] for r in rows),
+                           leg_touch_episodes=sum(r["step_up_leg_touch"] for r in rows),
+                           preparation_height_peak_m=maximum("step_up_preparation_height_m"),
                            body_push_depth_peak_m=maximum("step_up_body_push_m"),
                            upper_deck_landing_impact_peak_bw=maximum("step_up_landing_impact_bw"),
                            drive_on_progress_peak_m=maximum("step_up_drive_on_m"))

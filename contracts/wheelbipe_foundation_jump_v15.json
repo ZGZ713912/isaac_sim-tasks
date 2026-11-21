@@ -18,6 +18,11 @@
     "flat_offset_m": 40.0,
     "episode_seconds": 7.0,
     "step_up": {
+      "high_stance_height_m": 0.42,
+      "high_stance_height_tolerance_m": 0.02,
+      "high_stance_hold_s": 0.12,
+      "high_stance_start_radius_m": 0.10,
+      "high_stance_max_speed_m_s": 0.12,
       "body_approach_zone_m": 0.45,
       "body_entry_margin_m": 0.025,
       "body_push_scale_m": 0.12,
@@ -25,8 +30,7 @@
       "lift_after_rim_support_s": 0.12,
       "early_lift_height_m": 0.045,
       "transition_longitudinal_scale": 0.25,
-      "belly_support_tolerance_m": 0.030,
-      "belly_support_limit_bodyweights": 1.50,
+      "belly_clearance_tolerance_m": 0.035,
       "wheel_rear_shift_m": 0.045,
       "wheel_rise_relative_m": 0.075,
       "wheel_above_belly_m": 0.012,
@@ -35,7 +39,6 @@
       "wheel_under_chassis_m": 0.080,
       "wheel_below_belly_m": 0.012,
       "wheel_strike_force_n": 35.0,
-      "body_strike_force_n": 25.0,
       "impact_window_s": 0.30,
       "max_impact_bodyweights": 4.0,
       "settle_seconds": 0.30,
@@ -44,14 +47,21 @@
       "settle_speed_error_m_s": 0.25,
       "settle_vertical_speed_m_s": 0.18,
       "drive_on_margin_m": 0.32,
-      "progress_bonuses": [0.95, 0.60, 0.45, 0.50],
+      "progress_bonuses": {
+        "raise": 0.65,
+        "approach": 0.45,
+        "body_push": 0.95,
+        "wheel_lift": 0.60,
+        "knee_flex": 0.45,
+        "hip_return": 0.50
+      },
       "event_bonuses": {
+        "high_stance": 0.30,
         "body_up": 0.25,
         "wheels_up": 0.30,
         "knees_folded": 0.30,
         "hips_under": 0.40,
         "success": 1.25,
-        "strike": -1.10,
         "failed": -0.60
       }
     }

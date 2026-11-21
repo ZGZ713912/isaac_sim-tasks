@@ -7,10 +7,13 @@ import math
 import torch
 
 STEP_UP_REWARD_NAMES = ("platform_progress", "platform_events", "platform_impact", "platform_recovery")
-MILESTONES = ("body_up", "wheels_up", "knees_folded", "hips_under", "success")
+MILESTONES = ("high_stance", "body_up", "wheels_up", "knees_folded", "hips_under", "success")
+PREPARE, APPROACH, LIFT, FOLD, RETURN_HIP, SETTLE = range(len(MILESTONES))
+PROGRESS_TERMS = ("raise", "approach", "body_push", "wheel_lift", "knee_flex", "hip_return")
+CONTACT_EVENTS = ("strike", "base_touch", "leg_touch")
 
 
-def validate_step_up(platform, jump):
+def validate_step_up(platform, jump, max_stance_height):
     heights = platform["lane_heights_m"]
     unlock = platform["unlock"]
     speed = platform["speed_range_m_s"]
@@ -24,8 +27,15 @@ def validate_step_up(platform, jump):
         raise ValueError("Invalid step-up lanes, drive speeds or unlock schedule")
     c = platform["step_up"]
     scales = [v for k, v in c.items() if k not in ("progress_bonuses", "event_bonuses")]
-    if (any(not math.isfinite(v) or v <= 0. for v in (*scales, *c["progress_bonuses"]))
-            or len(c["progress_bonuses"]) != 4 or c["settle_tilt_deg"] >= 45.
+    progress = c["progress_bonuses"]
+    if (set(progress) != set(PROGRESS_TERMS)
+            or any(not math.isfinite(v) or v <= 0. for v in (*scales, *progress.values()))
+            or c["settle_tilt_deg"] >= 45.
+            or not jump["standing_height_m"] < c["high_stance_height_m"] <= max_stance_height
+            or c["high_stance_height_m"]-c["high_stance_height_tolerance_m"] <= jump["standing_height_m"]
+            or c["high_stance_hold_s"] >= platform["episode_seconds"]
+            or c["high_stance_start_radius_m"] >= start[0]-c["body_approach_zone_m"]
+            or c["high_stance_max_speed_m_s"] >= speed[0]
             or c["transition_longitudinal_scale"] > 1.
             or c["rim_gate_distance_m"] > .08 or c["rim_gate_distance_m"] >= c["body_approach_zone_m"]
             or c["knee_flex_deg"] >= 70. or c["hip_return_deg"] >= 180.
@@ -34,9 +44,9 @@ def validate_step_up(platform, jump):
             or c["max_impact_bodyweights"] <= jump["impact_soft_bodyweights"]):
         raise ValueError("Invalid step-up phase thresholds or reward scales")
     bonuses = c["event_bonuses"]
-    if (set(bonuses) != {*MILESTONES, "strike", "failed"}
+    if (set(bonuses) != {*MILESTONES, "failed"}
             or not all(0. < bonuses[k] <= 2. for k in MILESTONES)
-            or not all(-2. <= bonuses[k] < 0. for k in ("strike", "failed"))):
+            or not -2. <= bonuses["failed"] < 0.):
         raise ValueError("Invalid step-up event payments")
 
 
@@ -50,7 +60,7 @@ class StepUpPhysics:
     wheel_body_x: torch.Tensor
     wheel_force: torch.Tensor
     base_force: torch.Tensor
-    other_force: torch.Tensor
+    leg_force: torch.Tensor
     knee: torch.Tensor
     hip: torch.Tensor
     velocity: torch.Tensor
@@ -65,17 +75,18 @@ class StepUpObserver:
         self.c = self.p["step_up"]
         self.weight = mass*9.81
         self.stage = torch.zeros_like(mass, dtype=torch.long)
-        self.events = {key: torch.zeros_like(mass, dtype=torch.bool) for key in (*MILESTONES, "strike", "failed")}
+        self.events = {key: torch.zeros_like(mass, dtype=torch.bool)
+                       for key in (*MILESTONES, *CONTACT_EVENTS, "failed")}
         self.interval = {key: torch.zeros_like(mass) for key in ("progress", "impact", "recovery")}
-        self.progress_weights = mass.new_tensor(self.c["progress_bonuses"])
-        self.best_progress = torch.zeros_like(mass[:, None].expand(-1, 4))
-        for key in ("struck", "early_lift", "success", "finished", "finish_event", "touch_seen",
+        self.progress_weights = mass.new_tensor([self.c["progress_bonuses"][name] for name in PROGRESS_TERMS])
+        self.best_progress = mass.new_zeros((len(mass), len(PROGRESS_TERMS)))
+        for key in ("struck", "base_touch", "leg_touch", "early_lift", "success", "finished", "finish_event", "touch_seen",
                     "transitioning", "body_push_closed"):
             setattr(self, key, torch.zeros_like(mass, dtype=torch.bool))
         for key in ("entry_x", "entry_gap", "knee_at_lift", "hip_at_tuck"):
             setattr(self, key, torch.zeros_like(mass[:, None].expand(-1, 2)))
         for key in ("support_time", "landing_impact_bw", "touch_time", "progress_m", "body_push_depth_m",
-                    "last_rim_support_time"):
+                    "last_rim_support_time", "high_stance_time_s", "preparation_height_peak_m"):
             setattr(self, key, torch.zeros_like(mass))
 
     def reset(self, ids):
@@ -94,6 +105,16 @@ class StepUpObserver:
         from .mixed_curriculum import OVER
         return self.s.mask("platform") & (self.s.mode == OVER)
 
+    def support_allowed(self):
+        """Permit legs and chassis to bear weight until the upper stance is recovered."""
+        return self.lanes() & ~self.success
+
+    def preparing(self):
+        return self.lanes() & (self.stage == PREPARE)
+
+    def high_stance_target_mask(self):
+        return self.lanes() & (self.stage <= APPROACH) & ~self.transitioning
+
     def observe(self, age, state):
         c, p, j = self.c, self.p, self.j
         near, rise = p["near_edge_x_m"], self.s.rise
@@ -103,27 +124,46 @@ class StepUpObserver:
         loaded = world_z_force > j["force_threshold_n"]
         rim_gap = near-(wheel_x+state.wheel_extent_x)
         at_riser = (rim_gap <= c["rim_gate_distance_m"]) & (rim_gap >= -.015) & (wheel_x < near)
-        on_low_floor = (wheel_x < near) & loaded & (state.wheel_bottom.abs() < j["landing_clearance_m"])
+        low_wheels = ((wheel_x < near) & (state.wheel_bottom.abs() < j["landing_clearance_m"])).all(-1)
         deck_width = p["width_m"]/2
         body_on_deck = ((chassis_x >= near+c["body_entry_margin_m"]) & (chassis_x <= near+p["length_m"])
                         & (chassis_y.abs() <= deck_width))
         stage = self.stage
-        lane = self.lanes() & ~self.finished
+        active = self.lanes() & ~self.finished
         belly_clear = state.belly_z-rise
-        belly_ok = ((stage < 5) & body_on_deck & (belly_clear.abs() <= c["belly_support_tolerance_m"])
-                    & (state.base_force[:, 2] > 0.)
-                    & (state.base_force[:, :2].norm(dim=-1) <= .5*state.base_force[:, 2])
-                    & (state.base_force.norm(dim=-1) <= c["belly_support_limit_bodyweights"]*self.weight))
+        base_load = state.base_force.norm(dim=-1)
+        leg_load = state.leg_force.norm(dim=-1).amax(-1)
+        contact_threshold = j["force_threshold_n"]
         wheel_strike = ((rim_gap <= .006) & (wheel_x < near+.02)
                         & (state.wheel_bottom < rise[:, None]-.015)
                         & (state.wheel_force[..., 0] < -c["wheel_strike_force_n"])).any(-1)
-        body_strike = ((state.base_force.norm(dim=-1) > c["body_strike_force_n"]) & ~belly_ok
-                       | (state.other_force > c["body_strike_force_n"]))
-        strike = lane & ~self.struck & ~self.success & (wheel_strike | body_strike)
-        self.events["strike"] |= strike
-        self.struck |= strike
-        active = lane & ~self.struck
-        self.transitioning = active & (stage < 4) & (chassis_x >= near-c["body_approach_zone_m"])
+        for event, contact, seen in (("strike", wheel_strike, self.struck),
+                                     ("base_touch", base_load > contact_threshold, self.base_touch),
+                                     ("leg_touch", leg_load > contact_threshold, self.leg_touch)):
+            self.events[event] |= active & ~self.success & contact & ~seen
+            seen |= active & ~self.success & contact
+        self.transitioning = (active & (stage >= APPROACH) & (stage < SETTLE)
+                              & (chassis_x >= near-c["body_approach_zone_m"]))
+
+        upright = state.gravity[:, 2] <= -math.cos(math.radians(c["settle_tilt_deg"]))
+        vz = state.velocity[:, 2]
+        high_target = c["high_stance_height_m"]
+        standing = j["standing_height_m"]
+        rise_progress = ((chassis_z-standing)/(high_target-standing)).clamp(0., 1.)
+        from_start = chassis_x-self.s.start_x
+        near_start = torch.hypot(from_start, chassis_y) <= c["high_stance_start_radius_m"]
+        wheels_bearing = low_wheels & loaded.all(-1)
+        wheels_only = wheels_bearing & (base_load <= contact_threshold) & (leg_load <= contact_threshold)
+        prep = (active & (stage == PREPARE) & near_start & upright & wheels_only
+                & (state.velocity[:, :2].norm(dim=-1) <= c["high_stance_max_speed_m_s"]))
+        stable_high = (prep & ((chassis_z-high_target).abs() <= c["high_stance_height_tolerance_m"])
+                       & (vz.abs() <= c["settle_vertical_speed_m_s"]))
+        self.high_stance_time_s = torch.where(stable_high, self.high_stance_time_s+self.dt, 0.)
+        high_stance = stable_high & (self.high_stance_time_s >= c["high_stance_hold_s"]-1e-7)
+        self.preparation_height_peak_m = torch.maximum(self.preparation_height_peak_m,
+            torch.where(prep, chassis_z, 0.))
+        approach = active & (stage == APPROACH) & wheels_bearing & upright
+        approach_score = (from_start/(near-self.s.start_x).clamp_min(.01)).clamp(0., 1.)*rise_progress
 
         gap = state.wheel_bottom-state.belly_z[:, None]
         rear = (self.entry_x-state.wheel_body_x)/c["wheel_rear_shift_m"]
@@ -134,54 +174,57 @@ class StepUpObserver:
         under = ((state.wheel_body_x.abs() <= c["wheel_under_chassis_m"])
                  & (gap <= -c["wheel_below_belly_m"]))
 
-        at_edge_on_wheels = (at_riser & on_low_floor).all(-1)
-        rim_support = active & (stage <= 1) & at_edge_on_wheels
+        # Wheels stay geometrically low while weight may transfer to a leg
+        # or the belly. Only a measured upward contact can replace wheel load.
+        body_and_legs = torch.cat((state.base_force[:, None], state.leg_force), dim=1)
+        upward_support = ((body_and_legs[..., 2] > contact_threshold)
+                          & (body_and_legs[..., 2] > body_and_legs[..., :2].norm(dim=-1))).any(-1)
+        at_edge_supported = at_riser.all(-1) & low_wheels & (loaded.all(-1) | upward_support)
+        rim_support = (active & ((stage == APPROACH) | (stage == LIFT)) & at_edge_supported
+                       & ~self.body_push_closed)
         self.last_rim_support_time = torch.where(rim_support, age, self.last_rim_support_time)
         wheel_high_unloaded = ~loaded & (state.wheel_bottom > c["early_lift_height_m"])
-        lift_start = (active & (stage == 1) & body_on_deck & wheel_high_unloaded.any(-1)
+        lift_start = (active & (stage == LIFT) & body_on_deck & wheel_high_unloaded.any(-1)
                       & (age-self.last_rim_support_time <= c["lift_after_rim_support_s"]))
         self.body_push_closed |= lift_start
-        body_up = (active & (stage == 0) & body_on_deck & (belly_clear >= -c["belly_support_tolerance_m"])
-                   & at_edge_on_wheels)
-        wheels_up = (active & (stage == 1) & self.body_push_closed & body_on_deck
+        pushing_body = (rim_support & (belly_clear >= -c["belly_clearance_tolerance_m"])
+                        & (chassis_y.abs() <= deck_width))
+        body_up = pushing_body & (stage == APPROACH) & body_on_deck
+        wheels_up = (active & (stage == LIFT) & self.body_push_closed & body_on_deck
                      & ((rear >= 1.) & (lift >= 1.) & (gap >= c["wheel_above_belly_m"])
                         & (state.wheel_bottom >= rise[:, None])).all(-1))
-        knees_folded = active & (stage == 2) & (tuck >= 1.).all(-1)
-        hips_under = active & (stage == 3) & (under & (hip_turn >= 1.) & (tuck >= .6)).all(-1)
+        knees_folded = active & (stage == FOLD) & (tuck >= 1.).all(-1)
+        hips_under = active & (stage == RETURN_HIP) & (under & (hip_turn >= 1.) & (tuck >= .6)).all(-1)
 
         # As in the jump reward, only improvements in bounded stage progress
         # pay. Rocking or lingering in the same pose cannot repeat a bonus.
-        pushing_body = (active & (stage <= 1) & ~self.body_push_closed
-                        & (belly_clear >= -c["belly_support_tolerance_m"])
-                        & (chassis_y.abs() <= deck_width)
-                        & at_edge_on_wheels)
         push_depth = torch.where(pushing_body, (chassis_x-near).clamp_min(0.), 0.)
         self.body_push_depth_m = torch.maximum(self.body_push_depth_m, push_depth)
         body_score = -torch.expm1(-push_depth/c["body_push_scale_m"])
         lift_score = torch.minimum(rear, lift).clamp(0., 1.).mean(-1)
         hip_score = hip_turn.clamp(0., 1.).mean(-1)*(1.-state.wheel_body_x.abs().mean(-1)/.35).clamp_min(0.)
-        progress = torch.stack((body_score, lift_score,
+        progress = torch.stack((rise_progress, approach_score, body_score, lift_score,
                                 tuck.clamp(0., 1.).mean(-1), hip_score), dim=-1)
-        matching = stage[:, None] == torch.arange(4, device=stage.device)
-        matching[:, 0] = pushing_body
-        matching[:, 1] &= self.body_push_closed
+        matching = torch.stack((prep, approach, pushing_body, (stage == LIFT) & self.body_push_closed,
+                                stage == FOLD, stage == RETURN_HIP), dim=-1)
         best = torch.maximum(self.best_progress, torch.where(matching & active[:, None], progress, 0.))
         self.interval["progress"] += ((best-self.best_progress)*self.progress_weights).sum(-1)
         self.best_progress.copy_(best)
 
         prematurely_up = (active[:, None] & ~self.body_push_closed[:, None]
-                          & (stage <= 1)[:, None] & (wheel_x < near) & wheel_high_unloaded)
+                          & (stage <= LIFT)[:, None] & (wheel_x < near) & wheel_high_unloaded)
         self.early_lift |= prematurely_up.any(-1)
 
-        self.entry_x = torch.where(body_up[:, None], state.wheel_body_x, self.entry_x)
-        self.entry_gap = torch.where(body_up[:, None], gap, self.entry_gap)
+        sweep_origin = (pushing_body & body_on_deck)[:, None]
+        self.entry_x = torch.where(sweep_origin, state.wheel_body_x, self.entry_x)
+        self.entry_gap = torch.where(sweep_origin, gap, self.entry_gap)
         self.knee_at_lift = torch.where(wheels_up[:, None], state.knee, self.knee_at_lift)
         self.hip_at_tuck = torch.where(knees_folded[:, None], state.hip, self.hip_at_tuck)
 
         on_deck = ((wheel_x >= near) & (wheel_x <= near+p["length_m"]) & (wheel_y.abs() < deck_width)
                    & ((state.wheel_bottom-rise[:, None]).abs() < j["landing_clearance_m"]))
         support = on_deck & loaded
-        contact = active & (stage >= 1) & support.any(-1)
+        contact = active & (stage >= LIFT) & support.any(-1)
         self.touch_time = torch.where(contact & ~self.touch_seen, age, self.touch_time)
         self.touch_seen |= contact
         impact_window = contact & (age <= self.touch_time+c["impact_window_s"])
@@ -191,20 +234,18 @@ class StepUpObserver:
         self.interval["impact"] += (peak-soft).clamp_min(0.)-(self.landing_impact_bw-soft).clamp_min(0.)
         self.landing_impact_bw.copy_(peak)
 
-        upright = state.gravity[:, 2] <= -math.cos(math.radians(c["settle_tilt_deg"]))
         height_error = chassis_z-rise-j["standing_height_m"]
         speed_error = state.velocity[:, 0]-self.s.commands[:, 0]
-        vz = state.velocity[:, 2]
-        landed_under = active & (stage >= 4) & (under & support).all(-1)
-        stable = (landed_under & upright & (state.base_force.norm(dim=-1) <= j["force_threshold_n"])
-                  & (state.other_force <= j["force_threshold_n"])
+        landed_under = active & (stage >= SETTLE) & (under & support).all(-1)
+        stable = (landed_under & upright & (base_load <= contact_threshold)
+                  & (leg_load <= contact_threshold)
                   & (height_error.abs() <= c["settle_height_error_m"])
                   & (speed_error.abs() <= c["settle_speed_error_m_s"])
                   & (vz.abs() <= c["settle_vertical_speed_m_s"]))
         self.support_time = torch.where(stable, self.support_time+self.dt, 0.)
         progress_m = (wheel_x.amin(-1)-near).clamp_min(0.)
         self.progress_m = torch.maximum(self.progress_m, torch.where(landed_under, progress_m, 0.))
-        success = (stable & (stage == 4) & (self.support_time >= c["settle_seconds"]-1e-7)
+        success = (stable & (stage == SETTLE) & (self.support_time >= c["settle_seconds"]-1e-7)
                    & (progress_m >= c["drive_on_margin_m"]) & (self.landing_impact_bw <= c["max_impact_bodyweights"]))
         self.success |= success
         recovery = torch.exp(-((height_error/c["settle_height_error_m"]).square()
@@ -212,7 +253,7 @@ class StepUpObserver:
                               +(vz/c["settle_vertical_speed_m_s"]).square()))
         self.interval["recovery"] += torch.where(landed_under & upright, recovery, 0.)*self.dt
 
-        transitions = (body_up, wheels_up, knees_folded, hips_under, success)
+        transitions = (high_stance, body_up, wheels_up, knees_folded, hips_under, success)
         for name, transition in zip(MILESTONES, transitions):
             self.events[name] |= transition
         self.stage = stage+sum(change.long() for change in transitions)
@@ -222,7 +263,7 @@ class StepUpObserver:
         self.finish_event |= finished
         self.success &= ~(finished & terminated)
         self.events["success"] &= ~(finished & terminated)
-        self.events["failed"] |= finished & ~self.success & ~self.struck
+        self.events["failed"] |= finished & ~self.success
         self.finished |= finished
 
     def reward_terms(self, policy_dt):
@@ -238,6 +279,7 @@ class StepUpObserver:
         values.update({prefix+"finished_count_per_step": self.finish_event.sum().float(),
                        prefix+"successful_finished_count_per_step": (self.finish_event & self.success).sum().float(),
                        prefix+"early_lift_finished_count_per_step": (self.finish_event & self.early_lift).sum().float(),
+                       prefix+"preparation_height_peak_m": self.preparation_height_peak_m.amax(),
                        prefix+"body_push_depth_peak_m": self.body_push_depth_m.amax(),
                        prefix+"landing_impact_peak_bodyweights": self.landing_impact_bw.amax(),
                        prefix+"drive_on_progress_peak_m": self.progress_m.amax()})
