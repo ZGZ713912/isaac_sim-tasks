@@ -321,7 +321,7 @@ class TaskSchedule:
         self.height_limit = self.platform_height_limit(update)
         unlocked = self.rise[ids] <= self.height_limit+1e-6
         if self.step_up:
-            from .step_up import FULL_ASCENT, HIP_RECOVERY, KNEE_RECOVERY
+            from .step_up import FULL_ASCENT, GROUND_RECOVERY, HIP_RECOVERY, KNEE_RECOVERY
 
             lo, hi = p["speed_range_m_s"]
             self.platform_speed[ids] = lo+(hi-lo)*self.random(n)
@@ -330,21 +330,26 @@ class TaskSchedule:
             practice = p["recovery_practice"]
             progress = min(update/self.spec["total_updates"], 1.)
             fraction = practice["start_fraction"]+(practice["final_fraction"]-practice["start_fraction"])*progress
-            rehearse = self.random(n) < fraction
+            rehearse = (update >= practice["enable_update"]) & (self.random(n) < fraction)
+            start_deck, end_deck = practice["deck_ramp_updates"]
+            deck_progress = min(max((update-start_deck)/max(end_deck-start_deck, 1), 0.), 1.)
+            deck = self.random(n) < deck_progress*(1.-practice["ground_final_fraction"])
+            ground = rehearse & ~deck
             flex = self.random(n) < practice["knee_practice_fraction"]
-            suffix = torch.where(flex, KNEE_RECOVERY, HIP_RECOVERY)
+            suffix = torch.where(ground, GROUND_RECOVERY, torch.where(flex, KNEE_RECOVERY, HIP_RECOVERY))
             self.step_up_practice[ids] = torch.where(rehearse, suffix, FULL_ASCENT)
             lo, hi = practice["chassis_past_edge_m"]
             past_edge = lo+(hi-lo)*self.random(n)
             from_edge = torch.where(unlocked, -distance, -p["flat_offset_m"])
-            self.start_x[ids] = p["near_edge_x_m"]+torch.where(rehearse, past_edge, from_edge)
+            offset = torch.where(rehearse & deck, past_edge, from_edge)
+            self.start_x[ids] = p["near_edge_x_m"]+torch.where(ground, -p["flat_offset_m"], offset)
             lo, hi = practice["wheel_above_belly_m"]
             self.practice_wheel_gap[ids] = lo+(hi-lo)*self.random(n)
             swept_lo,swept_hi = practice["swept_leg_reach_m"]
             folded_lo,folded_hi = practice["folded_leg_reach_m"]
             reach_draw = self.random(n)
-            self.practice_leg_reach[ids] = torch.where(flex, swept_lo+(swept_hi-swept_lo)*reach_draw,
-                                                      folded_lo+(folded_hi-folded_lo)*reach_draw)
+            self.practice_leg_reach[ids] = torch.where(flex | ground, swept_lo+(swept_hi-swept_lo)*reach_draw,
+                                                       folded_lo+(folded_hi-folded_lo)*reach_draw)
             self.mode[ids] = torch.where(unlocked | rehearse, OVER, FLAT)
             return
         over = self.random(n) < p["over_fraction"]
@@ -526,7 +531,7 @@ class TaskSchedule:
                 turning = (age[selected] >= cell["entry_s"]) & (age[selected] < cell["exit_s"])
                 self.commands[selected, 2] = torch.where(turning, self.commands[selected, 2], 0.)
         if self.step_up:
-            from .step_up import FULL_ASCENT
+            from .step_up import FULL_ASCENT, GROUND_RECOVERY
 
             # Recovery resets skip the run-up and rehearse with the same
             # forward request that would already be active at the step.
@@ -534,8 +539,11 @@ class TaskSchedule:
             step = self.spec["platform"]["step_up"]
             ramp = ((age-step["stand_before_drive_s"])/step["forward_ramp_s"]).clamp(0., 1.)
             ramp.masked_fill_(self.step_up_practice != FULL_ASCENT, 1.)
+            ground = self.step_up_practice == GROUND_RECOVERY
+            ramp.masked_fill_(ground, 0.)
             self.commands[:, 0] = torch.where(platform, self.platform_speed*ramp, self.commands[:, 0])
             self.height.masked_fill_(platform, step["high_stance_height_m"])
+            self.height.masked_fill_(ground, self.spec["jump"]["standing_height_m"])
         hlow, hhigh = phase["height_range_m"]
         wave = (hlow+hhigh)/2+(hhigh-hlow)/2*torch.sin(
             2*math.pi*self.spec["sampling"]["height_wave_hz"]*age+self.wave_phase)
@@ -1071,13 +1079,16 @@ class PlatformObserver:
                 .clamp_min(0.)/j["impact_scale_bodyweights"]).clamp_max(5.))
 
 
-def rollout_metrics(roles, advantages, rewards, returns, tasks=TASKS):
+def rollout_metrics(roles, advantages, rewards, returns, tasks=TASKS, *, learning=None):
     """Inspect actual PPO tensors without changing normalization or gradients."""
     result = {}
     for name in tasks:
-        mask = roles == tasks.index(name)
+        mask = (roles == tasks.index(name)).expand(advantages.shape[:2])
+        if learning is not None:
+            mask = mask & learning
+        count = mask.sum().clamp_min(1)
         for key, value in (("advantage", advantages), ("reward", rewards), ("return", returns)):
-            selected = value[:, mask].detach().float()
-            result["MixedRollout/"+name+"/"+key+"_rms"] = selected.square().mean().sqrt()
-        result["MixedRollout/"+name+"/samples"] = int(mask.sum())*advantages.shape[0]
+            squared = value.detach().float().squeeze(-1).square()
+            result["MixedRollout/"+name+"/"+key+"_rms"] = (squared.masked_fill(~mask, 0.).sum()/count).sqrt()
+        result["MixedRollout/"+name+"/samples"] = mask.sum()
     return result

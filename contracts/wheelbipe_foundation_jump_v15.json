@@ -8,9 +8,9 @@
     "near_edge_x_m": 2.0,
     "lane_heights_m": [0.15, 0.17, 0.19, 0.21, 0.23, 0.25, 0.27],
     "unlock": {
-      "start_update": 0,
+      "start_update": 2800,
       "full_update": 14000,
-      "start_height_m": 0.15,
+      "start_height_m": 0.19,
       "final_height_m": 0.27
     },
     "speed_range_m_s": [0.65, 0.95],
@@ -19,9 +19,13 @@
     "episode_seconds": 7.0,
     "recovery_practice": {
       "forward_request": "sampled_from_reset",
-      "start_fraction": 0.70,
-      "final_fraction": 0.25,
-      "knee_practice_fraction": 0.55,
+      "enable_update": 1200,
+      "deck_ramp_updates": [2800, 6500],
+      "ground_final_fraction": 0.20,
+      "start_fraction": 0.60,
+      "final_fraction": 0.30,
+      "knee_practice_fraction": 0.75,
+      "passive_settle_s": 0.16,
       "chassis_past_edge_m": [0.12, 0.17],
       "wheel_above_belly_m": [0.015, 0.035],
       "swept_leg_reach_m": [0.304, 0.334],
@@ -71,7 +75,7 @@
       },
       "event_bonuses": {
         "success": 1.25,
-        "failed": -0.60
+        "failed": 0.0
       }
     }
   }

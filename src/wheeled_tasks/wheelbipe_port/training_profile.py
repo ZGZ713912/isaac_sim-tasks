@@ -84,8 +84,8 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             "Add chassis-first ascent to the V12 plant and six-axis policy interface.",
             f"Share the pool with all V12 tasks; dedicate {fraction:.1%} to staged 15–27 cm platforms.",
             "Command the highest ordinary stance at reset. For full ascents, ramp the forward request after a stand period.",
-            "Drill the swept-wheel knee and folded-leg hip recoveries from closed-chain reset poses before increasing full ascents.",
-            "Apply the sampled forward request from the first step of both recovery exercises.",
+            "Practice recovery on the flat floor before adding deck recoveries and full ascents.",
+            "Place wheels rearward and allow a passive reset prelude before policy recovery. Keep ordinary forward and height commands on deck.",
             "Complete the ascent window through contact and transient falls; reward independent geometric and support progress.",
         ]
         spec["tasks"].insert(spec["tasks"].index("slope"), "platform")
@@ -110,6 +110,10 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
     if "platform" in spec:
         for key in ("start_update","full_update"):
             spec["platform"]["unlock"][key] = scale(spec["platform"]["unlock"][key])
+        if "recovery_practice" in spec["platform"]:
+            practice = spec["platform"]["recovery_practice"]
+            practice["enable_update"] = scale(practice["enable_update"])
+            practice["deck_ramp_updates"] = list(map(scale, practice["deck_ramp_updates"]))
     if "slope" in spec:
         for name in ("slope", "step_down", "bump"):
             for key in ("start_update", "full_update"):
