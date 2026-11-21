@@ -28,6 +28,9 @@ def scenario_grid(suite, *, update=20000, tasks=None):
     elif suite == "step_down":
         for rise,speed,yaw in itertools.product((.20,.25),(.5,1.,1.5),(0,-15,15)):
             add(suite,"step_down",rise=rise,speed=speed,yaw_deg=yaw,height=.305)
+    elif suite == "step_up":
+        for rise, speed in itertools.product((.15, .17, .19, .21, .23, .25, .27), (.65, .95)):
+            add(suite, "platform", rise=rise, speed=speed, height=.305)
     elif suite == "bump":
         for rise,speed,yaw,reverse in itertools.product((.03,.05,.07),(.5,1.,1.5),(0,-30,30),(False,True)):
             add(suite,"bump",rise=rise,speed=speed,yaw_deg=yaw,reverse=reverse,height=.33)
@@ -83,6 +86,8 @@ def scenario_override(spec, cell, target_envs):
     count = target_envs+len(tasks)-1
     patch["task_fractions"] = {name:(target_envs if name == task else 1)/count for name in tasks}
     duration = 8. if task in ("slope","bump") else 6.
+    if cell["kind"] == "step_up":
+        duration = spec["platform"]["episode_seconds"]
     if cell.get("motion_probe"):
         duration = 10.
     if task == "balls": duration = 10. if cell["mode"] in ("stand","height") else (7. if cell["mode"].startswith("spin") else 6.)
@@ -129,7 +134,9 @@ def scenario_override(spec, cell, target_envs):
         patch[task] = cfg
     elif task == "platform":
         cfg = deepcopy(spec[task]); rise = cell["rise"]
-        cfg.update(lane_heights_m=[rise],speed_range_m_s=[cell["speed"]]*2,over_fraction=float(cell["over"]))
+        cfg.update(lane_heights_m=[rise],speed_range_m_s=[cell["speed"]]*2)
+        if "step_up" not in cfg:
+            cfg["over_fraction"] = float(cell["over"])
         cfg["unlock"] = dict(start_update=0,full_update=0,start_height_m=rise,final_height_m=rise)
         patch[task] = cfg
     if "apex" in cell:
@@ -235,6 +242,13 @@ class ScenarioRecorder:
             row["jump_success"] = bool(e.jump_observer.succeeded[i]) and not bool(terminated[i])
             if c["cell"]["kind"] == "platform" and not c["cell"]["over"]:
                 row["jump_success"] = bool(e.platform_observer.drop_succeeded[i]) and not bool(terminated[i])
+            if c["cell"]["kind"] == "step_up":
+                step = e.step_up_observer
+                row.update(step_up_stage=int(step.stage[i]), step_up_success=bool(step.success[i]),
+                           step_up_early_lift=bool(step.early_lift[i]), step_up_strike=bool(step.struck[i]),
+                           step_up_body_push_m=float(step.body_push_depth_m[i]),
+                           step_up_landing_impact_bw=float(step.landing_impact_bw[i]),
+                           step_up_drive_on_m=float(step.progress_m[i]))
             if o is not None:
                 row.update(step_down_success=bool(o.step_down.success[i]) and not bool(terminated[i]),
                     window_tilt_max_deg=float(o.step_down.max_tilt_w[i]),window_speed_ratio_min=float(o.step_down.min_ratio_w[i]),
@@ -313,6 +327,15 @@ class ScenarioRecorder:
         success = sum(self.passed_episode(cell,r) for r in rows)
         metrics["success_fraction"] = success/count if count else None
         metrics["wilson_95_lower"] = wilson_lower(success,count)
+        if cell["kind"] == "step_up":
+            from .step_up import MILESTONES
+            metrics.update({name+"_episodes": sum(r["step_up_stage"] >= stage
+                            for r in rows) for stage, name in enumerate(MILESTONES[:-1], 1)})
+            metrics.update(early_lift_episodes=sum(r["step_up_early_lift"] for r in rows),
+                           strike_episodes=sum(r["step_up_strike"] for r in rows),
+                           body_push_depth_peak_m=maximum("step_up_body_push_m"),
+                           upper_deck_landing_impact_peak_bw=maximum("step_up_landing_impact_bw"),
+                           drive_on_progress_peak_m=maximum("step_up_drive_on_m"))
         strips = sum(r["strip_success"]+r["strip_failure"] for r in rows)
         metrics["strip_success_fraction"] = sum(r["strip_success"] for r in rows)/strips if strips else None
         if not count: missing.append("completed episodes")
@@ -331,6 +354,8 @@ class ScenarioRecorder:
 
     @staticmethod
     def passed_episode(cell,r):
+        if cell["kind"] == "step_up":
+            return bool(r.get("step_up_success") and not r["terminated"] and r["completed_window"] and r["samples"])
         if r["terminated"] or r["base_contact"] or not r["completed_window"] or not r["samples"]:
             return False
         tilt = max(r["max_roll_deg"],r["max_pitch_deg"])

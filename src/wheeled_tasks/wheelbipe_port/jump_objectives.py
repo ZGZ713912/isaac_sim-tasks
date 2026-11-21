@@ -73,7 +73,7 @@ class JumpSequence:
         self.last_push_density = torch.zeros_like(z)
         self.last_clearance_density = torch.zeros_like(z)
         self.totals = {task: {} for task in ("jump", "airborne", "platform")
-                       if task in schedule.tasks}
+                       if task in schedule.tasks and not (task == "platform" and getattr(schedule, "step_up", False))}
 
     def reset(self, ids):
         for value in self.values.values():

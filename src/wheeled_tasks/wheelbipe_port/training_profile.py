@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 
 PROFILE_PATH = Path(__file__).resolve().parents[3]/"contracts/wheelbipe_foundation_repair_v1.json"
+STEP_UP_PROFILE = "foundation-jump-v15"
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
                  "foundation-jump-v1": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v1.json"),
@@ -22,8 +23,9 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v10": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v10.json"),
                  "foundation-jump-v11": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v11.json"),
                  "foundation-jump-v12": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v12.json"),
-                 "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json")}
-SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13")
+                 "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json"),
+                 STEP_UP_PROFILE: PROFILE_PATH.with_name("wheelbipe_foundation_jump_v15.json")}
+SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE)
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
 
@@ -61,10 +63,27 @@ def solver_settings(spec, *, solver_type=None, position_iterations=None, velocit
 
 def specification(name="foundation-v1", course_updates=None):
     spec = json.loads(PROFILE_PATHS[name].read_text())
+    if name == STEP_UP_PROFILE:
+        overlay = spec
+        if (overlay["schema"] != "wheelbipe-foundation-jump-v15"
+                or overlay["base_profile"] != "foundation-jump-v12"):
+            raise ValueError("Step-up requires the V12 base contract")
+        spec = specification(overlay["base_profile"])
+        fraction = overlay["platform_fraction"]
+        spec.update(schema=overlay["schema"], status="step_up_unqualified",
+                    platform=overlay["platform"], base_profile=overlay["base_profile"])
+        spec["changes"] = [
+            "Add chassis-first ascent to the V12 plant and six-axis policy interface.",
+            "Share the pool with all V12 tasks; dedicate 30% to staged 15–27 cm platforms.",
+            "Pay increasing pre-swing chassis push depth and ordered knee/hip recovery.",
+        ]
+        spec["tasks"].insert(spec["tasks"].index("slope"), "platform")
+        spec["task_fractions"] = {key: value*(1.-fraction) for key, value in spec["task_fractions"].items()}
+        spec["task_fractions"]["platform"] = fraction
     if course_updates is None:
         return spec
     if name not in SCALABLE or type(course_updates) is not int or course_updates <= 0:
-        raise ValueError("Course scaling requires foundation-jump-v4..v13 and a positive update budget")
+        raise ValueError("Course scaling requires a scalable mixed profile and a positive update budget")
     original = spec["total_updates"]
     scale = lambda update: round(update*course_updates/original)
     for row in spec["phases"]:
@@ -101,7 +120,7 @@ def specification(name="foundation-v1", course_updates=None):
 
 
 def profile_sha256(name="foundation-v1", course_updates=None):
-    data = (PROFILE_PATHS[name].read_bytes() if course_updates is None else
+    data = (PROFILE_PATHS[name].read_bytes() if course_updates is None and name != STEP_UP_PROFILE else
             json.dumps(specification(name,course_updates),sort_keys=True,separators=(",",":")).encode())
     return hashlib.sha256(data).hexdigest()
 
@@ -174,7 +193,7 @@ def configure_profile(cfg, name, *, course_updates=None):
     if "real2sim" in spec:
         from .real2sim import load
         cfg.port_real2sim = load(spec["real2sim"])
-    if name in ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13"):
+    if name in ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE):
         from .real2sim import V11_SCHEMA
         calibration = cfg.port_real2sim or {}
         if (calibration.get("schema") != V11_SCHEMA

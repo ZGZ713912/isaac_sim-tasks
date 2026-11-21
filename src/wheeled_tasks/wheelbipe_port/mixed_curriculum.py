@@ -16,6 +16,7 @@ PLATFORM_TASKS = TASKS + ("platform",)
 TERRAIN_TASKS = PLATFORM_TASKS + ("slope", "step_down", "bump", "balls")
 TERRAIN_BASE_TASKS = TASKS + ("slope", "step_down", "bump")
 TERRAIN_WITHOUT_PLATFORM_TASKS = TERRAIN_BASE_TASKS + ("balls",)
+STEP_UP_TASKS = PLATFORM_TASKS + ("slope", "step_down", "bump")
 REWARD_NAMES = ("jump_height", "jump_push_velocity", "jump_air_placement", "jump_impact", "jump_events")
 PLATFORM_REWARD_NAMES = ("platform_clearance", "platform_events", "platform_impact")
 # Platform episode modes: locked lanes run a flat moving jump far from their box.
@@ -25,7 +26,7 @@ FLAT, OVER, DRIVE_OFF = 0, 1, 2
 def tasks_for(spec):
     """Contracts without an explicit list keep the historical nine-task order."""
     names = tuple(spec.get("tasks", TASKS))
-    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS, TERRAIN_BASE_TASKS):
+    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS, TERRAIN_BASE_TASKS, STEP_UP_TASKS):
         raise ValueError("Unsupported mixed task list")
     return names
 
@@ -34,7 +35,11 @@ def reward_names(spec):
     sequence = ("jump_release_energy", "jump_clearance") if spec["jump"].get("reward_version", 1) >= 5 else ()
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
     cornering = tuple(spec.get("cornering", {}).get("reward_weights", {}))
-    return (REWARD_NAMES+sequence+(PLATFORM_REWARD_NAMES if "platform" in tasks_for(spec) else ())
+    platform = PLATFORM_REWARD_NAMES if "platform" in tasks_for(spec) else ()
+    if "step_up" in spec.get("platform", {}):
+        from .step_up import STEP_UP_REWARD_NAMES
+        platform = STEP_UP_REWARD_NAMES
+    return (REWARD_NAMES+sequence+platform
         +tuple(spec.get("terrain_reward_weights", {}))+tuple(spec.get("motion_reward_weights", {}))+oscillation+cornering)
 
 
@@ -51,6 +56,10 @@ def _validate_extensions(spec):
             raise ValueError("Invalid moving-jump speed range or fraction")
     if "platform" in tasks_for(spec):
         p = spec["platform"]
+        if "step_up" in p:
+            from .step_up import validate_step_up
+            validate_step_up(p, spec["jump"])
+            return
         heights = p["lane_heights_m"]
         unlock = p["unlock"]
         if (not heights or min(heights) <= 0. or max(heights) > .3 or p["length_m"] <= .5
@@ -201,6 +210,7 @@ class TaskSchedule:
         self.wave_phase = torch.zeros_like(self.height)
         self.update = 0
         self.has_platform = "platform" in self.tasks
+        self.step_up = "step_up" in spec.get("platform", {})
         if self.has_platform:
             # Lane geometry is fixed at scene construction: one static box per
             # platform lane, its height cycled from the contract list by rank.
@@ -239,7 +249,9 @@ class TaskSchedule:
 
     def requesters(self):
         """Lanes that receive the explicit jump request (identical to jump lanes without platforms)."""
-        selected = self.mask("jump") | self.mask("platform")
+        selected = self.mask("jump")
+        if self.has_platform and not self.step_up:
+            selected |= self.mask("platform")
         if self.terrain is not None:
             from .terrain_curriculum import JUMP
             selected |= self.mask("slope") & (self.terrain.mode == JUMP)
@@ -304,6 +316,14 @@ class TaskSchedule:
         n = len(ids)
         self.height_limit = self.platform_height_limit(update)
         unlocked = self.rise[ids] <= self.height_limit+1e-6
+        if self.step_up:
+            lo, hi = p["speed_range_m_s"]
+            self.platform_speed[ids] = lo+(hi-lo)*self.random(n)
+            lo, hi = p["start_distance_m"]
+            distance = lo+(hi-lo)*self.random(n)
+            self.start_x[ids] = p["near_edge_x_m"]-torch.where(unlocked, distance, p["flat_offset_m"])
+            self.mode[ids] = torch.where(unlocked, OVER, FLAT)
+            return
         over = self.random(n) < p["over_fraction"]
         mode = torch.where(unlocked, torch.where(over, OVER, DRIVE_OFF), FLAT)
         low, high = p["speed_range_m_s"]
@@ -341,7 +361,7 @@ class TaskSchedule:
         A lane that has not covered its run-up by the deadline is requested
         anyway, so standing still never avoids the step-up outcome.
         """
-        if not self.has_platform:
+        if not self.has_platform or self.step_up:
             return
         over = self.mask("platform") & (self.mode == OVER)
         self.odometry += torch.where(over, distance, 0.)
@@ -452,7 +472,8 @@ class TaskSchedule:
             if self.has_platform:
                 plat = r == index("platform")
                 platform_speed = self.platform_speed[ids]
-                platform_speed = torch.where(self.mode[ids] == FLAT, platform_speed*self.moving_ramp(), platform_speed)
+                if not self.step_up:
+                    platform_speed = torch.where(self.mode[ids] == FLAT, platform_speed*self.moving_ramp(), platform_speed)
                 self.commands[ids] = torch.where(plat[:, None], 0., self.commands[ids])
                 self.commands[ids, 0] = torch.where(plat, platform_speed, self.commands[ids, 0])
                 self.height[ids[plat]] = self.spec["jump"]["standing_height_m"]
@@ -487,7 +508,7 @@ class TaskSchedule:
         return self.commands, torch.where(self.mask("height"), wave, self.height)
 
     def reference(self, age):
-        if self.has_platform:
+        if self.has_platform and not self.step_up:
             return self._staged_reference(age)
         j = self.spec["jump"]
         jumper = self.requesters()
@@ -556,7 +577,7 @@ class TaskSchedule:
         result[selected, 4] = 1.
         result[jump, 5] = self.apex[jump]
         result[selected, 6] = torch.where(jump, age-self.delay, age)[selected].clamp(0., 6.)
-        if self.has_platform:
+        if self.has_platform and not self.step_up:
             # Step-jump request: the operator-declared rise rides in the
             # reserved "stair" slot; flat requests keep it at zero.
             step = jump & self.mask("platform") & (self.mode == OVER)

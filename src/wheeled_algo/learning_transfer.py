@@ -105,3 +105,35 @@ def initialize(path, runner, env, target_arguments):
         target_curriculum_rng="new independent seeded stream", same_course_resume=False,
         semantics="explicit cross-course learning continuation; new trial budget and physical episodes")
     return proof
+
+
+def initialize_actor(pin, policy):
+    """Copy the V12 mean actor only. Adam, critic and exploration stay fresh."""
+    import torch
+
+    path = verify_pin(pin)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    actor = policy.actor
+    target = actor.state_dict()
+    if not isinstance(state, dict) or set(state) != {"actor."+name for name in target}:
+        raise ValueError("Actor initialization requires a raw actor-only tensor export")
+    if not isinstance(actor, torch.nn.Sequential):
+        raise ValueError("Actor initialization requires a sequential V12 network")
+    layers = list(actor)
+    widths = (175, 256, 128, 64, 6)
+    if (len(layers) != 7 or any(not isinstance(layer, torch.nn.ELU) for layer in layers[1::2])
+            or any(not isinstance(layer, torch.nn.Linear) or (layer.in_features, layer.out_features) != pair
+                   for layer, pair in zip(layers[::2], zip(widths, widths[1:])))
+            or getattr(policy, "actor_obs_normalization", False)):
+        raise ValueError("Actor initialization requires the non-normalized V12 175D ELU network")
+    weights = {name: state["actor."+name] for name in target}
+    if any(not isinstance(value, torch.Tensor) or value.shape != target[name].shape
+           or value.dtype != target[name].dtype or not torch.isfinite(value).all()
+           for name, value in weights.items()):
+        raise ValueError("Actor tensor shape, dtype or finiteness differs from V12")
+    verify_pin(pin)
+    actor.load_state_dict(weights, strict=True)
+    if any(not torch.equal(value.cpu(), weights[name]) for name, value in actor.state_dict().items()):
+        raise ValueError("Actor initialization failed exact tensor verification")
+    return dict(source=pin, loaded_actor_tensors=sorted(state), identical=True, completed_updates=0,
+                restored_optimizer=False, restored_critic=False, restored_rng=False)

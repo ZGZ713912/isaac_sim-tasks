@@ -93,6 +93,8 @@ def main():
         help="Full learning state from a cleanly stopped managed attempt; requires --managed-control-dir")
     parser.add_argument("--continue-from",type=Path,
         help="Explicit cross-course continuation from the completed foundation-v2 full checkpoint")
+    parser.add_argument("--init-actor-from", type=Path,
+        help="Initialize only the V15 mean actor from an explicit V12 actor-only tensor export")
     parser.add_argument("--motion-update-offset",type=int,default=0,
         help="Retain the old motion course while the new jump course starts at update zero")
     args = parser.parse_args()
@@ -167,6 +169,9 @@ def main():
         parser.error("--continue-from requires managed foundation-jump-v1 and --motion-update-offset 20000")
     if args.motion_update_offset and args.continue_from is None:
         parser.error("A nonzero motion offset requires explicit cross-course continuation")
+    if args.init_actor_from is not None and (args.training_profile != "foundation-jump-v15"
+            or args.mode != "train" or args.managed_control_dir is None or args.continue_from is not None):
+        parser.error("--init-actor-from requires a managed V15 training session")
     args.output = args.output.resolve()
     managed = None
     endpoint_phase = None
@@ -259,7 +264,7 @@ def main():
             cfg.port_skip_balls_diagnostic = args.benchmark_without_balls
             cfg.port_benchmark_full_ball_coverage = True
         if args.training_profile in ("foundation-v1","foundation-v2","foundation-jump-v1",
-                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13"):
+                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13","foundation-jump-v15"):
             apply_phase(cfg,cfg.port_start_completed_updates+args.motion_update_offset)
         if args.gas_feedforward is not None:
             cfg.port_gas_feedforward = args.gas_feedforward
@@ -421,11 +426,13 @@ def main():
             runner._prepare_logging_writer()
             advantage_streak = {task:0 for task in getattr(getattr(env,"task_schedule",None),"tasks",())}
             if managed is not None:
-                managed.attach(runner,env,args.resume,args.continue_from)
+                managed.attach(runner,env,args.resume,args.continue_from,args.init_actor_from)
             start_completed = managed.completed if managed is not None else 0
             receipt["started_from_completed_updates"] = start_completed
             receipt["cold_resume"] = args.resume is not None
             receipt["cross_course_continuation"] = args.continue_from is not None
+            receipt["actor_initialization"] = (managed.session.spec.get("actor_initialization")
+                                               if managed is not None else None)
             receipt["source_completed_updates"] = 20000 if args.continue_from else 0
             receipt["motion_update_offset"] = args.motion_update_offset
             receipt["initial_optimizer_state_count"] = len(runner.alg.optimizer.state)

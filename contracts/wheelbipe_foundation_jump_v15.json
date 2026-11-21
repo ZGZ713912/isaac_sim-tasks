@@ -1,0 +1,59 @@
+{
+  "schema": "wheelbipe-foundation-jump-v15",
+  "base_profile": "foundation-jump-v12",
+  "platform_fraction": 0.30,
+  "platform": {
+    "length_m": 6.5,
+    "width_m": 2.4,
+    "near_edge_x_m": 2.0,
+    "lane_heights_m": [0.15, 0.17, 0.19, 0.21, 0.23, 0.25, 0.27],
+    "unlock": {
+      "start_update": 0,
+      "full_update": 14000,
+      "start_height_m": 0.15,
+      "final_height_m": 0.27
+    },
+    "speed_range_m_s": [0.65, 0.95],
+    "start_distance_m": [0.85, 1.20],
+    "flat_offset_m": 40.0,
+    "episode_seconds": 7.0,
+    "step_up": {
+      "body_approach_zone_m": 0.45,
+      "body_entry_margin_m": 0.025,
+      "body_push_scale_m": 0.12,
+      "rim_gate_distance_m": 0.040,
+      "lift_after_rim_support_s": 0.12,
+      "early_lift_height_m": 0.045,
+      "transition_longitudinal_scale": 0.25,
+      "belly_support_tolerance_m": 0.030,
+      "belly_support_limit_bodyweights": 1.50,
+      "wheel_rear_shift_m": 0.045,
+      "wheel_rise_relative_m": 0.075,
+      "wheel_above_belly_m": 0.012,
+      "knee_flex_deg": 16.0,
+      "hip_return_deg": 18.0,
+      "wheel_under_chassis_m": 0.080,
+      "wheel_below_belly_m": 0.012,
+      "wheel_strike_force_n": 35.0,
+      "body_strike_force_n": 25.0,
+      "impact_window_s": 0.30,
+      "max_impact_bodyweights": 4.0,
+      "settle_seconds": 0.30,
+      "settle_tilt_deg": 12.0,
+      "settle_height_error_m": 0.055,
+      "settle_speed_error_m_s": 0.25,
+      "settle_vertical_speed_m_s": 0.18,
+      "drive_on_margin_m": 0.32,
+      "progress_bonuses": [0.95, 0.60, 0.45, 0.50],
+      "event_bonuses": {
+        "body_up": 0.25,
+        "wheels_up": 0.30,
+        "knees_folded": 0.30,
+        "hips_under": 0.40,
+        "success": 1.25,
+        "strike": -1.10,
+        "failed": -0.60
+      }
+    }
+  }
+}

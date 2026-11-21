@@ -26,7 +26,7 @@ def main():
     p.add_argument("--motion-update-offset", type=int, default=0)
     p.add_argument("--randomization-profile", default="nominal")
     p.add_argument("--randomization-strength", type=float, default=0.)
-    p.add_argument("--training-profile", choices=("foundation-jump-v1", "foundation-jump-v2","foundation-jump-v3","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12", "foundation-jump-v13"), default="foundation-jump-v1")
+    p.add_argument("--training-profile", choices=("foundation-jump-v1", "foundation-jump-v2","foundation-jump-v3","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15"), default="foundation-jump-v1")
     p.add_argument("--leg-kp",type=float,default=None)
     p.add_argument("--leg-kd",type=float,default=None)
     p.add_argument("--solver-type",choices=("tgs","pgs"),default=None)
@@ -119,7 +119,8 @@ def main():
         if cfg.port_mixed_spec.get("evaluation"):
             from wheeled_tasks.wheelbipe_port.scenario_evaluation import ScenarioRecorder
             recorder = ScenarioRecorder(env)
-        state = torch.load(a.checkpoint, map_location=env.device, weights_only=False)["model_state_dict"]
+        saved = torch.load(a.checkpoint, map_location=env.device, weights_only=False)
+        state = saved.get("model_state_dict", saved)
         from wheeled_tasks.wheelbipe_port.motion import observation_contract,actor_from_state_dict
         observation_abi = observation_contract(cfg.port_mixed_spec)
         actor = actor_from_state_dict(state,observation_abi["actor_dim"],env.device)
