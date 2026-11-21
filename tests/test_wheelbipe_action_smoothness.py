@@ -156,7 +156,7 @@ def test_temporal_pairs_join_consecutive_samples_of_the_same_lane():
     assert temporal_indices(mask, done).tolist() == [3, 5]
 
 
-def test_grounded_recovery_samples_unsteady_motion_and_preserves_command_transients():
+def test_grounded_recovery_samples_tracked_motion_and_preserves_command_transients():
     root = Path(__file__).resolve().parents[1]
     study = json.loads((root/"contracts/wheelbipe_oscillation_recovery_v1.json").read_text())
     cfg = settings() | study["caps"]
@@ -169,14 +169,13 @@ def test_grounded_recovery_samples_unsteady_motion_and_preserves_command_transie
     support = torch.full((5, 2), 20.)
 
     def measure():
-        # Large actual rates must not exclude the spatial loss for steady intent.
-        return gate.sample(command, height, torch.full((5, 2), .5), torch.full((5,), .2),
-                           torch.full((5,), .7), gravity_z, support)
+        return gate.sample(command, height, command[:, :2], torch.zeros(5), command[:, 2], gravity_z, support)
 
     for _ in range(gate.settle_steps):
         assert not measure().any()
     active = measure()
     assert active[:, 0].tolist() == [True]*4+[False]
+    assert active[:, 1].tolist() == [True, False, False, False, False]
     torch.testing.assert_close(active[:, 3:], torch.eye(5, dtype=torch.bool) & active[:, :1])
 
     support[0, 0] = 0.
@@ -190,6 +189,47 @@ def test_grounded_recovery_samples_unsteady_motion_and_preserves_command_transie
     assert not active[0].any()
     gate.reset(torch.arange(5) == 2)
     assert not measure()[2].any()
+
+
+def test_recovery_caps_leaves_stalled_reversed_and_braking_wheels_free():
+    root = Path(__file__).resolve().parents[1]
+    cfg = settings() | json.loads((root/"contracts/wheelbipe_oscillation_recovery_v1.json").read_text())["caps"]
+    gate = GroundedRecoveryGate(cfg, torch.ones(8, dtype=torch.bool), torch.zeros(8, dtype=torch.bool), .02)
+    command = torch.zeros((8, 3))
+    command[:, 0] = torch.tensor([.2, -.2, .05, .2, -.2, 0., 0., 0.])
+    command[6, 2] = .7
+    velocity = torch.zeros((8, 2))
+    velocity[:, 0] = torch.tensor([0., .2, .001, .2, -.2, .45, 0., 0.])
+    height = torch.full((8,), .305)
+    up = torch.zeros(8)
+    yaw = torch.zeros(8)
+    support = torch.full((8, 2), 20.)
+
+    def measure():
+        return gate.sample(command, height, velocity, up, yaw, -torch.ones(8), support)
+
+    for tick in range(80):
+        # Tracking holds underneath this oscillation in the measured velocity.
+        velocity[3:5, 0] = command[3:5, 0] + .07*math.sin(2*math.pi*10.*tick*.02)
+        active = measure()
+    assert active[:, 0].tolist() == [False, False, False, True, True, False, False, True]
+    assert active[:, 1].tolist() == [False]*7+[True]
+    command[3, 0] = -.2
+    velocity[5, 0] = 0.
+    yaw[6] = .7
+    for _ in range(gate.settle_steps):
+        active = measure()
+        assert not active[[3, 5, 6]].any()
+    for _ in range(70):
+        active = measure()
+    assert not active[3].any()
+    assert active[5, :2].tolist() == [True, True]
+    assert active[6, :2].tolist() == [True, False]
+    up[5] = .4
+    assert not measure()[5, 1]
+    gate.reset(torch.arange(8) == 5)
+    up[5] = 0.
+    assert not measure()[5].any()
 
 
 def test_common_wheel_loss_preserves_differential_signal():

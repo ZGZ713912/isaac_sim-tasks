@@ -9,7 +9,9 @@
       "low_stance_height_m": 0.27,
       "slow_reverse_max_m_s": 0.32,
       "min_arc_yaw_rad_s": 0.2,
-      "height_motion_max_rate_m_s": 0.07
+      "height_motion_max_rate_m_s": 0.07,
+      "tracking_error_floor_m_s": 0.065,
+      "tracking_error_fraction": 0.16
     }
   },
   "body_ringing": {

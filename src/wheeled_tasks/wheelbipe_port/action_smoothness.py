@@ -43,7 +43,8 @@ def validate_settings(settings, policy_hz):
     if (recovery := settings.get("recovery")) is not None:
         values = (recovery["support_memory_s"], recovery["low_stance_height_m"],
                   recovery["slow_reverse_max_m_s"], recovery["min_arc_yaw_rad_s"],
-                  recovery["height_motion_max_rate_m_s"])
+                  recovery["height_motion_max_rate_m_s"], recovery["tracking_error_floor_m_s"],
+                  recovery["tracking_error_fraction"])
         if (any(not math.isfinite(value) or value <= 0. for value in values)
                 or sample_count < len(RECOVERY_BUCKETS)):
             raise ValueError("Invalid command-conditioned CAPS coverage")
@@ -144,7 +145,7 @@ class ObservationPerturbation:
 
 
 class GroundedRecoveryGate:
-    """Use settled intent and recent support to include struggling trajectories."""
+    """Sample settled, tracked commands without smoothing acceleration or braking."""
 
     def __init__(self, settings, lanes, height_lanes, policy_dt):
         self.settings = settings
@@ -156,31 +157,57 @@ class GroundedRecoveryGate:
         self.height_step_limit = settings["recovery"]["height_motion_max_rate_m_s"]*policy_dt
         self.settle_steps = math.ceil(settings["settle_s"]/policy_dt)
         self.support_steps = math.ceil(settings["recovery"]["support_memory_s"]/policy_dt)
-        self.reference_ticks = torch.zeros_like(lanes, dtype=torch.int32)
-        self.support_ticks_left = torch.zeros_like(self.reference_ticks)
+        self.support_ticks_left = torch.zeros_like(lanes, dtype=torch.int32)
         self.temporal_upright = math.cos(math.radians(settings["max_tilt_deg"]))
+        self.filtered_twist = torch.zeros_like(self.anchor[:, :3])
+        self.twist_ready = torch.zeros_like(lanes)
+        self.twist_blend = -math.expm1(-policy_dt/settings["cruise"]["velocity_filter_tau_s"])
+        self.tracking_ticks = torch.zeros_like(self.support_ticks_left)
 
     def reset(self, dones):
-        self.reference_ticks.masked_fill_(dones, 0)
         self.support_ticks_left.masked_fill_(dones, 0)
+        self.twist_ready.masked_fill_(dones, False)
+        self.tracking_ticks.masked_fill_(dones, 0)
 
-    def sample(self, command, height, _planar_velocity, _vertical_velocity, _yaw_rate, gravity_z, wheel_force_z):
+    def sample(self, command, height, planar_velocity, vertical_velocity, yaw_rate, gravity_z, wheel_force_z):
         s = self.settings
         r = s["recovery"]
         reference = torch.cat((command, height[:, None]), dim=1)
         inside = (reference-self.anchor).abs() <= self.tolerance
         gentle_height = self.height_lanes & ((height-self.previous_height).abs() <= self.height_step_limit)
-        stable = (self.reference_ticks > 0) & inside[:, :3].all(-1) & (inside[:, 3] | gentle_height)
+        stable = self.twist_ready & inside[:, :3].all(-1) & (inside[:, 3] | gentle_height)
         self.previous_height.copy_(height)
         self.anchor.copy_(torch.where(stable[:, None], self.anchor, reference))
-        self.reference_ticks.copy_(torch.where(stable, (self.reference_ticks+1).clamp_max(self.settle_steps+1), 1))
         supported = (wheel_force_z >= s["min_wheel_force_n"]).all(-1)
         self.support_ticks_left.copy_(torch.where(supported, self.support_steps, (self.support_ticks_left-1).clamp_min(0)))
-        spatial = (self.lanes & (self.support_ticks_left > 0) & (self.reference_ticks > self.settle_steps)
-                   & (-gravity_z >= .5) & torch.isfinite(reference).all(-1))
-        temporal = spatial & supported & (-gravity_z >= self.temporal_upright) & ~self.height_lanes
         speed = command[:, :2].norm(dim=-1)
-        cruising = spatial & (speed > s["temporal_max_command_m_s"])
+        at_rest = speed <= s["temporal_max_command_m_s"]
+        twist = torch.cat((planar_velocity, yaw_rate[:, None]), dim=-1)
+        finite = torch.isfinite(twist).all(-1)
+        filtered = torch.where(self.twist_ready[:, None], torch.lerp(self.filtered_twist, twist, self.twist_blend), twist)
+        self.filtered_twist.copy_(filtered)
+        self.twist_ready.copy_(finite)
+        velocity = filtered[:, :2]
+        speed_error = (velocity-command[:, :2]).norm(dim=-1)
+        tolerance = torch.minimum((r["tracking_error_fraction"]*speed).clamp_min(r["tracking_error_floor_m_s"]),
+                                  .5*speed)
+        tracked_xy = torch.where(at_rest, velocity.norm(dim=-1) <= s["standstill_max_speed_m_s"],
+                                 speed_error <= tolerance)
+        yaw_target = command[:, 2].abs()
+        yaw_tolerance = (r["tracking_error_fraction"]*yaw_target).clamp_min(s["max_body_yaw_rad_s"])
+        yaw_tolerance = torch.where(yaw_target > s["max_command_yaw_rad_s"],
+                                    torch.minimum(yaw_tolerance, .5*yaw_target), yaw_tolerance)
+        tracked = (self.lanes & finite & tracked_xy & ((filtered[:, 2]-command[:, 2]).abs() <= yaw_tolerance)
+                   & (self.support_ticks_left > 0) & (-gravity_z >= .5) & torch.isfinite(reference).all(-1))
+        count = torch.where(stable, self.tracking_ticks+1, 1).clamp_max(self.settle_steps+1)
+        self.tracking_ticks.copy_(torch.where(tracked, count, 0))
+        spatial = self.tracking_ticks > self.settle_steps
+        temporal = (spatial & at_rest & (command[:, 2].abs() <= self.tolerance[2]) & ~self.height_lanes
+                    & supported & (-gravity_z >= self.temporal_upright)
+                    & (planar_velocity.norm(dim=-1) <= s["standstill_max_speed_m_s"])
+                    & (vertical_velocity.abs() <= s["max_body_vertical_m_s"])
+                    & (yaw_rate.abs() <= s["max_body_yaw_rad_s"]))
+        cruising = spatial & ~at_rest
         turning = command[:, 2].abs() >= r["min_arc_yaw_rad_s"]
         heights = spatial & self.height_lanes
         steady = spatial & ~heights
