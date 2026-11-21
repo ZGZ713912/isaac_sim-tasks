@@ -246,7 +246,10 @@ class ScenarioRecorder:
                 row["jump_success"] = bool(e.platform_observer.drop_succeeded[i]) and not bool(terminated[i])
             if c["cell"]["kind"] == "step_up":
                 step = e.step_up_observer
-                row.update(step_up_stage=int(step.stage[i]), step_up_success=bool(step.success[i]),
+                row.update(step_up_milestones={name: bool(mask[i]) for name,mask in step.milestones.items()},
+                           step_up_success=bool(step.success[i]),
+                           step_up_upper_wheel_support=bool(step.touch_seen[i]),
+                           step_up_both_wheels_on_deck=bool(step.dual_support_seen[i]),
                            step_up_early_lift=bool(step.early_lift[i]), step_up_strike=bool(step.struck[i]),
                            step_up_riser_contact=bool(step.riser_touched[i]),
                            step_up_physical_done_candidate=bool(step.physical_done_seen[i]),
@@ -335,9 +338,11 @@ class ScenarioRecorder:
         metrics["wilson_95_lower"] = wilson_lower(success,count)
         if cell["kind"] == "step_up":
             from .step_up import MILESTONES
-            metrics.update({name+"_episodes": sum(r["step_up_stage"] >= stage
-                            for r in rows) for stage, name in enumerate(MILESTONES[:-1], 1)})
-            metrics.update(early_lift_episodes=sum(r["step_up_early_lift"] for r in rows),
+            metrics.update({name+"_episodes": sum(r["step_up_milestones"][name] for r in rows)
+                            for name in MILESTONES})
+            metrics.update(upper_wheel_support_episodes=sum(r["step_up_upper_wheel_support"] for r in rows),
+                           both_wheels_on_deck_episodes=sum(r["step_up_both_wheels_on_deck"] for r in rows),
+                           early_lift_episodes=sum(r["step_up_early_lift"] for r in rows),
                            strike_episodes=sum(r["step_up_strike"] for r in rows),
                            riser_contact_episodes=sum(r["step_up_riser_contact"] for r in rows),
                            physical_done_candidate_episodes=sum(r["step_up_physical_done_candidate"] for r in rows),

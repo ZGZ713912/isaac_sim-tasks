@@ -46,6 +46,10 @@ def main():
     parser.add_argument("--iterations",type=int,default=20000)
     parser.add_argument("--course-updates",type=int,default=None,
         help="Scale all v4 curriculum update milestones to this budget; training iterations must match")
+    parser.add_argument("--step-up-fraction",type=float,
+        help="V15-only lane fraction for complete ascent episodes and their locked-height flat practice")
+    parser.add_argument("--step-up-noise-std",type=float,
+        help="V15-only initial PPO action exploration standard deviation")
     parser.add_argument("--save-interval",type=int,default=500)
     parser.add_argument("--seed",type=int,default=107)
     parser.add_argument("--device",default="cuda:0")
@@ -105,11 +109,14 @@ def main():
         target_overtravel_rad,
     )
     try:
+        step_up = dict(step_up_fraction=args.step_up_fraction, step_up_noise_std=args.step_up_noise_std)
         profile = {}
         if args.training_profile != "legacy":
-            profile = specification(args.training_profile,args.course_updates)
+            profile = specification(args.training_profile,args.course_updates,**step_up)
         elif args.course_updates is not None:
             raise ValueError("Legacy training does not support course scaling")
+        elif any(value is not None for value in step_up.values()):
+            raise ValueError("Step-up sampling overrides require the V15 profile")
         caps = profile.get("caps")
         study = None
         body_ringing = None
@@ -238,7 +245,7 @@ def main():
         cfg.port_leg_target_projection_penalty = args.leg_target_projection_penalty
         cfg.rewards["port_leg_target_projection"] = -args.leg_target_projection_penalty
         from wheeled_tasks.wheelbipe_port.training_profile import configure_profile,apply_phase
-        configure_profile(cfg,args.training_profile,course_updates=args.course_updates)
+        configure_profile(cfg,args.training_profile,course_updates=args.course_updates,**step_up)
         if caps is not None:
             from wheeled_tasks.wheelbipe_port.action_smoothness import validate_settings
             validate_settings(caps, args.policy_hz)

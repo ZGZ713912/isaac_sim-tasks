@@ -552,7 +552,6 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             step = self.step_up_observer
             transient = transient | step.transitioning
             scale = torch.where(step.transitioning, step.c["transition_longitudinal_scale"], 1.)
-            scale = torch.where(step.preparing() & (self.command[:, 0] > 0.), 0., scale)
             for name in ("motion_tracking", "motion_error", "track_lin_vel_xy", "track_lin_vel_xy_square"):
                 if name in terms:
                     terms[name] = terms[name]*scale

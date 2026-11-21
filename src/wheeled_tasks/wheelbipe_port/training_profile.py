@@ -61,7 +61,9 @@ def solver_settings(spec, *, solver_type=None, position_iterations=None, velocit
     return dict(type=kind, position_iterations=position, velocity_iterations=velocity)
 
 
-def specification(name="foundation-v1", course_updates=None):
+def specification(name="foundation-v1", course_updates=None, *, step_up_fraction=None, step_up_noise_std=None):
+    if name != STEP_UP_PROFILE and (step_up_fraction is not None or step_up_noise_std is not None):
+        raise ValueError("Step-up sampling overrides require the V15 profile")
     spec = json.loads(PROFILE_PATHS[name].read_text())
     if name == STEP_UP_PROFILE:
         overlay = spec
@@ -69,14 +71,20 @@ def specification(name="foundation-v1", course_updates=None):
                 or overlay["base_profile"] != "foundation-jump-v12"):
             raise ValueError("Step-up requires the V12 base contract")
         spec = specification(overlay["base_profile"])
-        fraction = overlay["platform_fraction"]
+        fraction = overlay["platform_fraction"] if step_up_fraction is None else step_up_fraction
+        if not 0. < fraction < 1.:
+            raise ValueError("The step-up fraction must be between 0 and 1")
+        if step_up_noise_std is not None:
+            if not 0. < step_up_noise_std <= 1.:
+                raise ValueError("Step-up exploration standard deviation must be in (0, 1]")
+            spec["ppo_overrides"]["init_noise_std"] = step_up_noise_std
         spec.update(schema=overlay["schema"], status="step_up_unqualified",
                     platform=overlay["platform"], base_profile=overlay["base_profile"])
         spec["changes"] = [
             "Add chassis-first ascent to the V12 plant and six-axis policy interface.",
-            "Share the pool with all V12 tasks; dedicate 30% to staged 15–27 cm platforms.",
+            f"Share the pool with all V12 tasks; dedicate {fraction:.1%} to staged 15–27 cm platforms.",
             "Command the highest ordinary stance at reset, then ramp the forward request after a stand period.",
-            "Complete the ascent window through contact and transient falls; pay increasing push depth and ordered knee/hip recovery.",
+            "Complete the ascent window through contact and transient falls; reward independent approach, push depth, wheel clearance and deck support.",
         ]
         spec["tasks"].insert(spec["tasks"].index("slope"), "platform")
         spec["task_fractions"] = {key: value*(1.-fraction) for key, value in spec["task_fractions"].items()}
@@ -120,10 +128,11 @@ def specification(name="foundation-v1", course_updates=None):
     return spec
 
 
-def profile_sha256(name="foundation-v1", course_updates=None):
-    data = (PROFILE_PATHS[name].read_bytes() if course_updates is None and name != STEP_UP_PROFILE else
-            json.dumps(specification(name,course_updates),sort_keys=True,separators=(",",":")).encode())
-    return hashlib.sha256(data).hexdigest()
+def profile_sha256(name="foundation-v1", course_updates=None, *, step_up_fraction=None, step_up_noise_std=None):
+    if course_updates is None and name != STEP_UP_PROFILE and step_up_fraction is None and step_up_noise_std is None:
+        return hashlib.sha256(PROFILE_PATHS[name].read_bytes()).hexdigest()
+    spec = specification(name, course_updates, step_up_fraction=step_up_fraction, step_up_noise_std=step_up_noise_std)
+    return hashlib.sha256(json.dumps(spec,sort_keys=True,separators=(",",":")).encode()).hexdigest()
 
 
 def apply_control_overrides(cfg, *, kp=None, kd=None, overtravel=None, overtravel_scope=None,
@@ -169,7 +178,7 @@ def apply_phase(cfg, completed_updates, spec=None):
     return phase
 
 
-def configure_profile(cfg, name, *, course_updates=None):
+def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, step_up_noise_std=None):
     if name not in ("legacy", *PROFILE_PATHS):
         raise ValueError("Unknown Wheelbipe training profile: "+name)
     cfg.port_training_profile = name
@@ -188,9 +197,12 @@ def configure_profile(cfg, name, *, course_updates=None):
     if name == "legacy":
         if course_updates is not None:
             raise ValueError("Legacy training does not support course scaling")
+        if step_up_fraction is not None or step_up_noise_std is not None:
+            raise ValueError("Step-up sampling overrides require the V15 profile")
         return
-    spec = specification(name,course_updates)
-    cfg.port_profile_sha256 = profile_sha256(name,course_updates)
+    step_up = dict(step_up_fraction=step_up_fraction, step_up_noise_std=step_up_noise_std)
+    spec = specification(name,course_updates,**step_up)
+    cfg.port_profile_sha256 = profile_sha256(name,course_updates,**step_up)
     if "real2sim" in spec:
         from .real2sim import load
         cfg.port_real2sim = load(spec["real2sim"])
