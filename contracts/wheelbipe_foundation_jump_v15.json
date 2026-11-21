@@ -18,6 +18,7 @@
     "flat_offset_m": 40.0,
     "episode_seconds": 7.0,
     "recovery_practice": {
+      "forward_request": "sampled_from_reset",
       "start_fraction": 0.70,
       "final_fraction": 0.25,
       "knee_practice_fraction": 0.55,

@@ -526,11 +526,14 @@ class TaskSchedule:
                 turning = (age[selected] >= cell["entry_s"]) & (age[selected] < cell["exit_s"])
                 self.commands[selected, 2] = torch.where(turning, self.commands[selected, 2], 0.)
         if self.step_up:
-            # Same ordinary height/speed inputs on open and locked lanes.
-            # The external run-up depends on time alone.
+            from .step_up import FULL_ASCENT
+
+            # Recovery resets skip the run-up and rehearse with the same
+            # forward request that would already be active at the step.
             platform = self.mask("platform")
             step = self.spec["platform"]["step_up"]
             ramp = ((age-step["stand_before_drive_s"])/step["forward_ramp_s"]).clamp(0., 1.)
+            ramp.masked_fill_(self.step_up_practice != FULL_ASCENT, 1.)
             self.commands[:, 0] = torch.where(platform, self.platform_speed*ramp, self.commands[:, 0])
             self.height.masked_fill_(platform, step["high_stance_height_m"])
         hlow, hhigh = phase["height_range_m"]

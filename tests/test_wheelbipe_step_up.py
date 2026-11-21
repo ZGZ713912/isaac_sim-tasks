@@ -23,13 +23,19 @@ def test_v15_is_an_opt_in_course_with_v12_io_and_no_step_command():
     assert spec["control"] == base["control"]
     schedule = TaskSchedule(104, "cpu", 17, spec)
     lane = schedule.mask("platform")
+    full = lane & (schedule.step_up_practice == FULL_ASCENT)
+    recovery = lane & ~full
+    assert full.any() and recovery.any()
     ages = torch.full((104,), 3.)
     phase = spec["phases"][-1]
     cmd, height = schedule.update_commands(torch.zeros_like(ages), phase)
-    assert (cmd[lane, :] == 0.).all()
+    assert (cmd[full, :] == 0.).all()
+    assert torch.equal(cmd[recovery, 0], schedule.platform_speed[recovery])
+    assert (cmd[lane, 1:] == 0.).all()
     assert torch.allclose(height[lane], torch.full_like(height[lane], .42))
     cmd, height = schedule.update_commands(torch.full_like(ages, 1.40), phase)
-    assert torch.allclose(cmd[lane, 0], .5*schedule.platform_speed[lane])
+    assert torch.allclose(cmd[full, 0], .5*schedule.platform_speed[full])
+    assert torch.equal(cmd[recovery, 0], schedule.platform_speed[recovery])
     cmd, height = schedule.update_commands(ages, phase)
     assert cmd[lane, 0].min() >= .65 and cmd[lane, 0].max() <= .95
     assert (cmd[lane, 1:] == 0.).all()

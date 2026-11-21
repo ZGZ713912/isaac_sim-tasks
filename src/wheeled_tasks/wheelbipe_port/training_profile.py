@@ -83,8 +83,9 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         spec["changes"] = [
             "Add chassis-first ascent to the V12 plant and six-axis policy interface.",
             f"Share the pool with all V12 tasks; dedicate {fraction:.1%} to staged 15–27 cm platforms.",
-            "Command the highest ordinary stance at reset, then ramp the forward request after a stand period.",
+            "Command the highest ordinary stance at reset. For full ascents, ramp the forward request after a stand period.",
             "Drill the swept-wheel knee and folded-leg hip recoveries from closed-chain reset poses before increasing full ascents.",
+            "Apply the sampled forward request from the first step of both recovery exercises.",
             "Complete the ascent window through contact and transient falls; reward independent geometric and support progress.",
         ]
         spec["tasks"].insert(spec["tasks"].index("slope"), "platform")

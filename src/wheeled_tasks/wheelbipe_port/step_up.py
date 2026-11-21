@@ -30,7 +30,8 @@ def validate_step_up(platform, jump, max_stance_height):
     depth = practice["chassis_past_edge_m"]
     gap = practice["wheel_above_belly_m"]
     swept, folded = practice["swept_leg_reach_m"], practice["folded_leg_reach_m"]
-    if (not 0. <= practice["final_fraction"] <= practice["start_fraction"] <= 1.
+    if (practice["forward_request"] != "sampled_from_reset"
+            or not 0. <= practice["final_fraction"] <= practice["start_fraction"] <= 1.
             or not 0. <= practice["knee_practice_fraction"] <= 1.
             or not 0. < depth[0] <= depth[1] <= .25
             or not 0. < gap[0] <= gap[1] <= .06
