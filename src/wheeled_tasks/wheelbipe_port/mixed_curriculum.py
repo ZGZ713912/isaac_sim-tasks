@@ -224,6 +224,10 @@ class TaskSchedule:
             self.trigger_distance = torch.full_like(self.height, 1e9)
             self.odometry = torch.zeros_like(self.height)
             self.start_x = torch.zeros_like(self.height)
+            if self.step_up:
+                self.step_up_practice = torch.zeros_like(self.mode)
+                self.practice_leg_reach = torch.zeros_like(self.height)
+                self.practice_wheel_gap = torch.zeros_like(self.height)
             self.height_limit = 0.
             # Per-lane time-only reference; flat-jump constants except on
             # step-up episodes (see step_profile).
@@ -317,12 +321,31 @@ class TaskSchedule:
         self.height_limit = self.platform_height_limit(update)
         unlocked = self.rise[ids] <= self.height_limit+1e-6
         if self.step_up:
+            from .step_up import FULL_ASCENT, HIP_RECOVERY, KNEE_RECOVERY
+
             lo, hi = p["speed_range_m_s"]
             self.platform_speed[ids] = lo+(hi-lo)*self.random(n)
             lo, hi = p["start_distance_m"]
             distance = lo+(hi-lo)*self.random(n)
-            self.start_x[ids] = p["near_edge_x_m"]-torch.where(unlocked, distance, p["flat_offset_m"])
-            self.mode[ids] = torch.where(unlocked, OVER, FLAT)
+            practice = p["recovery_practice"]
+            progress = min(update/self.spec["total_updates"], 1.)
+            fraction = practice["start_fraction"]+(practice["final_fraction"]-practice["start_fraction"])*progress
+            rehearse = self.random(n) < fraction
+            flex = self.random(n) < practice["knee_practice_fraction"]
+            suffix = torch.where(flex, KNEE_RECOVERY, HIP_RECOVERY)
+            self.step_up_practice[ids] = torch.where(rehearse, suffix, FULL_ASCENT)
+            lo, hi = practice["chassis_past_edge_m"]
+            past_edge = lo+(hi-lo)*self.random(n)
+            from_edge = torch.where(unlocked, -distance, -p["flat_offset_m"])
+            self.start_x[ids] = p["near_edge_x_m"]+torch.where(rehearse, past_edge, from_edge)
+            lo, hi = practice["wheel_above_belly_m"]
+            self.practice_wheel_gap[ids] = lo+(hi-lo)*self.random(n)
+            swept_lo,swept_hi = practice["swept_leg_reach_m"]
+            folded_lo,folded_hi = practice["folded_leg_reach_m"]
+            reach_draw = self.random(n)
+            self.practice_leg_reach[ids] = torch.where(flex, swept_lo+(swept_hi-swept_lo)*reach_draw,
+                                                      folded_lo+(folded_hi-folded_lo)*reach_draw)
+            self.mode[ids] = torch.where(unlocked | rehearse, OVER, FLAT)
             return
         over = self.random(n) < p["over_fraction"]
         mode = torch.where(unlocked, torch.where(over, OVER, DRIVE_OFF), FLAT)

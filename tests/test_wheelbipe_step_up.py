@@ -1,4 +1,5 @@
 """CPU contracts for chassis-first ascent and actor-only initialization."""
+import json
 import math
 
 import pytest
@@ -9,7 +10,9 @@ from wheeled_algo.trainctl_shared.training_control import file_pin
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import OVER, TaskSchedule, quota_counts, reward_names
 from wheeled_tasks.wheelbipe_port.motion import observation_contract
 from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid, scenario_override
-from wheeled_tasks.wheelbipe_port.step_up import PROGRESS_TERMS, StepUpObserver, StepUpPhysics
+from wheeled_tasks.wheelbipe_port.step_up import (
+    FULL_ASCENT, HIP_RECOVERY, KNEE_RECOVERY, PROGRESS_TERMS, StepUpObserver, StepUpPhysics, recovery_reset_pose,
+)
 from wheeled_tasks.wheelbipe_port.training_profile import STEP_UP_PROFILE, profile_sha256, specification
 
 
@@ -34,13 +37,58 @@ def test_v15_is_an_opt_in_course_with_v12_io_and_no_step_command():
     aux = torch.zeros(104, 7)
     assert not schedule.reference(ages)["requested"][lane].any()
     assert torch.equal(schedule.context(aux, ages)[lane], aux[lane])
-    first = lane & (schedule.mode == OVER)
+    first = lane & (schedule.mode == OVER) & (schedule.step_up_practice == FULL_ASCENT)
     assert schedule.rise[first].unique().tolist() == pytest.approx([.15])
     schedule.reset(torch.arange(104), 360)
     assert (schedule.mode[lane] == OVER).all()
     assert schedule.rise[lane].unique().tolist() == pytest.approx([.15,.17,.19,.21,.23,.25,.27])
     assert "platform_progress" in reward_names(spec)
     assert "platform_progress" not in reward_names(base)
+
+
+def test_suffix_practice_starts_on_all_heights_and_transfers_to_full_episodes():
+    spec = specification(STEP_UP_PROFILE,128,step_up_fraction=.8)
+    schedule = TaskSchedule(256,"cpu",17,spec)
+    practice = schedule.step_up_practice != FULL_ASCENT
+    assert set(schedule.step_up_practice[practice].tolist()) == {KNEE_RECOVERY, HIP_RECOVERY}
+    assert schedule.rise[practice].unique().tolist() == pytest.approx([.15,.17,.19,.21,.23,.25,.27])
+    assert (schedule.mode[practice] == OVER).all()
+    assert (schedule.start_x[practice] > spec["platform"]["near_edge_x_m"]).all()
+    initial_count = int(practice.sum())
+    schedule.reset(torch.arange(256),128)
+    assert 0 < int((schedule.step_up_practice != FULL_ASCENT).sum()) < initial_count
+
+
+def test_recovery_start_poses_use_the_closed_chain_geometry_and_clear_the_deck():
+    from wheeled_tasks.wheelbipe_port.model import BUNDLE, TABLE, CollisionSupport, ResetLookup
+
+    names = json.loads(TABLE.read_text())["joint_names"]
+    plant = json.loads((BUNDLE/"model_spec.json").read_text())
+    lookup = ResetLookup(names,"cpu")
+    geometry = CollisionSupport(names,"cpu")
+    hip_z = torch.tensor([next(j["origin"][2][3] for j in plant["joints"] if j["name"] == name)
+                          for name in ("L_joint1","R_joint1")])
+    platform = specification(STEP_UP_PROFILE)["platform"]
+    practice = platform["recovery_practice"]
+    extents = [practice["chassis_past_edge_m"], platform["lane_heights_m"],
+               practice["swept_leg_reach_m"]+practice["folded_leg_reach_m"], practice["wheel_above_belly_m"]]
+    depth, rise, reach, gap = torch.cartesian_prod(*[torch.tensor(values) for values in extents]).T
+    radius = torch.full((2,),.06)
+    q,root_z = recovery_reset_pose(lookup,geometry,platform,depth,rise,reach,gap,hip_z,radius)
+    rotations, origins = geometry.body_frames(q)
+    belly = geometry.bounds["base_link"][0][2]
+    for name in ("L_link3","R_link3"):
+        cylinder = next(body["collisions"][0] for body in plant["bodies"] if body["name"] == name)
+        local = torch.tensor(cylinder["origin"])
+        center = origins[name]+(rotations[name]@local[:3,3,None]).squeeze(-1)
+        axis_z = (rotations[name]@local[:3,2,None]).squeeze(-1)[:,2]
+        vertical_extent = cylinder["radius"]*(1.-axis_z.square()).sqrt()+.5*cylinder["length"]*axis_z.abs()
+        assert torch.allclose(center[:,2]-vertical_extent-belly,gap,atol=.00025)
+        assert (center[:,0] < -.12).all()
+    assert ((root_z+belly-rise) >= .0029).all()
+    assert ((root_z+belly-rise) < .015).all()
+    upright = root_z.new_tensor([1.,0.,0.,0.]).expand(len(q),-1)
+    assert (root_z+geometry.minimum_z(q,upright) >= 0.).all()
 
 
 def test_step_up_sampling_can_focus_on_ascent_while_retaining_other_tasks():
@@ -63,6 +111,7 @@ def test_step_up_sampling_can_focus_on_ascent_while_retaining_other_tasks():
 class Trial:
     def __init__(self, time=2.):
         spec = specification(STEP_UP_PROFILE)
+        spec["platform"]["recovery_practice"].update(start_fraction=0., final_fraction=0.)
         self.schedule = TaskSchedule(104, "cpu", 17, spec)
         self.lane = int((self.schedule.mask("platform") & (self.schedule.mode == OVER)).nonzero()[0])
         self.phase = spec["phases"][-1]
@@ -106,7 +155,7 @@ class Trial:
             wheel_force=wheel_force, base_force=rows(base),
             leg_force=rows(leg)[:, None, :], knee=rows([knee,knee]), hip=rows([hip,hip]),
             velocity=torch.column_stack((velocity,torch.zeros((size,2)))),
-            gravity=rows([0.,0.,-1.]))
+            gravity=rows([0.,0.,-1.]), pitch_rate=torch.zeros(size))
         for _ in range(ticks):
             self.time += self.dt
             self.observer.observe(torch.full((size,), self.time), sample)
@@ -197,6 +246,23 @@ def test_knee_and_hip_measurements_keep_the_reference_order():
     assert t.reached("hips_under") and not t.reached("body_up")
 
 
+def test_suffix_rewards_only_improvements_over_the_reset_pose_and_folds_above_the_belly():
+    t = Trial(time=0.)
+    t.schedule.step_up_practice[t.lane] = KNEE_RECOVERY
+    swept = dict(depth=.14,wheel_x=-.14,bottom=t.rise+.027,root_z=t.rise+.184,rel_x=-.28,fz=0.,vx=0.)
+    reward = t.observe(**swept,knee=.75)
+    assert reward["platform_progress"] == 0.
+    before = t.best("knee_flex")
+    assert before > 0.
+    t.observe(**(swept|dict(bottom=t.rise-.02)),knee=.30)
+    assert t.best("knee_flex") == before
+    assert t.observe(**swept,knee=.30)["platform_progress"] > 0.
+    assert t.best("knee_flex") > before
+    assert t.best("approach") == 0. and t.best("body_push") == 0. and t.best("wheel_lift") == 0.
+    upper = t.observe(depth=.14,wheel_x=.12,bottom=t.rise,root_z=t.rise+.30,rel_x=-.02,knee=.30,hip=.5,vx=0.)
+    assert t.best("hip_return") > 0. and upper["platform_recovery"] > 0.
+
+
 def test_actual_deck_support_and_success_do_not_require_the_reference_sequence():
     t = Trial()
     first = t.observe(depth=.12, wheel_x=(.12,-.08), bottom=(t.rise,0.), root_z=t.rise+.33)
@@ -240,6 +306,7 @@ def test_step_up_read_only_cells_fix_geometry_and_speed():
     assert count == 16+len(spec["tasks"])-1
     assert patch["platform"]["lane_heights_m"] == [.27]
     assert patch["platform"]["speed_range_m_s"] == [.95,.95]
+    assert patch["platform"]["recovery_practice"]["start_fraction"] == 0.
     assert patch["evaluation"]["cell"]["height"] == .42
     assert patch["evaluation"]["duration_s"] == spec["platform"]["episode_seconds"]
 

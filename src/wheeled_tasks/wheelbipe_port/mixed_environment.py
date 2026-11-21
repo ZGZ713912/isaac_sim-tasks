@@ -80,6 +80,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self._mixed_wheel_axis = torch.tensor([[row[2] for row in c["origin"][:3]] for c in collisions], device=self.device)
         self._mixed_wheel_radius = torch.tensor([c["radius"] for c in collisions], device=self.device)
         self._mixed_wheel_half_length = torch.tensor([c["length"]*.5 for c in collisions], device=self.device)
+        if self.step_up_observer is not None:
+            hip_origins = {j["name"]: j["origin"][2][3] for j in self.asset.spec["joints"]}
+            self._step_up_hip_z = mass.new_tensor([hip_origins["L_joint1"], hip_origins["R_joint1"]])
         if "cornering" in spec:
             from .cornering import ARC_TASKS, CorneringObjectives
             lanes = torch.stack([self.task_schedule.mask(task) for task in ARC_TASKS]).any(0)
@@ -289,6 +292,21 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 minimum = self.collision_support.minimum_z(q, root[:, 3:7])
                 lift = torch.where(schedule.mode[ids] == DRIVE_OFF, schedule.rise[ids], 0.)
                 root[:, 2] = self.terrain.env_origins[ids, 2]-minimum+.002+lift
+                if self.step_up_observer is not None:
+                    from .step_up import FULL_ASCENT, recovery_reset_pose
+
+                    practice = schedule.step_up_practice[ids] != FULL_ASCENT
+                    practice_ids = ids[practice]
+                    if len(practice_ids):
+                        platform = schedule.spec["platform"]
+                        past_edge = schedule.start_x[practice_ids]-platform["near_edge_x_m"]
+                        pose, height = recovery_reset_pose(
+                            self.reset_lookup, self.collision_support, platform, past_edge, schedule.rise[practice_ids],
+                            schedule.practice_leg_reach[practice_ids], schedule.practice_wheel_gap[practice_ids],
+                            self._step_up_hip_z, self._mixed_wheel_radius)
+                        q[practice] = pose
+                        root[practice, 2] = self.terrain.env_origins[practice_ids, 2]+height
+                        root[practice, 3:7] = root.new_tensor((1., 0., 0., 0.))
                 root[:, 7:] = 0.
                 self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), None, ids)
                 self.robot.write_root_state_to_sim(root, ids)
@@ -448,7 +466,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 base_force=sensor[:, self._step_up_base_sensor_id],
                 leg_force=sensor[:, self._step_up_leg_sensor_ids],
                 knee=knee, hip=data.joint_pos[:, self._step_up_hip_ids],
-                velocity=data.root_lin_vel_w, gravity=data.projected_gravity_b))
+                velocity=data.root_lin_vel_w, gravity=data.projected_gravity_b, pitch_rate=data.root_ang_vel_b[:, 1]))
 
         if self.terrain_objectives is not None:
             force_z = self.contact_sensor.data.net_forces_w[:,self._mixed_sensor_wheel_ids,2]
@@ -551,7 +569,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.step_up_observer is not None:
             step = self.step_up_observer
             transient = transient | step.transitioning
-            scale = torch.where(step.transitioning, step.c["transition_longitudinal_scale"], 1.)
+            near_scale = step.c["transition_longitudinal_scale"]
+            scale = torch.where(step.transitioning, near_scale+(1.-near_scale)*step.deck_support_fraction, 1.)
             for name in ("motion_tracking", "motion_error", "track_lin_vel_xy", "track_lin_vel_xy_square"):
                 if name in terms:
                     terms[name] = terms[name]*scale

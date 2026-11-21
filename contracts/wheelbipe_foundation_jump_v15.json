@@ -17,6 +17,16 @@
     "start_distance_m": [0.85, 1.20],
     "flat_offset_m": 40.0,
     "episode_seconds": 7.0,
+    "recovery_practice": {
+      "start_fraction": 0.70,
+      "final_fraction": 0.25,
+      "knee_practice_fraction": 0.55,
+      "chassis_past_edge_m": [0.12, 0.17],
+      "wheel_above_belly_m": [0.015, 0.035],
+      "swept_leg_reach_m": [0.304, 0.334],
+      "folded_leg_reach_m": [0.198, 0.228],
+      "spawn_clearance_m": 0.003
+    },
     "step_up": {
       "high_stance_height_m": 0.42,
       "stand_before_drive_s": 1.20,
@@ -47,11 +57,15 @@
       "settle_min_height_m": 0.25,
       "settle_nonwheel_load_bodyweights": 0.15,
       "settle_vertical_speed_m_s": 0.18,
+      "recovery_pitch_scale_deg": 16.0,
+      "recovery_pitch_rate_scale_rad_s": 1.5,
       "drive_on_scale_m": 0.32,
       "progress_bonuses": {
         "approach": 0.45,
         "body_push": 0.95,
         "wheel_lift": 0.60,
+        "knee_flex": 0.40,
+        "hip_return": 0.45,
         "deck_support": 0.85
       },
       "event_bonuses": {
