@@ -326,9 +326,13 @@ class TaskSchedule:
             lo, hi = p["speed_range_m_s"]
             self.platform_speed[ids] = lo+(hi-lo)*self.random(n)
             lo, hi = p["start_distance_m"]
-            distance = lo+(hi-lo)*self.random(n)
+            draw = self.random(n)
             practice = p["recovery_practice"]
             progress = min(update/self.spec["total_updates"], 1.)
+            early_near, late_near = p["near_start_fraction"]
+            use_near = self.random(n) < early_near+(late_near-early_near)*progress
+            near_lo, near_hi = p["near_start_distance_m"]
+            distance = torch.where(use_near, near_lo+(near_hi-near_lo)*draw, lo+(hi-lo)*draw)
             fraction = practice["start_fraction"]+(practice["final_fraction"]-practice["start_fraction"])*progress
             rehearse = (update >= practice["enable_update"]) & (self.random(n) < fraction)
             start_deck, end_deck = practice["deck_ramp_updates"]
@@ -339,7 +343,9 @@ class TaskSchedule:
             suffix = torch.where(ground, GROUND_RECOVERY, torch.where(flex, KNEE_RECOVERY, HIP_RECOVERY))
             self.step_up_practice[ids] = torch.where(rehearse, suffix, FULL_ASCENT)
             lo, hi = practice["chassis_past_edge_m"]
-            past_edge = lo+(hi-lo)*self.random(n)
+            depth_draw = self.random(n)
+            hip_lo, hip_hi = practice["hip_chassis_past_edge_m"]
+            past_edge = torch.where(flex, lo+(hi-lo)*depth_draw, hip_lo+(hip_hi-hip_lo)*depth_draw)
             from_edge = torch.where(unlocked, -distance, -p["flat_offset_m"])
             offset = torch.where(rehearse & deck, past_edge, from_edge)
             self.start_x[ids] = p["near_edge_x_m"]+torch.where(ground, -p["flat_offset_m"], offset)

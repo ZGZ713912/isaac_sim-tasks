@@ -15,6 +15,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
     def __init__(self, *args, **kwargs):
         self.task_schedule = self.jump_observer = self.platform_observer = None
         self.step_up_observer = None
+        self._step_up_step_log = {}
         self._early_schedule = None
         self.terrain_objectives = self.ball_field = None
         self._mixed_observed_tick = -1
@@ -167,7 +168,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self._mixed_enabled() and (self.task_schedule.has_platform or self.terrain_objectives is not None):
             # Reward-only: height above the surface under the wheels.
             xy, _ = self._wheel_geometry()
-            value = value-self.task_schedule.support_height(xy).mean(-1)
+            surface = self.task_schedule.support_height(xy).mean(-1)
+            if self.step_up_observer is not None:
+                surface = torch.where(self.step_up_observer.upper_support_now, self.task_schedule.rise, surface)
+            value = value-surface
         return value
 
     def _get_height_reward_target_height(self):
@@ -296,10 +300,17 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 if self.step_up_observer is not None:
                     from .step_up import FULL_ASCENT, GROUND_RECOVERY, recovery_reset_pose
 
+                    platform = schedule.spec["platform"]
                     practice = schedule.step_up_practice[ids] != FULL_ASCENT
+                    full_ids = ids[~practice]
+                    if len(full_ids):
+                        # Start on the closed-chain standing branch at the commanded height.
+                        high = platform["step_up"]["high_stance_height_m"]
+                        reach = (high+self._step_up_hip_z-self._mixed_wheel_radius).expand(len(full_ids), -1)
+                        q[~practice] = self.reset_lookup.sample(reach, torch.zeros_like(reach))
+                        root[~practice, 2] = self.terrain.env_origins[full_ids, 2]+high+.002
                     practice_ids = ids[practice]
                     if len(practice_ids):
-                        platform = schedule.spec["platform"]
                         past_edge = schedule.start_x[practice_ids]-platform["near_edge_x_m"]
                         rise = schedule.rise[practice_ids].masked_fill(
                             schedule.step_up_practice[practice_ids] == GROUND_RECOVERY, 0.)
@@ -315,7 +326,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 self.robot.write_root_state_to_sim(root, ids)
                 self.predefined_reset_ground_zero_torque_until_time[ids] = 0.
                 if self.step_up_observer is not None:
-                    self.predefined_reset_ground_zero_torque_until_time[practice_ids] = self.step_up_observer.passive_settle_s
+                    self.predefined_reset_ground_zero_torque_until_time[ids] = self.step_up_observer.passive_duration(ids)
 
         if self.terrain_objectives is not None:
             self._reset_v9_terrain(env_ids)
@@ -347,13 +358,16 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         heading = quat_apply(data.root_quat_w,data.root_pos_w.new_tensor([1.,0.,0.]).expand(self.num_envs,-1))[:,:2]
         heading = heading/heading.norm(dim=-1,keepdim=True).clamp_min(1.e-6)
         speed = (data.root_lin_vel_w[:,:2]*heading).sum(-1)
+        facing = None
+        if self.step_up_observer is not None:
+            speed, facing = self.step_up_observer.forward_motion(data.root_lin_vel_w, heading, speed)
         age = self._mixed_age() if self._mixed_interval_age is None else self._mixed_interval_age
         eligible = age >= self.cfg.port_motion["reset_grace_s"]
         if self._mixed_enabled():
             eligible &= ~self.task_schedule.reference(age)["active"]
             if self.terrain_objectives is not None:
                 eligible &= ~self.terrain_objectives.step_down.interval_window
-        return speed,eligible
+        return speed,eligible,facing
 
     def sample_action_smoothness(self, gate):
         data = self.robot.data
@@ -392,11 +406,15 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
 
     def step(self, action):
         transition = super().step(action)
-        if self.step_up_observer is not None:
-            extras = transition[-1]
-            extras["policy_learning_mask"] = self._step_up_learning_mask
-            extras["policy_bootstrap_mask"] = ~self.step_up_observer.passive(self._mixed_age())
-        return transition
+        if self.step_up_observer is None:
+            return transition
+        # The base resets its log dictionary after computing rewards. Preserve
+        # these pre-reset counts and give the rollout a per-step log snapshot.
+        info = transition[-1]
+        log = info.get("log", {}) | self._step_up_step_log
+        extras = dict(info, log=log, policy_learning_mask=self._step_up_learning_mask,
+                      policy_bootstrap_mask=~self.step_up_observer.passive(self._mixed_age()))
+        return (*transition[:-1], extras)
 
     def _observe_jump(self):
         if not self._mixed_enabled() or self._mixed_observed_tick == self.port_physics_calls:
@@ -576,18 +594,25 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             terms.update(self.body_ringing.reward_terms())
         if getattr(self.cfg,"port_motion",None) is not None:
             from .motion import replace_motion_terms
-            speed,eligible = self._motion_state()
+            speed,eligible,facing = self._motion_state()
             terms = replace_motion_terms(terms,self.command[:,0],speed,eligible,self.cfg.port_motion)
+            if facing is not None:
+                terms["motion_tracking"] = terms["motion_tracking"]*facing
         if not self._mixed_enabled() or self._mixed_interval_age is None:
             return terms
         age = self._mixed_interval_age
         ref = self.task_schedule.reference(age)
         transient = ref["active"].float()
+        height_transient = transient
         if self.step_up_observer is not None:
             step = self.step_up_observer
+            height_transient = torch.maximum(height_transient, step.height_transition_weight)
             transient = torch.maximum(transient, step.transition_weight)
             scale = 1.-(1.-step.c["transition_longitudinal_scale"])*step.transition_weight
-            for name in ("motion_tracking", "motion_error", "track_lin_vel_xy", "track_lin_vel_xy_square"):
+            # The chassis can rock or translate during ground recovery. Restore
+            # ordinary stillness and speed tracking as the wheels take load.
+            for name in ("motion_tracking", "motion_error", "track_lin_vel_xy", "track_lin_vel_xy_square",
+                         "stand_still_lin_vel"):
                 if name in terms:
                     terms[name] = terms[name]*scale
             if "undesired_contact" in terms:
@@ -598,7 +623,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 terms["undesired_contact"] = torch.where(allowed, contact, terms["undesired_contact"])
         for name in self.cfg.port_mixed_spec["reward_policy"]["suppressed_during_jump_request"]:
             if name in terms:
-                terms[name] = terms[name]*(1.-transient)
+                blend = height_transient if name.startswith("track_height_") else transient
+                terms[name] = terms[name]*(1.-blend)
         for name, scale in self.cfg.port_mixed_spec["reward_policy"].get("jump_request_cost_scales", {}).items():
             if name in terms:
                 terms[name] = terms[name]*(1.-(1.-scale)*transient)
@@ -630,6 +656,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             replace_level_terms(terms, self.cornering, self.robot.data.projected_gravity_b,
                 self.command, self.cfg, self.cfg.port_mixed_spec["level"])
             terms.update(self.cornering.reward_terms(self.cfg.decimation//self.feedback_substeps))
+        if self.step_up_observer is not None:
+            self.step_up_observer.adjust_posture_terms(terms, self.robot.data.root_ang_vel_b[:, 1])
         return terms
 
     def _get_rewards(self):
@@ -642,7 +670,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.cornering.record(~self._numerical_safety_reset_buf)
         if getattr(self.cfg,"port_motion",None) is not None:
             from .motion import motion_statistics
-            speed,eligible = self._motion_state()
+            speed,eligible,_ = self._motion_state()
             eligible &= ~self._numerical_safety_reset_buf
             sign = self._wheel_forward_sign
             wheels = [self.motor_ids[i] for i in (2,5)]
@@ -750,9 +778,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 logs["Mixed/arc/vx_error_abs_mean_m_s"] = (velocity[arc, 0]-self.command[arc, 0]).abs().mean()
         o = self.platform_observer
         if self.step_up_observer is not None:
-            logs.update(self.step_up_observer.metrics())
-            logs["StepUp/passive_settle_env_count"] = (~self._step_up_learning_mask).sum().float()
-            logs["StepUp/unlocked_height_m"] = torch.tensor(float(s.height_limit), device=self.device)
+            step = self.step_up_observer
+            self._step_up_step_log = step.metrics()
+            self._step_up_step_log.update(step.reward_metrics(self._last_reward_terms,
+                self._mixed_interval_age, self._numerical_safety_reset_buf))
+            self._step_up_step_log["StepUp/passive_settle_env_count"] = (~self._step_up_learning_mask).sum().float()
+            self._step_up_step_log["StepUp/unlocked_height_m"] = torch.tensor(float(s.height_limit), device=self.device)
         if o is None:
             return
         lane = s.mask("platform")

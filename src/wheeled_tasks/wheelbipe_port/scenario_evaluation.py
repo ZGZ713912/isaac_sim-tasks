@@ -139,6 +139,7 @@ def scenario_override(spec, cell, target_envs):
         cfg.update(lane_heights_m=[rise],speed_range_m_s=[cell["speed"]]*2)
         if "step_up" in cfg:
             cfg["recovery_practice"].update(start_fraction=0.,final_fraction=0.)
+            cfg["near_start_fraction"] = [0., 0.]
         else:
             cfg["over_fraction"] = float(cell["over"])
         cfg["unlock"] = dict(start_update=0,full_update=0,start_height_m=rise,final_height_m=rise)

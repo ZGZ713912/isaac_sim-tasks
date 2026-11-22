@@ -12,6 +12,11 @@ FULL_ASCENT, KNEE_RECOVERY, HIP_RECOVERY, GROUND_RECOVERY = range(4)
 PRACTICE_NAMES = ("full_ascent", "knee_recovery", "hip_recovery", "ground_recovery")
 PROGRESS_TERMS = ("approach", "body_push", "wheel_lift", "knee_flex", "hip_return", "deck_support")
 CONTACT_EVENTS = ("riser_contact", "strike", "base_touch", "leg_touch")
+REWARD_DIAGNOSTICS = (
+    *STEP_UP_REWARD_NAMES, "track_height_exp_tight", "track_height_square", "motion_tracking",
+    "motion_error", "level_pitch", "flat_orientation_y_v", "level_roll", "joint_torque",
+    "leg_joint_acc", "stand_still_lin_vel",
+)
 
 
 def validate_step_up(platform, jump, max_stance_height):
@@ -19,26 +24,34 @@ def validate_step_up(platform, jump, max_stance_height):
     unlock = platform["unlock"]
     speed = platform["speed_range_m_s"]
     start = platform["start_distance_m"]
+    near_start = platform["near_start_distance_m"]
+    early_near, late_near = platform["near_start_fraction"]
     if (not heights or any(not math.isfinite(h) or not .15 <= h <= .27 for h in heights)
             or not .15 <= unlock["start_height_m"] <= unlock["final_height_m"] <= .27
             or not 0 <= unlock["start_update"] <= unlock["full_update"]
             or not 0. < speed[0] <= speed[1] <= 1.5 or not .45 <= start[0] <= start[1]
+            or not .30 <= near_start[0] <= near_start[1] < start[0]
+            or not 0. <= late_near <= early_near <= 1.
             or platform["episode_seconds"] < 6. or platform["length_m"] <= 1.
             or platform["width_m"] <= .6 or platform["flat_offset_m"] <= speed[1]*platform["episode_seconds"]+1.):
         raise ValueError("Invalid step-up lanes, drive speeds or unlock schedule")
     practice = platform["recovery_practice"]
     depth = practice["chassis_past_edge_m"]
+    hip_depth = practice["hip_chassis_past_edge_m"]
     gap = practice["wheel_above_belly_m"]
     swept, folded = practice["swept_leg_reach_m"], practice["folded_leg_reach_m"]
     start_deck, full_deck = practice["deck_ramp_updates"]
-    settling = practice["passive_settle_s"]
+    ground_settle = practice["ground_passive_settle_s"]
+    deck_settle = practice["deck_passive_settle_s"]
     if (practice["forward_request"] != "sampled_from_reset"
             or not 0 <= practice["enable_update"] <= start_deck < full_deck
             or not 0. < practice["ground_final_fraction"] < 1.
-            or not .02 <= settling <= .5 or not math.isclose(settling*50., round(settling*50.))
+            or not .02 <= deck_settle <= ground_settle <= .5
+            or any(not math.isclose(t*50., round(t*50.)) for t in (ground_settle, deck_settle))
             or not 0. <= practice["final_fraction"] <= practice["start_fraction"] <= 1.
             or not 0. <= practice["knee_practice_fraction"] <= 1.
             or not 0. < depth[0] <= depth[1] <= .25
+            or not 0. < hip_depth[0] <= hip_depth[1] <= .25
             or not 0. < gap[0] <= gap[1] <= .06
             or not .162 <= folded[0] <= folded[1] < swept[0] <= swept[1] <= .377
             or not 0. < practice["spawn_clearance_m"] <= .01):
@@ -56,9 +69,13 @@ def validate_step_up(platform, jump, max_stance_height):
             or c["high_stance_start_radius_m"] >= start[0]-c["body_approach_zone_m"]
             or c["high_stance_max_speed_m_s"] >= speed[0]
             or c["transition_longitudinal_scale"] > 1.
+            or not 0. < c["transition_roll_scale"] <= 1.
+            or not 0. < c["front_contact_reward_fraction"] < 1.
+            or not c["rim_progress_band_m"] < c["front_contact_zone_m"] < near_start[0]
             or c["rim_gate_distance_m"] > .08
             or not c["rim_gate_distance_m"] < c["rim_progress_band_m"] < c["body_approach_zone_m"]
-            or c["knee_flex_deg"] >= 70. or c["hip_return_deg"] >= 180.
+            or not 0. < c["folded_knee_angle_deg"] < c["knee_flex_deg"] < 70.
+            or c["hip_return_deg"] >= 180.
             or c["drive_on_scale_m"] >= platform["length_m"]
             or c["impact_window_s"] > c["settle_seconds"]
             or c["settle_min_height_m"] >= jump["standing_height_m"]
@@ -117,39 +134,49 @@ class StepUpObserver:
         self.s, self.dt = schedule, dt
         self.p, self.j = schedule.spec["platform"], schedule.spec["jump"]
         self.c = self.p["step_up"]
-        self.passive_settle_s = self.p["recovery_practice"]["passive_settle_s"]
+        practice = self.p["recovery_practice"]
+        deck_settle = practice["deck_passive_settle_s"]
+        self.settle_times = mass.new_tensor((0., deck_settle, deck_settle, practice["ground_passive_settle_s"]))
         self.weight = mass*9.81
         self.milestones = {key: torch.zeros_like(mass, dtype=torch.bool) for key in MILESTONES}
         self.events = {key: torch.zeros_like(mass, dtype=torch.bool)
-                       for key in (*MILESTONES, *CONTACT_EVENTS, "upper_wheel_support", "both_wheels_on_deck",
-                                   "practice_handoff", "practice_supported_handoff",
+                       for key in (*MILESTONES, *CONTACT_EVENTS, "front_riser_contact",
+                                   "upper_wheel_support", "both_wheels_on_deck",
+                                   "ground_wheel_support", "both_wheels_under_on_ground",
+                                   "practice_handoff", "practice_supported_handoff", "deck_clear_at_handoff",
                                    "physical_done_candidate", "early_termination", "success", "failed")}
-        self.interval = {key: torch.zeros_like(mass) for key in ("progress", "impact", "recovery")}
-        self.standing = {key: torch.zeros_like(mass) for key in ("support", "height_error_m", "speed_error_m_s")}
+        self.interval = {key: torch.zeros_like(mass) for key in ("impact", "recovery")}
+        self.standing = {key: torch.zeros_like(mass) for key in ("height_error_m", "speed_error_m_s")}
+        self.standing["support"] = torch.zeros_like(mass, dtype=torch.bool)
         self.progress_weights = mass.new_tensor([self.c["progress_bonuses"][name] for name in PROGRESS_TERMS])
         self.best_progress = mass.new_zeros((len(mass), len(PROGRESS_TERMS)))
+        self.progress_payment = torch.zeros_like(self.best_progress)
         for key in ("riser_touched", "struck", "base_touch", "leg_touch", "early_lift", "success", "finished",
                     "finish_event", "touch_seen", "dual_support_seen", "transitioning", "physical_done_seen",
-                    "practice_placed", "practice_started"):
+                    "practice_placed", "practice_started", "upper_support_now", "front_touched",
+                    "knees_near_extended_stop", "wheel_below_rim"):
             setattr(self, key, torch.zeros_like(mass, dtype=torch.bool))
-        for key in ("entry_x", "rim_proximity", "knee_at_lift", "hip_at_tuck", "tuck_peak", "last_knee", "tuck"):
+        for key in ("entry_x", "rim_proximity", "knee_at_lift", "hip_at_tuck", "wheel_x_at_tuck",
+                    "tuck_peak", "last_knee", "tuck"):
             setattr(self, key, torch.zeros_like(mass[:, None].expand(-1, 2)))
         self.wheel_was_above_belly = torch.zeros_like(self.entry_x, dtype=torch.bool)
         self.previous_clear = torch.zeros_like(self.wheel_was_above_belly)
         for key in ("support_time", "landing_impact_bw", "touch_time", "progress_m", "body_push_depth_m",
-                    "high_stance_time_s", "preparation_height_peak_m", "deck_support_fraction", "transition_weight",
-                    "practice_initial_wheel_gap_m"):
+                    "high_stance_time_s", "preparation_height_peak_m", "support_fraction", "transition_weight",
+                    "height_transition_weight", "posture_transition_weight", "front_contact_x",
+                    "practice_initial_wheel_gap_m", "practice_handoff_wheel_gap_m"):
             setattr(self, key, torch.zeros_like(mass))
 
     def reset(self, ids):
         for key, value in vars(self).items():
-            if isinstance(value, torch.Tensor) and key not in ("weight", "progress_weights"):
+            if isinstance(value, torch.Tensor) and key not in ("weight", "progress_weights", "settle_times"):
                 value[ids] = 0
         for value in (*self.milestones.values(), *self.events.values(), *self.interval.values(), *self.standing.values()):
             value[ids] = 0
 
     def begin_interval(self):
         self.finish_event.zero_()
+        self.progress_payment.zero_()
         for value in (*self.events.values(), *self.interval.values()):
             value.zero_()
 
@@ -157,8 +184,18 @@ class StepUpObserver:
         from .mixed_curriculum import OVER
         return self.s.mask("platform") & (self.s.mode == OVER)
 
+    def forward_motion(self, velocity, heading, body_speed):
+        """Use the signed approach axis and facing direction for obstacle lanes."""
+        approach = self.s.mask("platform") & (self.s.step_up_practice != GROUND_RECOVERY)
+        facing = ((1.+heading[:, 0])*.5).clamp(0., 1.)
+        return torch.where(approach, velocity[:, 0], body_speed), torch.where(approach, facing, 1.)
+
+    def passive_duration(self, ids=None):
+        mode = self.s.step_up_practice if ids is None else self.s.step_up_practice[ids]
+        return self.settle_times[mode]
+
     def passive(self, age):
-        return (self.s.step_up_practice != FULL_ASCENT) & (age+1e-7 < self.passive_settle_s)
+        return age+1e-7 < self.passive_duration()
 
     def mask_physical_termination(self, terminate):
         lanes = self.lanes()
@@ -191,7 +228,8 @@ class StepUpObserver:
         active = running & ~self.passive(age)
         practice = self.s.step_up_practice != FULL_ASCENT
         in_course = (chassis_y.abs() <= deck_width) & (chassis_x <= near+p["length_m"])
-        depth = (chassis_x-near).clamp_min(0.)
+        entry = chassis_x-near
+        depth = entry.clamp_min(0.)
         body_transfer = (depth/c["body_entry_margin_m"]).clamp(0., 1.)
         body_on_deck = in_course & (body_transfer >= 1.)
         belly_clear = state.belly_z-rise
@@ -199,7 +237,8 @@ class StepUpObserver:
         leg_load = state.leg_force.norm(dim=-1).sum(-1)
         at_face = (at_riser & (rim_gap <= .006) & (state.wheel_bottom < rise[:, None]-.015))
         force_x = state.wheel_force[..., 0]
-        wheel_touch = (at_face & (force_x < -contact_threshold)).any(-1)
+        face_load = at_face & (force_x < -contact_threshold)
+        wheel_touch = face_load.any(-1)
         wheel_strike = (at_face & (force_x < -c["wheel_strike_force_n"])).any(-1)
         for event, contact, seen in (("strike", wheel_strike, self.struck),
                                      ("base_touch", base_load > contact_threshold, self.base_touch),
@@ -216,13 +255,20 @@ class StepUpObserver:
 
         under_on_floor = state.wheel_body_x.abs() <= c["wheel_under_chassis_m"]
         over_deck = (wheel_x >= near) & (wheel_x <= near+p["length_m"]) & (wheel_y.abs() < deck_width)
-        support = loaded & torch.where(ground[:, None], under_on_floor, over_deck)
-        support &= (state.wheel_bottom-rise[:, None]).abs() < j["landing_clearance_m"]
+        plane_contact = loaded & ((state.wheel_bottom-rise[:, None]).abs() < j["landing_clearance_m"])
+        support = plane_contact & torch.where(ground[:, None], under_on_floor, over_deck)
         contact = active & support.any(-1)
         dual_support = active & support.all(-1)
-        self.deck_support_fraction = support.float().mean(-1)
-        first_touch = self._record("upper_wheel_support", contact, self.touch_seen)
-        self._record("both_wheels_on_deck", dual_support, self.dual_support_seen)
+        self.support_fraction = support.float().mean(-1)
+        self.upper_support_now = contact & ~ground
+        first_touch = contact & ~self.touch_seen
+        first_dual = dual_support & ~self.dual_support_seen
+        self.events["upper_wheel_support"] |= first_touch & ~ground
+        self.events["both_wheels_on_deck"] |= first_dual & ~ground
+        self.events["ground_wheel_support"] |= first_touch & ground
+        self.events["both_wheels_under_on_ground"] |= first_dual & ground
+        self.touch_seen |= contact
+        self.dual_support_seen |= dual_support
         self.touch_time = torch.where(first_touch, age, self.touch_time)
 
         high_target = c["high_stance_height_m"]
@@ -230,6 +276,12 @@ class StepUpObserver:
         driving = active & in_course & (self.s.commands[:, 0] > 0.)
         runup = driving & ~practice
         manoeuvring = in_course & (driving | (active & practice))
+        front_zone = c["front_contact_zone_m"]
+        front_contact = runup & (entry >= -front_zone) & (entry < 0.) & (state.base_force[:, 0] < -contact_threshold)
+        first_front = self._record("front_riser_contact", front_contact, self.front_touched)
+        self.front_contact_x = torch.where(first_front, entry, self.front_contact_x)
+        front_progress = ((entry-self.front_contact_x)/(-self.front_contact_x).clamp_min(.01)).clamp(0., 1.)
+        front_progress *= self.front_touched & runup
         from_start = chassis_x-self.s.start_x
         ahead = (from_start/(near-self.s.start_x).clamp_min(.01)).clamp(0., 1.)
         upright_score = (-state.gravity[:, 2]).clamp(0., 1.)
@@ -240,19 +292,27 @@ class StepUpObserver:
         rim_band = c["rim_progress_band_m"]
         rim_score = ((rim_band-rim_gap)/(rim_band-c["rim_gate_distance_m"])).clamp(0., 1.)
         rim_score = rim_score * (wheel_y.abs() <= deck_width)
-        grounded_rim = torch.where(runup[:, None] & low_support, rim_score, 0.)
-        near_rim = ((2.-rim_gap/c["rim_gate_distance_m"]).clamp(0., 1.))* (grounded_rim > 0.)
-        rear = ((self.entry_x-state.wheel_body_x)/c["wheel_rear_shift_m"]).clamp(0., 1.)
-        self.entry_x = torch.where(near_rim > 0., state.wheel_body_x, self.entry_x)
+        body_supported = upward_support & (belly_clear >= -c["belly_clearance_tolerance_m"])
+        rim_support = low_support | face_load | (at_riser & body_supported[:, None])
+        supported_rim = torch.where(runup[:, None] & rim_support, rim_score, 0.)
+        near_rim = ((2.-rim_gap/c["rim_gate_distance_m"]).clamp(0., 1.))*(supported_rim > 0.)
+        forward_anchor = (near_rim > 0.) & ((self.rim_proximity == 0.) | (state.wheel_body_x > self.entry_x))
+        self.entry_x = torch.where(forward_anchor, state.wheel_body_x, self.entry_x)
         self.rim_proximity = torch.maximum(self.rim_proximity, near_rim)
+        rear = ((self.entry_x-state.wheel_body_x)/c["wheel_rear_shift_m"]).clamp(0., 1.)
 
-        push_support = grounded_rim.mean(-1)
+        held_rim = self.rim_proximity*(runup & body_on_deck & body_supported)[:, None]
+        push_support = torch.maximum(supported_rim, held_rim).mean(-1)
+        push_support = torch.maximum(push_support, (self.front_touched & runup & body_on_deck & body_supported).float())
         self.body_push_depth_m = torch.maximum(self.body_push_depth_m, torch.where(push_support > 0., depth, 0.))
-        body_score = -torch.expm1(-depth/c["body_push_scale_m"])*push_support
+        front_share = c["front_contact_reward_fraction"]*self.front_touched
+        body_score = front_share*front_progress-(1.-front_share)*torch.expm1(-depth/c["body_push_scale_m"])*push_support
         lift_height = torch.maximum(rise, state.belly_z+c["wheel_above_belly_m"]).clamp_min(.01)
         clearance = (state.wheel_bottom/lift_height[:, None]).clamp(0., 1.)
-        lift_context = self.rim_proximity*body_transfer[:, None]
-        lift_score = torch.where(runup, (clearance*lift_context*rear).mean(-1), 0.)
+        margin = c["body_entry_margin_m"]
+        supported_entry = ((entry+margin)/(2.*margin)).clamp(0., 1.)*body_supported
+        lift_context = self.rim_proximity*torch.maximum(body_transfer, supported_entry)[:, None]
+        runup_lift = (clearance*lift_context*rear).mean(-1)
         top_depth = (wheel_x-near).clamp(0., p["length_m"])
         top_depth = torch.where(ground[:, None], 0., top_depth)
         support_score = (support*(.5+.5*(top_depth/c["drive_on_scale_m"]).clamp_max(1.))).mean(-1)
@@ -265,17 +325,24 @@ class StepUpObserver:
         self.practice_started |= first_practice
         self.events["practice_handoff"] |= first_practice
         self.events["practice_supported_handoff"] |= first_practice & upward_support
+        minimum_gap = gap.amin(-1)
+        self.practice_handoff_wheel_gap_m = torch.where(first_practice, minimum_gap, self.practice_handoff_wheel_gap_m)
+        self.events["deck_clear_at_handoff"] |= first_practice & ~ground & (minimum_gap > 0.)
         transfer = torch.where(practice, 1., lift_context.amax(-1))
-        self.transition_weight = active*in_course*transfer*(1.-self.deck_support_fraction)
+        self.transition_weight = active*in_course*transfer*(1.-self.support_fraction)
         self.transitioning = self.transition_weight > 0.
+        front_blend = ((entry+front_zone)/(front_zone-c["rim_progress_band_m"])).clamp(0., 1.)
         limb_context = torch.where(practice[:, None], 1., lift_context)
         above_belly = torch.where(ground[:, None], 1., (gap/c["wheel_above_belly_m"]).clamp(0., 1.))
+        deck_lift = (above_belly*((state.wheel_bottom-rise[:, None])/c["wheel_above_belly_m"]).clamp(0., 1.)).mean(-1)
+        lift_score = torch.where(runup, runup_lift, torch.where(practice & ~ground & in_course, deck_lift, 0.))
         above = manoeuvring[:, None] & (above_belly > 0.) & (limb_context > 0.)
         ready_at_reset = first_practice[:, None] & pre_folded[:, None]
         first_clear = (above | ready_at_reset) & ~self.wheel_was_above_belly
         self.knee_at_lift = torch.where(first_clear, state.knee, self.knee_at_lift)
         cued_tuck = math.radians(c["knee_flex_deg"])
-        knee_change = ((self.last_knee-state.knee)/cued_tuck)*self.wheel_was_above_belly
+        fold_range = (self.knee_at_lift-math.radians(c["folded_knee_angle_deg"])).clamp_min(cued_tuck)
+        knee_change = ((self.last_knee-state.knee)/fold_range)*self.wheel_was_above_belly
         legal_fold = above & self.previous_clear
         increment = torch.where(legal_fold, knee_change, knee_change.clamp_max(0.))
         self.tuck = (self.tuck+increment).clamp(0., 1.)
@@ -288,21 +355,39 @@ class StepUpObserver:
             (1.-(state.knee-self.knee_at_lift).clamp_min(0.)/cued_tuck).clamp(0., 1.), tuck)
         first_tuck = ((fold > 0.) & (self.tuck_peak == 0.)) | ready_at_reset
         self.hip_at_tuck = torch.where(first_tuck, state.hip, self.hip_at_tuck)
+        self.wheel_x_at_tuck = torch.where(first_tuck, state.wheel_body_x, self.wheel_x_at_tuck)
         self.tuck_peak = torch.maximum(self.tuck_peak, torch.where(ready_at_reset, 1., fold))
         knee_score = (fold*~pre_folded[:, None]).mean(-1)
         under_x = (1.-state.wheel_body_x.abs()/(2.*c["wheel_under_chassis_m"])).clamp(0., 1.)
         below_belly = (-gap/c["wheel_below_belly_m"]).clamp(0., 1.)
+        under_body = under_x*below_belly
+        on_support_plane = plane_contact & (ground[:, None] | over_deck)
+        recovery_load = (under_body*on_support_plane).amax(-1)
+        self.height_transition_weight = self.transition_weight*(1.-recovery_load)
+        under_margin = 2.*(1.-state.wheel_body_x.abs()/c["wheel_under_chassis_m"]).clamp(0., .5)
+        bilateral_under = (under_margin*below_belly).amin(-1)
+        carried_weight = (torch.where(on_support_plane, world_z_force, 0.).sum(-1)/self.weight).clamp(0., 1.)
+        pitch_release = (active & in_course & (practice | (runup & (transfer > 0.)))).float()
+        pitch_release = torch.maximum(pitch_release, front_blend*(self.front_touched & runup))
+        self.posture_transition_weight = pitch_release*(1.-bilateral_under*carried_weight)
         hip_delta = self.hip_at_tuck-state.hip
         hip_turn = torch.atan2(hip_delta.sin(), hip_delta.cos()).clamp_min(0.)
         turn = (hip_turn/math.radians(c["hip_return_deg"])).clamp_max(1.)
-        hip_score = (under_x*below_belly*turn*tuck_from_practice*self.tuck_peak*limb_context).mean(-1)
+        return_distance = (-self.wheel_x_at_tuck).clamp_min(c["wheel_under_chassis_m"])
+        return_progress = ((state.wheel_body_x-self.wheel_x_at_tuck)/return_distance).clamp(0., 1.)
+        rim_crossing = (-rim_gap/state.wheel_extent_x.clamp_min(.01)).clamp(0., 1.)
+        rim_clearance = (1.+(state.wheel_bottom-rise[:, None])/c["rim_return_clearance_band_m"]).clamp(0., 1.)
+        cleared_rim = torch.where(ground[:, None], 1., rim_crossing*rim_clearance)
+        placement = return_progress*(.45+.35*cleared_rim+.20*under_body)
+        tuck_quality = torch.minimum(tuck_from_practice, self.tuck_peak)
+        hip_score = (placement*turn*tuck_quality*limb_context).mean(-1)
 
         # Each objective pays for improvements independently, once per trial.
         progress = torch.stack((approach_score, body_score, lift_score, knee_score*manoeuvring,
                                 hip_score*manoeuvring, support_score), dim=-1)
         best = torch.maximum(self.best_progress, torch.where(active[:, None], progress, 0.))
         paid = (best-self.best_progress)*~first_practice[:, None]
-        self.interval["progress"] += (paid*self.progress_weights).sum(-1)
+        self.progress_payment += paid*self.progress_weights
         self.best_progress.copy_(best)
 
         vz = state.velocity[:, 2]
@@ -325,13 +410,17 @@ class StepUpObserver:
         # geometric reward also cover other viable ways to reach the deck.
         wheel_lifted = manoeuvring & ~ground & ((gap >= c["wheel_above_belly_m"])
                          & (state.wheel_bottom >= rise[:, None]) & (limb_context > 0.)).all(-1)
-        knees_folded = manoeuvring & ((tuck >= 1.) & (above_belly > 0.)).all(-1)
+        knees_folded = manoeuvring & ((tuck*fold_range >= cued_tuck-1.e-6) & (above_belly > 0.)).all(-1)
         under = (state.wheel_body_x.abs() <= c["wheel_under_chassis_m"]) & (gap <= -c["wheel_below_belly_m"])
+        retained = torch.where(pre_folded[:, None], tuck_from_practice >= .6, tuck*fold_range >= .6*cued_tuck)
         hips_under = manoeuvring & (self.milestones["knees_folded"] | pre_folded) & (
-            under & (turn >= 1.) & (tuck_from_practice >= .6)).all(-1)
+            under & (turn >= 1.) & retained).all(-1)
         self._record("wheels_up", wheel_lifted, self.milestones["wheels_up"])
         self._record("knees_folded", knees_folded, self.milestones["knees_folded"])
         self._record("hips_under", hips_under, self.milestones["hips_under"])
+        self.knees_near_extended_stop = manoeuvring & ~dual_support & (state.knee >= math.radians(68.)).all(-1)
+        self.wheel_below_rim = (manoeuvring & ~ground
+                               & (at_riser & (state.wheel_bottom < rise[:,None]-.015)).any(-1))
         early = ((wheel_x < near) & ~loaded & (state.wheel_bottom > c["early_lift_height_m"])
                  & (self.rim_proximity < 1.)).any(-1)
         self.early_lift |= active & ~practice & early
@@ -356,7 +445,9 @@ class StepUpObserver:
         pitch = torch.atan2(state.gravity[:, 0], -state.gravity[:, 2])
         pitch_error = (pitch/math.radians(c["recovery_pitch_scale_deg"])).square()
         pitch_motion = (state.pitch_rate/c["recovery_pitch_rate_scale_rad_s"]).square()
-        recovery = self.deck_support_fraction*upright_score*torch.exp(-.5*(pitch_error+pitch_motion))
+        pitch_weight = 1.-self.posture_transition_weight
+        recovery = self.support_fraction*(1.-pitch_weight*(1.-upright_score))
+        recovery *= torch.exp(-.5*pitch_weight*(pitch_error+pitch_motion))
         self.interval["recovery"] += torch.where(contact, recovery, 0.)*self.dt
 
     def finish(self, done, terminated):
@@ -372,9 +463,37 @@ class StepUpObserver:
     def reward_terms(self, policy_dt):
         i, j = self.interval, self.j
         events = sum(bonus*self.events[name] for name, bonus in self.c["event_bonuses"].items())
-        return dict(platform_progress=i["progress"]/policy_dt, platform_events=events/policy_dt,
+        return dict(platform_progress=self.progress_payment.sum(-1)/policy_dt, platform_events=events/policy_dt,
                     platform_impact=-j["dense_scale"]*i["impact"]/j["impact_scale_bodyweights"]/policy_dt,
-                    platform_recovery=j["dense_scale"]*i["recovery"]/policy_dt)
+                    platform_recovery=self.c["supported_recovery_reward_per_s"]*i["recovery"]/policy_dt)
+
+    def adjust_posture_terms(self, terms, pitch_rate):
+        # Ordinary level bonuses and costs assume wheel support. Allow a rocking
+        # chassis to recover, then restore their full weight as it gets onto the wheels.
+        pitch = 1.-self.posture_transition_weight
+        roll = 1.-(1.-self.c["transition_roll_scale"])*self.posture_transition_weight
+        for scale, names in (
+                (pitch, ("level_pitch", "flat_orientation_y", "flat_orientation_y_v", "flat_orientation_y_exp",
+                         "flat_pitch_l1", "flat_pitch_tanh")),
+                (roll, ("level_roll", "flat_orientation_x", "flat_orientation_x_v", "flat_orientation_x_exp"))):
+            for name in names:
+                if name in terms:
+                    terms[name] = terms[name]*scale
+        if "ang_vel_xy" in terms:
+            terms["ang_vel_xy"] = (terms["ang_vel_xy"]-self.posture_transition_weight*pitch_rate.square()).clamp_min(0.)
+
+    def reward_metrics(self, paid_terms, age, numerical_reset):
+        from .diagnostics import grouped_sum
+
+        active = self.lanes() & ~self.passive(age) & ~numerical_reset
+        terms = tuple(name for name in REWARD_DIAGNOSTICS if name in paid_terms)
+        values = torch.cat((torch.stack((active, self.knees_near_extended_stop, self.wheel_below_rim,
+                            *(paid_terms[name] for name in terms)), dim=-1), self.progress_payment), dim=-1)
+        totals = grouped_sum(self.s.step_up_practice, values*active[:,None], len(PRACTICE_NAMES))
+        labels = ("samples", "knees_at_extension_envs", "wheel_below_rim_envs",
+                  *terms, *("progress_"+name for name in PROGRESS_TERMS))
+        return {f"StepUp/reward/{name}/{label}_sum_per_step": totals[i,j]
+                for i,name in enumerate(PRACTICE_NAMES) for j,label in enumerate(labels)}
 
     def metrics(self):
         prefix = "StepUp/"
@@ -385,6 +504,15 @@ class StepUpObserver:
             finished = self.finish_event & (self.s.step_up_practice == kind)
             values[prefix+name+"_finished_count_per_step"] = finished.sum().float()
             values[prefix+name+"_successful_count_per_step"] = (finished & self.success).sum().float()
+            if kind == FULL_ASCENT:
+                for event in (*MILESTONES, "riser_contact", "front_riser_contact"):
+                    full_event = (self.s.step_up_practice == kind) & self.events[event]
+                    values[prefix+name+"_"+event+"_count_per_step"] = full_event.sum().float()
+            elif kind in (KNEE_RECOVERY, HIP_RECOVERY):
+                handoff = (self.s.step_up_practice == kind) & self.events["practice_handoff"]
+                values[prefix+name+"_handoff_count_per_step"] = handoff.sum().float()
+                values[prefix+name+"_clear_handoff_count_per_step"] = (handoff & self.events["deck_clear_at_handoff"]).sum().float()
+                values[prefix+name+"_handoff_min_wheel_gap_sum_m_per_step"] = (self.practice_handoff_wheel_gap_m*handoff).sum()
         values.update({prefix+"finished_count_per_step": self.finish_event.sum().float(),
                        prefix+"successful_finished_count_per_step": (self.finish_event & self.success).sum().float(),
                        prefix+"early_lift_finished_count_per_step": (self.finish_event & self.early_lift).sum().float(),
@@ -393,7 +521,14 @@ class StepUpObserver:
                        prefix+"landing_impact_peak_bodyweights": self.landing_impact_bw.amax(),
                        prefix+"drive_on_progress_peak_m": self.progress_m.amax()})
         count = self.standing["support"].sum()
-        values[prefix+"dual_support_env_count"] = count
+        values[prefix+"dual_support_env_count"] = count.float()
         for name in ("height_error_m", "speed_error_m_s"):
             values[prefix+"dual_support_"+name] = self.standing[name].sum()/count.clamp_min(1.)
+        ground = self.s.step_up_practice == GROUND_RECOVERY
+        for surface, mode in (("ground", ground), ("deck", ~ground)):
+            count = (self.standing["support"] & mode).sum()
+            support_prefix = prefix+surface+"_dual_support_"
+            values[support_prefix+"env_count"] = count.float()
+            for name in ("height_error_m", "speed_error_m_s"):
+                values[support_prefix+name] = (self.standing[name]*mode).sum()/count.clamp_min(1.)
         return values
