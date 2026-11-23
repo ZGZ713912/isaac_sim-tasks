@@ -29,9 +29,14 @@
       "knee_practice_fraction": 0.60,
       "ground_passive_settle_s": 0.16,
       "ground_sequence": {
-        "fold_tolerance_deg": 2.0,
         "fold_rod_tolerance_deg": 5.0,
+        "return_knee_tolerance_deg": 3.0,
         "return_rod_length_tolerance_m": 0.010,
+        "fold_tracking": {
+          "cost_per_s": 6.0,
+          "direction_scale_deg": 20.0,
+          "folded_rod_reference_m": 0.162
+        },
         "wheel_contact_friction_multiplier": 2.0
       },
       "deck_passive_settle_s": 0.02,

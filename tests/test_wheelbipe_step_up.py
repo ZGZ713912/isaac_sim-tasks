@@ -54,6 +54,8 @@ def test_v15_is_an_opt_in_course_with_v12_io_and_no_step_command():
     assert schedule.rise[lane].unique().tolist() == pytest.approx([.15,.17,.19,.21,.23,.25,.27])
     assert "platform_progress" in reward_names(spec)
     assert "platform_progress" not in reward_names(base)
+    assert "platform_ground_fold_tracking" in reward_names(spec)
+    assert "platform_ground_fold_tracking" not in reward_names(base)
 
 
 def test_floor_recovery_precedes_deck_practice_and_transfers_to_full_episodes():
@@ -511,13 +513,13 @@ def test_ground_recovery_requires_bilateral_fold_then_retained_hip_return_before
     t.observe(**rear, knee=rad(10), hip=.3, rod_pose=(110., .20))
     partial = t.best("knee_flex")
     assert 0. < partial < 1. and t.best("hip_return") == 0.
+    assert t.observer.events["ground_fold_ready"][t.lane] and not t.observer.ground_returning[t.lane]
     assert t.best("deck_support") == 0. and t.observer.posture_transition_weight[t.lane] == 1.
     terms = {"level_pitch": torch.ones_like(t.schedule.height),
              "ang_vel_xy": torch.full_like(t.schedule.height, 10.)}
     t.observer.adjust_posture_terms(terms, torch.full_like(t.schedule.height, 3.))
     assert terms["level_pitch"][t.lane] == 0. and terms["ang_vel_xy"][t.lane] == 1.
     t.observe(**rear, knee=0., hip=.2, rod_pose=(110., .162))
-    assert t.observer.events["ground_fold_ready"][t.lane]
     assert t.best("knee_flex") == pytest.approx(1.)
     t.observe(**rear, knee=0., hip=0., rod_pose=(110., .162))
     assert t.best("hip_return") == 0.
@@ -531,6 +533,56 @@ def test_ground_recovery_requires_bilateral_fold_then_retained_hip_return_before
     assert t.observer.posture_transition_weight[t.lane] == t.observer.height_transition_weight[t.lane] == 0.
     t.observe(**floor, knee=.5, hip=0., rod_pose=(0., .27), ticks=121)
     assert t.finish()
+
+
+def test_ground_can_turn_with_a_partial_fold_and_rewards_a_deeper_one_more():
+    def turn_with_fold(knee_deg, length):
+        t = Trial()
+        t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+        rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+        term = "platform_ground_fold_tracking"
+        t.observe(**rear, knee=math.radians(70.), rod_pose=(110., .37), ticks=8)
+        knee = math.radians(knee_deg-40.)
+        before_turn = t.observe(**rear, knee=knee, rod_pose=(110., length), ticks=8)[term]
+        assert t.observer.ground_folded[t.lane] and not t.observer.ground_returning[t.lane]
+        assert t.best("hip_return") == 0.
+        turned = t.observe(**rear, knee=knee, rod_pose=(95., length), ticks=8)[term]
+        assert t.observer.ground_returning[t.lane] and t.best("hip_return") > 0.
+        assert turned == pytest.approx(before_turn)  # Turning does not erase the shortfall.
+        floor = dict(depth=-40., wheel_x=-40., bottom=0., root_z=.305, vx=0.)
+        t.observe(**floor, knee=knee, rod_pose=(0., length))
+        assert t.observer.ground_balancing[t.lane]
+        t.observe(**floor, knee=.8, rod_pose=(0., .28), ticks=121)
+        assert t.finish()
+        return t.best("knee_flex"), t.best("hip_return"), turned
+
+    shallow = turn_with_fold(76., .29)
+    deep = turn_with_fold(50., .20)
+    assert all(a < b for a, b in zip(shallow, deep))
+
+
+@pytest.mark.parametrize("knee, length", [(math.radians(9.), .25), (math.radians(27.), .25),
+                                         (math.radians(20.), .265)])
+def test_ground_cannot_start_turn_while_changing_the_recorded_fold_shape(knee, length):
+    t = Trial()
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+    t.observe(**rear, knee=1., rod_pose=(110., .32))
+    t.observe(**rear, knee=math.radians(20.), rod_pose=(110., .25))
+    t.observe(**rear, knee=knee, rod_pose=(90., length))
+    assert not t.observer.ground_returning[t.lane] and t.best("hip_return") == 0.
+    assert t.observer.ground_retry_fold[t.lane]
+
+
+def test_ground_shrinking_for_the_first_time_while_turning_is_not_a_valid_fold():
+    t = Trial()
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+    t.observe(**rear, knee=1., rod_pose=(110., .32))
+    t.observe(**rear, knee=(.5, 1.), rod_pose=(110., (.24, .32)))
+    t.observe(**rear, knee=.5, rod_pose=(94., .24))
+    assert t.best("knee_flex") == t.best("hip_return") == 0.
+    assert not t.observer.ground_folded[t.lane] and not t.observer.ground_returning[t.lane]
 
 
 def test_ground_fold_does_not_count_a_swing_then_a_shortening_at_the_wrong_angle():
@@ -548,6 +600,57 @@ def test_ground_fold_does_not_count_a_swing_then_a_shortening_at_the_wrong_angle
     t.observe(**rear, knee=rad(50), rod_pose=((108., 111.), .32))
     t.observe(**rear, knee=0., rod_pose=((108., 111.), .162))
     assert t.observer.ground_folded[t.lane]
+
+
+def test_ground_fold_tracking_rewards_each_shortening_without_unlocking_on_one_leg():
+    t = Trial()
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+    term = "platform_ground_fold_tracking"
+    start = t.observe(**rear, knee=1., rod_pose=(110., .32), ticks=8)[term]
+    assert start == pytest.approx(-6.*.02)
+    # Folding the measured knee but not shortening the rod earns nothing.
+    assert t.observe(**rear, knee=.5, rod_pose=(110., .32), ticks=8)[term] == pytest.approx(start)
+    one = t.observe(**rear, knee=(.5, 1.), rod_pose=(110., (.24, .32)), ticks=8)[term]
+    assert start < one < 0. and t.best("knee_flex") == 0.
+    both = t.observe(**rear, knee=.5, rod_pose=(110., .24), ticks=8)[term]
+    assert one < both < 0. and not t.observer.ground_returning[t.lane]
+    assert t.observe(**rear, knee=.5, rod_pose=(110., .24), ticks=8)[term] == pytest.approx(both)
+    done = t.observe(**rear, knee=0., rod_pose=(110., .162), ticks=8)[term]
+    assert done == pytest.approx(0.) and t.observer.ground_folded[t.lane]
+    assert t.observe(**rear, knee=0., rod_pose=(85., .162), ticks=8)[term] == pytest.approx(0.)
+
+
+def test_ground_retry_tracks_direction_and_return_to_start_without_certifying_a_bad_fold():
+    t = Trial()
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+    term = "platform_ground_fold_tracking"
+    t.observe(**rear, knee=1., rod_pose=(110., .32))
+    far = t.observe(**rear, knee=.5, rod_pose=((110., 35.), .24))[term]
+    closer = t.observe(**rear, knee=.5, rod_pose=((110., 75.), .24))[term]
+    aligned = t.observe(**rear, knee=.5, rod_pose=(110., .24))[term]
+    assert far < closer < aligned < 0.
+    assert t.observer.metrics()["StepUp/ground_fold/retry_env_count"] == 1.
+    assert t.best("knee_flex") == t.best("hip_return") == 0.
+    assert t.observe(**rear, knee=0., rod_pose=(110., .162))[term] < aligned
+    assert not t.observer.ground_folded[t.lane]
+    assert t.observe(**rear, knee=1., rod_pose=(110., .32))[term] > aligned
+    assert t.observer.metrics()["StepUp/ground_fold/retry_env_count"] == 0.
+    assert t.observe(**rear, knee=0., rod_pose=(110., .162))[term] == pytest.approx(0.)
+    assert t.observer.ground_folded[t.lane]
+
+
+def test_ground_fold_tracking_is_zero_during_passive_handoff_and_deck_work():
+    term = "platform_ground_fold_tracking"
+    t = Trial(time=0.)
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    assert t.observe(knee=1., rod_pose=(110., .32), ticks=63)[term] == 0.
+    assert t.observe(knee=1., rod_pose=(110., .32))[term] < 0.
+    t = Trial()
+    t.schedule.step_up_practice[t.lane] = KNEE_RECOVERY
+    assert t.observe(knee=1., rod_pose=(110., .32), ticks=8)[term] == 0.
+    assert t.observe(knee=.5, rod_pose=(90., .24), ticks=8)[term] == 0.
 
 
 def test_ground_fold_uses_the_handoff_direction_after_passive_settling():
