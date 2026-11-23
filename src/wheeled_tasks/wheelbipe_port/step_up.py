@@ -38,6 +38,8 @@ def validate_step_up(platform, jump, max_stance_height):
     practice = platform["recovery_practice"]
     sequence = practice.get("ground_sequence")
     if sequence is not None and (not 0. < sequence["fold_tolerance_deg"] <= 5.
+            or not 0. < sequence["fold_rod_tolerance_deg"] <= 10.
+            or not 0. < sequence["return_rod_length_tolerance_m"] <= .025
             or not math.isfinite(sequence["wheel_contact_friction_multiplier"])
             or sequence["wheel_contact_friction_multiplier"] <= 0.):
         raise ValueError("Invalid ground recovery sequence settings")
@@ -120,6 +122,12 @@ def ground_recovery_wheel_friction(baseline, ground, multiplier):
     return baseline*torch.where(ground, multiplier, 1.)[:, None, None]
 
 
+def virtual_leg_pose(hip_to_wheel_xz):
+    """Sagittal angle (rear-positive from body-down) and length of each virtual rod."""
+    x, z = hip_to_wheel_xz.unbind(-1)
+    return torch.atan2(-x, -z), torch.hypot(x, z)
+
+
 @dataclass
 class StepUpPhysics:
     chassis: torch.Tensor
@@ -128,6 +136,7 @@ class StepUpPhysics:
     wheel_bottom: torch.Tensor
     wheel_extent_x: torch.Tensor
     wheel_body_x: torch.Tensor
+    virtual_leg_xz: torch.Tensor
     wheel_force: torch.Tensor
     base_force: torch.Tensor
     leg_force: torch.Tensor
@@ -169,18 +178,19 @@ class StepUpObserver:
                     "finish_event", "touch_seen", "dual_support_seen", "transitioning", "physical_done_seen",
                     "practice_placed", "practice_started", "upper_support_now", "front_touched",
                     "knees_near_extended_stop", "wheel_below_rim", "ground_folded", "ground_balancing",
-                    "ground_returned", "ground_wheels_under"):
+                    "ground_returned", "ground_returning", "ground_retry_fold", "ground_fold_active"):
             setattr(self, key, torch.zeros_like(mass, dtype=torch.bool))
         for key in ("entry_x", "rim_proximity", "knee_at_lift", "hip_at_tuck", "wheel_x_at_tuck",
-                    "tuck_peak", "last_knee", "tuck", "ground_knee_start", "ground_hip_at_fold",
-                    "ground_wheel_x_at_fold"):
+                    "tuck_peak", "last_knee", "tuck", "ground_knee_start", "ground_rod_angle_start",
+                    "ground_rod_length_start", "ground_rod_angle_at_fold", "ground_rod_length_at_fold"):
             setattr(self, key, torch.zeros_like(mass[:, None].expand(-1, 2)))
         self.wheel_was_above_belly = torch.zeros_like(self.entry_x, dtype=torch.bool)
         self.previous_clear = torch.zeros_like(self.wheel_was_above_belly)
         for key in ("support_time", "landing_impact_bw", "touch_time", "progress_m", "body_push_depth_m",
                     "high_stance_time_s", "preparation_height_peak_m", "support_fraction", "transition_weight",
                     "height_transition_weight", "posture_transition_weight", "front_contact_x",
-                    "practice_initial_wheel_gap_m", "practice_handoff_wheel_gap_m"):
+                    "practice_initial_wheel_gap_m", "practice_handoff_wheel_gap_m", "ground_fold_rod_error_deg",
+                    "ground_fold_worst_knee_deg", "ground_fold_min_shorten_m"):
             setattr(self, key, torch.zeros_like(mass))
 
     def reset(self, ids):
@@ -229,26 +239,56 @@ class StepUpObserver:
     def _ground_progress(self, state, active, first_practice, dual_support):
         # knee is measured relative to the mechanical 40 degree lower bound.
         tolerance = math.radians(self.ground_sequence["fold_tolerance_deg"])
+        rod_tolerance = math.radians(self.ground_sequence["fold_rod_tolerance_deg"])
+        length_tolerance = self.ground_sequence["return_rod_length_tolerance_m"]
         knee = state.knee.clamp_min(0.)
+        angle, length = virtual_leg_pose(state.virtual_leg_xz)
         self.ground_knee_start = torch.where(first_practice[:, None], knee, self.ground_knee_start)
-        fold = (1.-knee/self.ground_knee_start.clamp_min(tolerance)).clamp(0., 1.).amin(-1)
-        folded_now = active & ~self.ground_balancing & (knee <= tolerance).all(-1)
-        first_fold = self._record("ground_fold_ready", folded_now, self.ground_folded)
-        self.ground_hip_at_fold = torch.where(first_fold[:, None], state.hip, self.ground_hip_at_fold)
-        self.ground_wheel_x_at_fold = torch.where(first_fold[:, None], state.wheel_body_x, self.ground_wheel_x_at_fold)
-        hip_delta = self.ground_hip_at_fold-state.hip
-        rotation = (torch.atan2(hip_delta.sin(), hip_delta.cos())/math.radians(self.c["hip_return_deg"])).clamp(0., 1.)
-        travel = self.ground_wheel_x_at_fold.abs().clamp_min(self.c["wheel_under_chassis_m"])
-        toward_body = ((self.ground_wheel_x_at_fold.abs()-state.wheel_body_x.abs())/travel).clamp(0., 1.)
-        fold_quality = (1.-knee/(2.*tolerance)).clamp(0., 1.)
-        swing = (rotation*toward_body*fold_quality).amin(-1)
-        returning = folded_now & self.ground_folded & ~first_fold
+        self.ground_rod_angle_start = torch.where(first_practice[:, None], angle, self.ground_rod_angle_start)
+        self.ground_rod_length_start = torch.where(first_practice[:, None], length, self.ground_rod_length_start)
+        shortened = self.ground_rod_length_start-length
+        delta = angle-self.ground_rod_angle_start
+        angle_error = torch.atan2(delta.sin(), delta.cos()).abs()
+        direction_held = (angle_error <= rod_tolerance).all(-1)
+
+        # Re-extending during the swing or rotating before folding requires a new attempt
+        # from the original pose; re-anchors cannot legitimize a skipped phase.
+        folding = active & ~self.ground_returning
+        compact = (knee <= tolerance).all(-1)
+        shape_held = compact & ((length-self.ground_rod_length_at_fold).abs() <= length_tolerance).all(-1)
+        lost_fold = active & self.ground_returning & ~shape_held
+        near_start = (direction_held & (shortened.abs() <= length_tolerance).all(-1)
+                      & ((knee-self.ground_knee_start).abs() <= tolerance).all(-1))
+        self.ground_retry_fold = ((self.ground_retry_fold & ~(folding & near_start))
+                                  | (folding & ~direction_held) | lost_fold)
+        returning = active & self.ground_returning & shape_held
+
+        knee_progress = ((self.ground_knee_start-knee)/self.ground_knee_start.clamp_min(tolerance)).clamp(0., 1.)
+        direction_quality = (1.-(angle_error/rod_tolerance).square()).clamp(0., 1.)
+        fold = (knee_progress*direction_quality*(shortened > 0.)).amin(-1)
+        folding_valid = folding & ~self.ground_retry_fold
+        enter_return = folding_valid & compact & direction_held & (shortened > 0.).all(-1)
+        self._record("ground_fold_ready", enter_return, self.ground_folded)
+        self.ground_rod_angle_at_fold = torch.where(enter_return[:, None], angle, self.ground_rod_angle_at_fold)
+        self.ground_rod_length_at_fold = torch.where(enter_return[:, None], length, self.ground_rod_length_at_fold)
+        self.ground_returning = (self.ground_returning & ~lost_fold) | enter_return
+
+        # Reward angular progress immediately, even when the initial swing makes |wheel x| larger.
+        start_angle = self.ground_rod_angle_at_fold
+        turn = start_angle-angle
+        toward_down = torch.atan2(turn.sin(), turn.cos())*start_angle.sign() > 0.
+        swing = ((start_angle.abs()-angle.abs())/start_angle.abs().clamp_min(rod_tolerance)).clamp(0., 1.)
+        swing = (swing*toward_down).amin(-1)
         self._record("ground_hip_return", returning & (swing > 0.), self.ground_returned)
-        at_body = (state.wheel_body_x.abs() <= self.c["wheel_under_chassis_m"]).all(-1)
-        self.ground_wheels_under |= returning & at_body & (swing > 0.)
-        self._record("ground_balance_started", active & self.ground_wheels_under & dual_support,
+        at_body = ((state.wheel_body_x.abs() <= self.c["wheel_under_chassis_m"])
+                   & (state.virtual_leg_xz[..., 1] < 0.)).all(-1)
+        self._record("ground_balance_started", returning & at_body & (swing > 0.) & dual_support,
                      self.ground_balancing)
-        return fold*active, swing*returning
+        self.ground_fold_active = folding
+        self.ground_fold_rod_error_deg = torch.rad2deg(angle_error.amax(-1))
+        self.ground_fold_worst_knee_deg = 40.+torch.rad2deg(state.knee.amax(-1))
+        self.ground_fold_min_shorten_m = shortened.amin(-1)
+        return fold*folding_valid, swing*returning
 
     def observe(self, age, state):
         c, p, j = self.c, self.p, self.j
@@ -551,6 +591,13 @@ class StepUpObserver:
     def metrics(self):
         prefix = "StepUp/"
         values = {prefix+name+"_count_per_step": event.sum().float() for name, event in self.events.items()}
+        if self.ground_sequence is not None:
+            folding = self.ground_fold_active
+            count = folding.sum().float()
+            values[prefix+"ground_fold/env_count"] = count
+            for label in ("rod_error_deg", "worst_knee_deg", "min_shorten_m"):
+                signal = getattr(self, "ground_fold_"+label)
+                values[prefix+"ground_fold/"+label+"_mean"] = torch.where(folding, signal, 0.).sum()/count.clamp_min(1.)
         peaks = self.best_progress.amax(dim=0)
         values.update({prefix+name+"_progress_fraction_peak": peaks[i] for i,name in enumerate(PROGRESS_TERMS)})
         for kind, name in enumerate(PRACTICE_NAMES):

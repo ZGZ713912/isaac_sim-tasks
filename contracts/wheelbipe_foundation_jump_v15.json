@@ -30,6 +30,8 @@
       "ground_passive_settle_s": 0.16,
       "ground_sequence": {
         "fold_tolerance_deg": 2.0,
+        "fold_rod_tolerance_deg": 5.0,
+        "return_rod_length_tolerance_m": 0.010,
         "wheel_contact_friction_multiplier": 2.0
       },
       "deck_passive_settle_s": 0.02,

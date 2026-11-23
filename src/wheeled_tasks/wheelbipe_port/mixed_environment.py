@@ -95,8 +95,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self._mixed_wheel_radius = torch.tensor([c["radius"] for c in collisions], device=self.device)
         self._mixed_wheel_half_length = torch.tensor([c["length"]*.5 for c in collisions], device=self.device)
         if self.step_up_observer is not None:
-            hip_origins = {j["name"]: j["origin"][2][3] for j in self.asset.spec["joints"]}
-            self._step_up_hip_z = mass.new_tensor([hip_origins["L_joint1"], hip_origins["R_joint1"]])
+            hip_origins = {j["name"]: (j["origin"][0][3], j["origin"][2][3]) for j in self.asset.spec["joints"]}
+            self._step_up_hip_xz = mass.new_tensor([hip_origins["L_joint1"], hip_origins["R_joint1"]])
+            self._step_up_hip_z = self._step_up_hip_xz[:, 1].contiguous()
         if "cornering" in spec:
             from .cornering import ARC_TASKS, CorneringObjectives
             lanes = torch.stack([self.task_schedule.mask(task) for task in ARC_TASKS]).any(0)
@@ -539,6 +540,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.step_up_observer.observe(self._mixed_age(physics=True), StepUpPhysics(
                 chassis=root, belly_z=belly_z, wheel_xy=xy, wheel_bottom=bottom,
                 wheel_extent_x=extent_x, wheel_body_x=wheel_body[..., 0],
+                virtual_leg_xz=wheel_body[..., (0, 2)]-self._step_up_hip_xz,
                 wheel_force=sensor[:, self._mixed_sensor_wheel_ids],
                 base_force=sensor[:, self._step_up_base_sensor_id],
                 leg_force=sensor[:, self._step_up_leg_sensor_ids],

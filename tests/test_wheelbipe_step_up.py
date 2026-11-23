@@ -12,7 +12,7 @@ from wheeled_tasks.wheelbipe_port.motion import motion_terms, observation_contra
 from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid, scenario_override
 from wheeled_tasks.wheelbipe_port.step_up import (
     FULL_ASCENT, GROUND_RECOVERY, HIP_RECOVERY, KNEE_RECOVERY, PROGRESS_TERMS, StepUpObserver, StepUpPhysics,
-    ground_recovery_wheel_friction, recovery_reset_pose,
+    ground_recovery_wheel_friction, recovery_reset_pose, virtual_leg_pose,
 )
 from wheeled_tasks.wheelbipe_port.training_profile import STEP_UP_PROFILE, profile_sha256, specification
 
@@ -192,7 +192,7 @@ class Trial:
 
     def observe(self, *, depth=.06, gap=.018, wheel_x=-.08, bottom=0., rel_x=-.14,
                 knee=1.06, hip=0., fz=100., fx=0., base=(0., 0., 0.), leg=(0., 0., 0.),
-                root_z=None, vx=None, ticks=1):
+                root_z=None, vx=None, ticks=1, rod_pose=None):
         size = self.schedule.height.numel()
 
         def rows(values):
@@ -208,12 +208,19 @@ class Trial:
         velocity = self.schedule.commands[:, 0] if vx is None else torch.full((size,), vx)
         wheel_centers = rows(bilateral(wheel_x))+self.edge
         wheel_force = torch.stack((rows(bilateral(fx)), torch.zeros((size,2)), rows(bilateral(fz))), dim=-1)
+        wheel_body_x = rows(bilateral(rel_x))
+        rod = torch.stack((wheel_body_x, torch.full_like(wheel_body_x, -.162)), dim=-1)
+        if rod_pose is not None:
+            degrees, meters = rod_pose
+            angle, length = rows(bilateral(degrees)).deg2rad(), rows(bilateral(meters))
+            rod = -length[..., None]*torch.stack((angle.sin(), angle.cos()), dim=-1)
+            wheel_body_x = rod[..., 0]
         sample = StepUpPhysics(
             chassis=rows([self.edge+depth, 0., root_z]),
             belly_z=torch.full((size,), root_z-.181),
             wheel_xy=torch.stack((wheel_centers, torch.zeros_like(wheel_centers)), dim=-1),
             wheel_bottom=rows(bilateral(bottom)), wheel_extent_x=rows([.06,.06]),
-            wheel_body_x=rows(bilateral(rel_x)),
+            wheel_body_x=wheel_body_x, virtual_leg_xz=rod,
             wheel_force=wheel_force, base_force=rows(base),
             leg_force=rows(leg)[:, None, :], knee=rows(bilateral(knee)), hip=rows(bilateral(hip)),
             velocity=torch.column_stack((velocity,torch.zeros((size,2)))),
@@ -495,13 +502,13 @@ def test_pitch_only_returns_after_both_wheels_are_underneath_and_start_supportin
 def test_ground_recovery_requires_bilateral_fold_then_retained_hip_return_before_balance():
     t = Trial()
     t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
-    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, rel_x=-.30, fz=0.)
-    floor = dict(depth=-40., wheel_x=-40., bottom=0., root_z=.305, rel_x=0., vx=0.)
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+    floor = dict(depth=-40., wheel_x=-40., bottom=0., root_z=.305, vx=0.)
     rad = math.radians
-    t.observe(**rear, knee=rad(50), hip=.6)
-    t.observe(**rear, knee=(0., rad(50)), hip=.6)
+    t.observe(**rear, knee=rad(50), hip=.6, rod_pose=(110., .32))
+    t.observe(**rear, knee=(0., rad(50)), hip=.3, rod_pose=(110., (.162, .32)))
     assert t.best("knee_flex") == 0.
-    t.observe(**floor, knee=rad(10), hip=0.)
+    t.observe(**rear, knee=rad(10), hip=.3, rod_pose=(110., .20))
     partial = t.best("knee_flex")
     assert 0. < partial < 1. and t.best("hip_return") == 0.
     assert t.best("deck_support") == 0. and t.observer.posture_transition_weight[t.lane] == 1.
@@ -509,19 +516,103 @@ def test_ground_recovery_requires_bilateral_fold_then_retained_hip_return_before
              "ang_vel_xy": torch.full_like(t.schedule.height, 10.)}
     t.observer.adjust_posture_terms(terms, torch.full_like(t.schedule.height, 3.))
     assert terms["level_pitch"][t.lane] == 0. and terms["ang_vel_xy"][t.lane] == 1.
-    t.observe(**rear, knee=rad(1), hip=.6)
+    t.observe(**rear, knee=0., hip=.2, rod_pose=(110., .162))
     assert t.observer.events["ground_fold_ready"][t.lane]
-    t.observe(**rear, knee=0., hip=.6)
     assert t.best("knee_flex") == pytest.approx(1.)
-    t.observe(**floor, knee=(0., rad(10)), hip=0.)
-    assert t.best("hip_return") == 0. and not t.observer.ground_balancing[t.lane]
-    t.observe(**(floor | dict(fz=(100.,0.))), knee=0., hip=0.)
+    t.observe(**rear, knee=0., hip=0., rod_pose=(110., .162))
+    assert t.best("hip_return") == 0.
+    # Moving from 110 to 95 degrees initially increases |wheel x|, but is the correct turn.
+    t.observe(**rear, knee=0., hip=.5, rod_pose=(95., .162))
+    assert t.best("hip_return") == pytest.approx(15./110.)
+    t.observe(**(floor | dict(fz=(100.,0.))), knee=0., hip=0., rod_pose=(0., .162))
     assert t.best("hip_return") > 0. and t.observer.posture_transition_weight[t.lane] == 1.
-    t.observe(**floor, knee=0., hip=0.)
+    t.observe(**floor, knee=0., hip=0., rod_pose=(0., .162))
     assert t.observer.events["ground_balance_started"][t.lane]
     assert t.observer.posture_transition_weight[t.lane] == t.observer.height_transition_weight[t.lane] == 0.
-    t.observe(**floor, knee=.5, hip=0., ticks=121)
+    t.observe(**floor, knee=.5, hip=0., rod_pose=(0., .27), ticks=121)
     assert t.finish()
+
+
+def test_ground_fold_does_not_count_a_swing_then_a_shortening_at_the_wrong_angle():
+    t = Trial()
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+    rad = math.radians
+    t.observe(**rear, knee=rad(50), rod_pose=((108., 111.), .32))
+    t.observe(**rear, knee=0., rod_pose=((108., 96.), .162))
+    assert t.best("knee_flex") == 0.
+    assert not t.observer.ground_folded[t.lane]
+    assert t.observer.metrics()["StepUp/ground_fold/rod_error_deg_mean"] == pytest.approx(15.)
+    t.observe(**rear, knee=0., rod_pose=((108., 111.), .162))
+    assert t.best("knee_flex") == 0. and not t.observer.ground_folded[t.lane]
+    t.observe(**rear, knee=rad(50), rod_pose=((108., 111.), .32))
+    t.observe(**rear, knee=0., rod_pose=((108., 111.), .162))
+    assert t.observer.ground_folded[t.lane]
+
+
+def test_ground_fold_uses_the_handoff_direction_after_passive_settling():
+    t = Trial(time=0.)
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+    t.observe(**rear, knee=.82, rod_pose=(125., .33), ticks=50)
+    assert t.observer.metrics()["StepUp/ground_fold/env_count"] == 0.
+    t.observe(**rear, knee=.80, rod_pose=(109., .32), ticks=14)
+    assert t.observer.events["practice_handoff"][t.lane]
+    assert t.best("knee_flex") == 0.
+    t.observe(**rear, knee=0., rod_pose=(109., .162))
+    assert t.observer.events["ground_fold_ready"][t.lane]
+    assert t.best("knee_flex") == pytest.approx(1.)
+
+
+@pytest.mark.parametrize("knee, length", [(math.radians(10.), .162), (0., .185)])
+def test_ground_swing_cannot_unlock_balance_if_it_loses_the_folded_pose(knee, length):
+    t = Trial()
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+    floor = dict(depth=-40., wheel_x=-40., bottom=0., root_z=.305, vx=0.)
+    t.observe(**rear, knee=.80, rod_pose=(110., .32))
+    t.observe(**rear, knee=0., rod_pose=(110., .162))
+    t.observe(**rear, knee=0., rod_pose=(75., .162))
+    partial = t.best("hip_return")
+    assert partial > 0.
+    t.observe(**floor, knee=knee, rod_pose=(0., length))
+    t.observe(**floor, knee=0., rod_pose=(0., .162), ticks=121)
+    assert t.best("hip_return") == partial
+    assert not t.observer.ground_balancing[t.lane] and not t.finish()
+
+
+def test_ground_fold_wraps_angle_error_and_requires_actual_rod_shortening():
+    t = Trial()
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, fz=0.)
+    t.observe(**rear, knee=.80, rod_pose=(179., .32))
+    t.observe(**rear, knee=0., rod_pose=(-179., .32))
+    assert t.best("knee_flex") == 0. and not t.observer.ground_folded[t.lane]
+    t.observe(**rear, knee=0., rod_pose=(-179., .162))
+    assert t.best("knee_flex") == pytest.approx(.84, abs=1.e-5)
+    assert t.observer.ground_folded[t.lane]
+
+
+def test_virtual_rod_direction_is_not_the_hip_motor_angle_on_the_cad_branch():
+    from wheeled_tasks.wheelbipe_port.model import BUNDLE, TABLE, CollisionSupport, ResetLookup
+
+    names = json.loads(TABLE.read_text())["joint_names"]
+    plant = json.loads((BUNDLE/"model_spec.json").read_text())
+    lookup, geometry = ResetLookup(names, "cpu"), CollisionSupport(names, "cpu")
+    hip_names, wheel_names = ("L_joint1", "R_joint1"), ("L_link3", "R_link3")
+    joints, bodies = ({row["name"]: row for row in plant[key]} for key in ("joints", "bodies"))
+    hips = torch.tensor([joints[name]["origin"] for name in hip_names])[:, :3, 3]
+    length = torch.stack((torch.full((2,), .32), torch.stack([knots[0] for knots in lookup.lengths])))
+    target = torch.full((2, 2), math.radians(108.))
+    q = lookup.sample(length, target)
+    rotations, origins = geometry.body_frames(q)
+    centers = torch.stack([origins[name]+rotations[name]@torch.tensor(bodies[name]["collisions"][0]["origin"])[:3, 3]
+                           for name in wheel_names], dim=1)
+    angle, radius = virtual_leg_pose((centers-hips)[..., (0, 2)])
+    assert (angle-target).abs().rad2deg().max() < .2
+    assert ((radius[0]-radius[1]) > .15).all()
+    hip_change = q[1, [names.index(name) for name in hip_names]]-q[0, [names.index(name) for name in hip_names]]
+    assert (hip_change.abs().rad2deg() > 10.).all()
 
 
 def test_ground_recovery_doubles_both_contact_coefficients_without_accumulating():
