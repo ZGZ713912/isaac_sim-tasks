@@ -59,8 +59,8 @@ def main():
         help="V13 spatial action smoothness weight; 0 disables this loss term")
     parser.add_argument("--caps-temporal-weight", type=float,
         help="V13 temporal action smoothness weight; 0 disables this loss term")
-    parser.add_argument("--oscillation-study", choices=("caps", "caps-and-ringing"),
-        help="Compare command-conditioned CAPS with and without the V14 chassis ringing costs")
+    parser.add_argument("--oscillation-study", choices=("caps", "caps-and-ringing", "caps-with-ringing-metrics"),
+        help="Compare command-conditioned CAPS with ringing rewards or with ringing diagnostics alone")
     parser.add_argument("--gas-feedforward",action=argparse.BooleanOptionalAction,default=None,
         help="Explicitly override cancellation of the physical spring torque; the spring itself is retained")
     parser.add_argument("--solver-type",choices=("tgs","pgs"),default=None,
@@ -119,7 +119,7 @@ def main():
                 raise ValueError("The oscillation study requires the V13 mixed profile in train or preflight mode")
             caps = {**caps, **study["caps"]}
             study_pin = dict(variant=args.oscillation_study, schema=study["schema"], sha256=sha(study_path))
-            if args.oscillation_study == "caps-and-ringing":
+            if args.oscillation_study != "caps":
                 body_ringing = study["body_ringing"]
         for key, value in (("spatial_weight", args.caps_spatial_weight),
                            ("temporal_weight", args.caps_temporal_weight)):
@@ -242,7 +242,10 @@ def main():
             cfg.port_mixed_spec["oscillation_study"] = study_pin
             if body_ringing is not None:
                 cfg.port_mixed_spec["body_ringing"] = body_ringing
-                cfg.rewards.update(body_ringing["reward_weights"])
+                ringing_weights = body_ringing["reward_weights"]
+                if args.oscillation_study == "caps-with-ringing-metrics":
+                    ringing_weights = dict.fromkeys(ringing_weights, 0.)
+                cfg.rewards.update(ringing_weights)
             effective = json.dumps(cfg.port_mixed_spec, sort_keys=True, separators=(",", ":")).encode()
             cfg.port_profile_sha256 = hashlib.sha256(effective).hexdigest()
         from wheeled_tasks.wheelbipe_port.training_profile import apply_control_overrides
@@ -343,6 +346,8 @@ def main():
             native["caps"] = caps
         if study is not None:
             native["oscillation_study"] = study_pin
+        if body_ringing is not None:
+            native["body_ringing_reward_weights"] = ringing_weights
         receipt.update(status="native_started",native=native)
         save(path,receipt)
         agent = (WheelbipeV14FlatPPORunnerCfg if args.task=="flat" else WheelbipeV14RoughPPORunnerCfg)()

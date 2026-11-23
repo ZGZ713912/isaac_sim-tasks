@@ -1,12 +1,13 @@
 # 轮腿闭环振动训练对照
 
-沿用 `foundation-jump-v13` 的 real2sim、课程、执行器接口、175 维观测和 6 维动作。减振研究的三组训练使用同一源码、种子、物理、环境数、课程预算与新初始化。现有 6–14 Hz 腿与轮代价和轮目标引起的饱和代价继续参与三组训练。
+沿用 `foundation-jump-v13` 的 real2sim、课程、执行器接口、175 维观测和 6 维动作。减振对照使用匹配的种子、物理、环境数、课程预算与新初始化。各组沿用 6–14 Hz 腿与轮代价和轮目标引起的饱和代价。
 
 | 命令行选择 | 训练目标 |
 | --- | --- |
 | 省略 `--oscillation-study` | V13 基线 |
 | `--oscillation-study caps` | 按实测运动跟踪与支撑状态采样的 CAPS |
 | `--oscillation-study caps-and-ringing` | 上述 CAPS 加车身和实际轮端振铃代价 |
+| `--oscillation-study caps-with-ringing-metrics` | 同样的 CAPS 与振铃监测，三项车身振铃奖励权重为零 |
 
 [减振研究合同](../contracts/wheelbipe_oscillation_recovery_v1.json)随生效课程保存版本、选项和 SHA-256。训练用 [trainctl](TRAINCTL.md) 启动。只读回放使用 V13 动力学模型和已提交的检查点。
 
@@ -23,6 +24,8 @@
 指令变化初期按比例计入代价。跳跃请求到落地缓冲结束、下阶支撑切换及双轮保持阶段保留原任务目标。振铃代价从检测到双轮承重并经过等待后生效。单轮短暂失载或双轮短时失载期间，可保留已建立的资格。较长的双轮失载暂停累计，跳跃和下阶保护阶段重新等待建立支撑。档位、接触、机体真值与滤波只用于训练目标和诊断。
 
 TensorBoard 使用 `CAPS/spatial_samples_*` 记录各工况候选样本数，用 `BodyRinging/<频带>/*_rms` 记录有效反馈样本的频带幅值。跨版本性能以相同只读回放的实际姿态、运动跟踪和接触为准。
+
+比较振铃奖励时，用 `caps-and-ringing` 和 `caps-with-ringing-metrics` 分别从同一初始化开跑，采用同轮次检查点。两组使用同一个 `BodyRinging` 观察器。训练回执的 `native.body_ringing_reward_weights` 记录实际使用的权重，TensorBoard 的三个 `Episode/Reward` 振铃分项在仅监测组均为零。
 
 ## 行为验证
 
