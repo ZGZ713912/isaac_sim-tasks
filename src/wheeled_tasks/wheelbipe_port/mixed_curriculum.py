@@ -11,6 +11,8 @@ import math
 
 import torch
 
+from .basic_motion import BASIC_MOTION_TASKS, REWARD_NAMES as BASIC_REWARD_NAMES
+
 TASKS = ("stand", "forward", "reverse", "height", "turn", "dash", "spin", "jump", "airborne")
 PLATFORM_TASKS = TASKS + ("platform",)
 TERRAIN_TASKS = PLATFORM_TASKS + ("slope", "step_down", "bump", "balls")
@@ -25,17 +27,21 @@ FLAT, OVER, DRIVE_OFF = 0, 1, 2
 def tasks_for(spec):
     """Contracts without an explicit list keep the historical nine-task order."""
     names = tuple(spec.get("tasks", TASKS))
-    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS, TERRAIN_BASE_TASKS):
+    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS, TERRAIN_BASE_TASKS,
+                     BASIC_MOTION_TASKS):
         raise ValueError("Unsupported mixed task list")
     return names
 
 
 def reward_names(spec):
-    sequence = ("jump_release_energy", "jump_clearance") if spec["jump"].get("reward_version", 1) >= 5 else ()
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
     cornering = tuple(spec.get("cornering", {}).get("reward_weights", {}))
+    common = tuple(spec.get("motion_reward_weights", {}))+oscillation+cornering
+    if tasks_for(spec) == BASIC_MOTION_TASKS:
+        return BASIC_REWARD_NAMES+common
+    sequence = ("jump_release_energy", "jump_clearance") if spec["jump"].get("reward_version", 1) >= 5 else ()
     return (REWARD_NAMES+sequence+(PLATFORM_REWARD_NAMES if "platform" in tasks_for(spec) else ())
-        +tuple(spec.get("terrain_reward_weights", {}))+tuple(spec.get("motion_reward_weights", {}))+oscillation+cornering)
+        +tuple(spec.get("terrain_reward_weights", {}))+common)
 
 
 def _validate_extensions(spec):
@@ -44,7 +50,7 @@ def _validate_extensions(spec):
         if (not 0. < arc["probability"] <= 1. or not 0. < arc["min_yaw_rad_s"]
                 or not 0. < arc["max_centripetal_m_s2"] or not 0. <= arc["min_speed_m_s"]):
             raise ValueError("Invalid arc command sampling")
-    moving = spec["jump"].get("moving_jump", {})
+    moving = spec.get("jump", {}).get("moving_jump", {})
     if "speed_range_m_s" in moving:
         low, high = moving["speed_range_m_s"]
         if not 0. < low <= high or not 0. < moving["fraction"] <= 1.:
@@ -77,6 +83,28 @@ def validate(spec):
         raise ValueError("Every mixed task requires a positive finite quota")
     if abs(sum(fractions.values())-1.) > 1e-9:
         raise ValueError("Mixed task quotas must sum to one")
+    if tasks == BASIC_MOTION_TASKS:
+        from .basic_motion import validate_basic_motion
+        validate_basic_motion(spec)
+    else:
+        _validate_jump(spec)
+    _validate_extensions(spec)
+    if "slope" in tasks:
+        from .terrain_curriculum import validate_terrain
+        validate_terrain(spec)
+    if "motion" in spec:
+        from .motion import validate_motion
+        validate_motion(spec)
+    if "oscillation" in spec:
+        from .oscillation import validate_oscillation
+        validate_oscillation(spec["oscillation"])
+    if "cornering" in spec:
+        from .cornering import validate_cornering
+        validate_cornering(spec)
+    return spec
+
+
+def _validate_jump(spec):
     j = spec["jump"]
     if (j["external_takeoff_assistance"] is not False or j["motor_owner"] != "six_axis_rl"
             or not 0 < j["crouch_height_m"] < j["standing_height_m"] < j["release_height_m"]
@@ -107,20 +135,6 @@ def validate(spec):
     if j.get("reward_version", 1) >= 5:
         from .jump_objectives import validate_objective
         validate_objective(j)
-    _validate_extensions(spec)
-    if "slope" in tasks:
-        from .terrain_curriculum import validate_terrain
-        validate_terrain(spec)
-    if "motion" in spec:
-        from .motion import validate_motion
-        validate_motion(spec)
-    if "oscillation" in spec:
-        from .oscillation import validate_oscillation
-        validate_oscillation(spec["oscillation"])
-    if "cornering" in spec:
-        from .cornering import validate_cornering
-        validate_cornering(spec)
-    return spec
 
 
 def quota_counts(count, spec):
@@ -185,20 +199,33 @@ class TaskSchedule:
         roles = torch.cat([torch.full((counts[n],), i, device=device, dtype=torch.long)
                            for i, n in enumerate(self.tasks)])
         self.role = roles[torch.randperm(count, device=device, generator=self.generator)]
+        self.basic = spec.get("basic_motion")
         # V9 lanes are immutable. Reuse read-only masks instead of launching
         # repeated GPU comparisons in every physics observer. Legacy profiles
         # retain their original allocation/query behavior and command streams.
         self._task_masks = ({name:self.role == i for i,name in enumerate(self.tasks)}
-                            if "slope" in self.tasks else None)
+                            if "slope" in self.tasks or self.basic is not None else None)
         self.task_counts = (torch.tensor(list(counts.values()),device=device,dtype=torch.float32)
                             if self._task_masks is not None else None)
         self.commands = torch.zeros(count, 3, device=device)
-        self.height = torch.full((count,), spec["jump"]["standing_height_m"], device=device)
+        self.height = torch.full((count,), (self.basic or spec["jump"])["standing_height_m"], device=device)
         self.next_sample = torch.zeros(count, device=device)
-        self.delay = torch.zeros_like(self.height)
-        self.apex = torch.zeros_like(self.height)
-        self.drop = torch.zeros_like(self.height)
         self.wave_phase = torch.zeros_like(self.height)
+        if self.basic is None:
+            self.delay = torch.zeros_like(self.height)
+            self.apex = torch.zeros_like(self.height)
+            self.drop = torch.zeros_like(self.height)
+        else:
+            self.lane_rank = torch.empty_like(self.role)
+            for name in self.tasks:
+                self.lane_rank[self.mask(name)] = torch.arange(counts[name], device=device)
+            self.spin_tier = (self.lane_rank//2) % 4
+            self.applied_height = self.height.clone()
+            self.applied_spin = torch.zeros_like(self.height)
+            self.last_command_age = torch.zeros_like(self.height)
+            tiers = self.basic["spin_tiers"]
+            self.spin_rpm = self.height.new_tensor([tier["rpm"] for tier in tiers])
+            self.spin_height_max = self.height.new_tensor([tier["height_max_m"] for tier in tiers])
         self.update = 0
         self.has_platform = "platform" in self.tasks
         if self.has_platform:
@@ -263,8 +290,15 @@ class TaskSchedule:
         return u["start_height_m"]+progress*(u["final_height_m"]-u["start_height_m"])
 
     def reset(self, ids, update):
-        j = self.spec["jump"]
         self.update = update
+        if self.basic is not None:
+            self.wave_phase[ids] = 2*math.pi*self.random(len(ids))
+            self.next_sample[ids] = 0.
+            self.last_command_age[ids] = 0.
+            self.applied_spin[ids] = 0.
+            self.applied_height[ids] = self.basic["standing_height_m"]
+            return
+        j = self.spec["jump"]
         progress = min(max(update/j["difficulty_full_update"], 0.), 1.)
         def sample(key):
             low, high = [a+(b-a)*progress for a, b in zip(j[key+"_start_m"], j[key+"_final_m"])]
@@ -367,6 +401,9 @@ class TaskSchedule:
         return value
 
     def update_commands(self, age, phase):
+        if self.basic is not None:
+            from .basic_motion import sample_commands
+            return sample_commands(self, age, phase)
         due = age >= self.next_sample
         if self.terrain is not None:
             due &= ~self.terrain.terrain_lane

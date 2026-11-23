@@ -1,0 +1,376 @@
+{
+  "schema": "wheelbipe-basic-motion-v17",
+  "total_updates": 10000,
+  "policy_hz": 50,
+  "native_physics_hz": 400,
+  "feedback_pd_hz": 200,
+  "real2sim": "contracts/wheelbipe_real2sim_v11.json",
+  "gas_cancellation_feedforward": false,
+  "physics_solver": {
+    "type": "tgs",
+    "position_iterations": 12,
+    "velocity_iterations": 6
+  },
+  "ppo_overrides": {
+    "init_noise_std": 0.5
+  },
+  "control": {
+    "leg_kp_nm_per_rad": 80.0,
+    "leg_kd_nm_s_per_rad": 1.5,
+    "virtual_pair_overtravel_rad": 0.0,
+    "virtual_pair_overtravel_scope": "all",
+    "tuck_spring_compensation": {
+      "mode": "off",
+      "gain": 0.75,
+      "cap_nm": 16,
+      "error_on_rad": 0.02,
+      "error_full_rad": 0.1,
+      "inward_pd_full_nm": 2
+    }
+  },
+  "world_yaw": {
+    "usd": "model/wheelbipe_port_v202/robot_world_yaw.usda",
+    "target": "per-episode initial world yaw of the gimbal link",
+    "angle_p_rad_s_per_rad": 5.0,
+    "rate_p_nm_per_rad_s": 4.338842975206612,
+    "effort_limit_nm": 13.016528925619838,
+    "basis": "RMCS wheel-leg-infantry-v14 yaw angle and IMU-rate loops. Nominal torque servo on the CAD yaw joint, without a separate drive identification."
+  },
+  "tasks": [
+    "stand",
+    "forward",
+    "reverse",
+    "height",
+    "turn",
+    "dash",
+    "spin"
+  ],
+  "task_fractions": {
+    "stand": 0.22,
+    "forward": 0.17,
+    "reverse": 0.17,
+    "height": 0.16,
+    "turn": 0.12,
+    "dash": 0.04,
+    "spin": 0.12
+  },
+  "sampling": {
+    "allocation": "largest_remainder_fixed_lanes_no_overwrite",
+    "minimum_envs": 96,
+    "command_hold_seconds": 5.0,
+    "standing_command_hold_seconds": 12.0,
+    "height_wave_hz": 0.17,
+    "low_speed_probability": 0.5,
+    "low_speed_range_m_s": [
+      0.055,
+      0.5
+    ]
+  },
+  "phases": [
+    {
+      "start_update": 0,
+      "name": "stand_and_slow_motion",
+      "vx_max_m_s": 0.65,
+      "yaw_max_rad_s": 0.8,
+      "spin_max_rpm": 25,
+      "standing_fraction": 0.22,
+      "height_range_m": [
+        0.23,
+        0.42
+      ],
+      "reset_leg_length_m": [
+        0.2,
+        0.34
+      ],
+      "reset_leg_angle_rad": [
+        -0.08,
+        0.08
+      ],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 1000,
+      "name": "moderate_motion",
+      "vx_max_m_s": 1.2,
+      "yaw_max_rad_s": 1.8,
+      "spin_max_rpm": 60,
+      "standing_fraction": 0.22,
+      "height_range_m": [
+        0.23,
+        0.42
+      ],
+      "reset_leg_length_m": [
+        0.2,
+        0.34
+      ],
+      "reset_leg_angle_rad": [
+        -0.08,
+        0.08
+      ],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 2400,
+      "name": "100_rpm_and_wide_motion",
+      "vx_max_m_s": 1.8,
+      "yaw_max_rad_s": 3.14,
+      "spin_max_rpm": 100,
+      "standing_fraction": 0.22,
+      "height_range_m": [
+        0.23,
+        0.42
+      ],
+      "reset_leg_length_m": [
+        0.2,
+        0.34
+      ],
+      "reset_leg_angle_rad": [
+        -0.08,
+        0.08
+      ],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 4000,
+      "name": "120_rpm_and_full_travel",
+      "vx_max_m_s": 2.7,
+      "yaw_max_rad_s": 6.28,
+      "spin_max_rpm": 120,
+      "standing_fraction": 0.22,
+      "height_range_m": [
+        0.23,
+        0.42
+      ],
+      "reset_leg_length_m": [
+        0.2,
+        0.34
+      ],
+      "reset_leg_angle_rad": [
+        -0.08,
+        0.08
+      ],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 6000,
+      "name": "180_rpm_low_stance",
+      "vx_max_m_s": 2.7,
+      "yaw_max_rad_s": 6.28,
+      "spin_max_rpm": 180,
+      "standing_fraction": 0.22,
+      "height_range_m": [
+        0.23,
+        0.42
+      ],
+      "reset_leg_length_m": [
+        0.2,
+        0.34
+      ],
+      "reset_leg_angle_rad": [
+        -0.08,
+        0.08
+      ],
+      "predefined_ground_start": false
+    }
+  ],
+  "basic_motion": {
+    "standing_height_m": 0.305,
+    "wheel_radius_m": 0.06,
+    "height_rate_m_s": 0.2,
+    "height_motion_speed_max_m_s": 1.4,
+    "spin_hold_seconds": 9.0,
+    "spin_acceleration_rad_s2": 8.0,
+    "spin_tiers": [
+      {
+        "rpm": 180,
+        "height_max_m": 0.26
+      },
+      {
+        "rpm": 120,
+        "height_max_m": 0.3
+      },
+      {
+        "rpm": 100,
+        "height_max_m": 0.42
+      },
+      {
+        "rpm": 100,
+        "height_max_m": 0.42
+      }
+    ],
+    "spin_error_floor_rad_s": 0.55,
+    "spin_error_fraction": 0.15,
+    "hold_grace_s": 0.4,
+    "position_deadband_m": 0.012,
+    "position_scale_m": 0.06,
+    "heading_deadband_deg": 2.0,
+    "heading_scale_deg": 6.0,
+    "drift_clamp": 8.0
+  },
+  "basic_motion_reward_weights": {
+    "level_roll": -0.5,
+    "position_drift": -0.5,
+    "heading_drift": -0.25
+  },
+  "reward_overrides": {
+    "track_lin_vel_xy": 1,
+    "track_lin_vel_xy_square": -1,
+    "stand_still_lin_vel": -1,
+    "track_height_exp_tight": 1,
+    "track_height_square": -1
+  },
+  "parameter_overrides": {
+    "lin_vel_xy_sigma": 0.5,
+    "lin_vel_xy_square_sigma": 0.25,
+    "height_tight_sigma": 0.001,
+    "height_square_sigma": 10,
+    "stand_still_deadzone_threshold": 1e-06
+  },
+  "motion": {
+    "frame_dim": 35,
+    "history_frames": 5,
+    "history_order": "newest_first",
+    "tracking_sigma_m_s": 0.2,
+    "error_scale_m_s": 0.25,
+    "reset_grace_s": 0.3,
+    "velocity_source": "reward and diagnostics: horizontal world velocity projected on the normalized body heading; never an actor input",
+    "actor_inputs": "five existing sensor/command/action/context frames at 50 Hz (175D); critic remains 78D; no true linear velocity, position, terrain or contact input",
+    "eligibility": "flat ground after reset grace",
+    "checkpoint_compatibility": "fresh actor, critic and Adam for this course"
+  },
+  "motion_reward_weights": {
+    "motion_tracking": 2,
+    "motion_error": -1
+  },
+  "oscillation": {
+    "band_hz": [
+      6,
+      14
+    ],
+    "settle_s": 0.3,
+    "height_step_m": 0.01,
+    "initial_support_force_n": 2,
+    "leg_speed_scale_rad_s": 1,
+    "cap_margin_nm": 0.01,
+    "reward_weights": {
+      "leg_common_oscillation": -1.2,
+      "wheel_command_oscillation": -0.8,
+      "wheel_target_saturation": -0.6
+    }
+  },
+  "caps": {
+    "settle_s": 0.34,
+    "standstill_max_command_m_s": 0.25,
+    "temporal_max_command_m_s": 0.04,
+    "max_command_yaw_rad_s": 0.2,
+    "standstill_max_speed_m_s": 0.06,
+    "max_body_vertical_m_s": 0.1,
+    "max_body_yaw_rad_s": 0.3,
+    "max_tilt_deg": 12.0,
+    "min_wheel_force_n": 2.0,
+    "cruise": {
+      "min_command_m_s": 0.08,
+      "min_actual_speed_m_s": 0.08,
+      "max_lateral_command_m_s": 0.03,
+      "velocity_filter_tau_s": 0.12,
+      "max_acceleration_m_s2": 0.35,
+      "max_velocity_residual_m_s": 0.18,
+      "tracking_error_floor_m_s": 0.09,
+      "tracking_error_fraction": 0.12
+    },
+    "command_tolerance": [
+      0.005,
+      0.005,
+      0.01,
+      0.003
+    ],
+    "perturbation_band_hz": [
+      5.5,
+      14.0
+    ],
+    "pitch_rate_amplitude_rad_s": 0.05,
+    "leg_common_amplitude_rad_s": 0.1,
+    "spatial_weight": 0.2,
+    "temporal_weight": 0.002,
+    "max_samples_per_batch": 256,
+    "recovery": {
+      "support_memory_s": 0.12,
+      "low_stance_height_m": 0.27,
+      "slow_reverse_max_m_s": 0.32,
+      "min_arc_yaw_rad_s": 0.2,
+      "height_motion_max_rate_m_s": 0.07,
+      "tracking_error_floor_m_s": 0.065,
+      "tracking_error_fraction": 0.16
+    }
+  },
+  "body_ringing": {
+    "bands_hz": [
+      [
+        5.5,
+        9.0
+      ],
+      [
+        9.0,
+        14.0
+      ]
+    ],
+    "command_grace_s": 0.24,
+    "transition_scale": 0.2,
+    "support_grace_s": 0.1,
+    "support_memory_s": 0.12,
+    "min_wheel_force_n": 2.0,
+    "normalization": [
+      0.18,
+      0.025,
+      1.25
+    ],
+    "deadband": [
+      0.02,
+      0.002,
+      0.15
+    ],
+    "reward_weights": {
+      "chassis_pitch_ringing": -0.65,
+      "chassis_roll_ringing": -0.35,
+      "wheel_common_ringing": -0.35
+    }
+  },
+  "ringing_reward_scope": "All band and new-target saturation costs are paid only by stand, forward and reverse lanes under a settled height/zero-yaw command. All flat lanes retain the diagnostics.",
+  "level": {
+    "roll_deadband_deg": 2,
+    "roll_scale_deg": 2,
+    "clamp": 25,
+    "reset_grace_s": 0.3
+  },
+  "arc_commands": {
+    "min_yaw_rad_s": 0.2,
+    "max_centripetal_m_s2": 2.5,
+    "min_speed_m_s": 0.2,
+    "fast": {
+      "minimum_phase_vx_m_s": 1.5,
+      "conditional_probability": 0.55,
+      "speed_fraction_min": 0.8,
+      "lateral_fraction_min": 0.7
+    },
+    "probability": 1.0
+  },
+  "cornering": {
+    "basis": "Flat-ground quasi-static inward lean atan((vx_cmd*yaw_cmd)/g); both wheel centers use the authenticated v2.0.2 geometry and reset branch reach limits.",
+    "activation_m_s2": 0.25,
+    "release_m_s2": 0.08,
+    "reference_tau_s": 0.2,
+    "reach_margin_m": 0.01,
+    "reach_scale_m": 0.035,
+    "minimum_wheel_load_bw": 0.18,
+    "reward_weights": {
+      "cornering_leg_reach": -1.0,
+      "cornering_low_wheel_load": -1.5
+    },
+    "evaluation": {
+      "vx_mae_m_s": 0.2,
+      "yaw_mae_rad_s": 0.25,
+      "reach_mae_m": 0.05
+    },
+    "min_wheel_contact_force_n": 2.0
+  }
+}

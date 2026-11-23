@@ -1,0 +1,21 @@
+#usda 1.0
+(
+    defaultPrim = "Robot"
+    subLayers = [@../wheel_leg_v2.0.2/friction_v1/isaac/robot_gimbal_free.usda@]
+)
+
+over "Robot" (
+    customData = {
+        string gimbal_mode = "world_yaw_servo_fixed_pitch"
+    }
+)
+{
+    over "tree_joints"
+    {
+        def PhysicsFixedJoint "M_joint2"
+        {
+            quatf physics:localRot0 = (1, 0, 0, 0)
+            quatf physics:localRot1 = (1, 0, 0, 0)
+        }
+    }
+}

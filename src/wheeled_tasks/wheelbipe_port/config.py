@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
-from .model import ACTIVE, BUNDLE, JOINT_ALIASES, ROOT
+from .model import ACTIVE, BUNDLE, GIMBAL_YAW_ALIAS, JOINT_ALIASES, ROOT
 from .training_contract import DEFAULT_LEG_ARMATURE_KG_M2
 from .control import DEFAULT_TUCK_COMPENSATION
 from isaaclab.assets import ArticulationCfg
@@ -119,6 +119,16 @@ def configure(cfg):
     cfg.port_randomization_profile = "requested"
     cfg.port_randomization_strength = 1.
     cfg.port_randomization_contract = json.loads((ROOT/"contracts/wheel_leg_randomization_study_v2.json").read_text())
+
+
+def configure_world_yaw(cfg, settings):
+    """Keep the original CAD rig and release only its yaw joint."""
+    cfg.robot_cfg.spawn.usd_path = str(ROOT/settings["usd"])
+    yaw = GIMBAL_YAW_ALIAS
+    cfg.robot_cfg.init_state.joint_pos[yaw] = 0.
+    cap = settings["effort_limit_nm"]
+    cfg.robot_cfg.actuators["world_yaw"] = IdealPDActuatorCfg(joint_names_expr=[yaw], stiffness=0., damping=0.,
+        effort_limit=cap, effort_limit_sim=cap)
 
 
 @configclass

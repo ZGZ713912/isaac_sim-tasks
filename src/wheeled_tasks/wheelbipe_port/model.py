@@ -11,6 +11,7 @@ VENDOR = ROOT / "third_party/wheelbipe"
 BUNDLE = ROOT / "model/wheel_leg_v2.0.2/friction_v1/isaac"
 TABLE = ROOT / "model/wheelbipe_port_v202/reset_kinematics.json"
 SOURCE_COMMIT = "0b62556b34977cc629fb5767e1cda9daa0d4bf36"
+GIMBAL_YAW_JOINT, GIMBAL_YAW_ALIAS = "M_joint1", "gimbal_yaw_joint"
 JOINT_ALIASES = {
     "L_joint1": "left_rear1_joint", "R_joint1": "right_rear1_joint",
     "LL_joint1": "left_front1_joint", "RR_joint1": "right_front1_joint",
@@ -75,15 +76,18 @@ class ResetLookup:
     supplies actor observations. Its interpolation error is measured by the
     builder against all six original constraint equations.
     """
-    def __init__(self, joint_names, device):
+    def __init__(self, joint_names, device, *, zero_yaw_joint=False):
         import torch
         table = json.loads(TABLE.read_text())
         if table["model_spec_sha256"] != digest(BUNDLE / "model_spec.json"):
             raise ValueError("Reset lookup belongs to a different CAD model")
         self.torch = torch
         self.names = table["joint_names"]
-        self.native_order = [self.names.index(n) for n in joint_names]
         self.rows = torch.tensor(table["positions"], device=device, dtype=torch.float32)
+        if zero_yaw_joint:
+            self.names = [*self.names, GIMBAL_YAW_JOINT]
+            self.rows = torch.cat((self.rows, torch.zeros_like(self.rows[:, :1])), dim=1)
+        self.native_order = [self.names.index(n) for n in joint_names]
         self.sides = table["sides"]
         self.lengths, self.angles = [], []
         for side in self.sides:

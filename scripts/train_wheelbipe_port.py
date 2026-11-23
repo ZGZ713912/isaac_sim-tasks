@@ -32,7 +32,8 @@ def sha(path):
 
 def main():
     from wheeled_tasks.wheelbipe_port.training_profile import (
-        PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS, apply_simulation_clock, physics_frequency, solver_settings, specification,
+        BASIC_MOTION_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS, apply_simulation_clock,
+        is_mixed_profile, physics_frequency, solver_settings, specification,
     )
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -52,6 +53,8 @@ def main():
     parser.add_argument("--headless",action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--steps",type=int,default=500)
+    parser.add_argument("--preflight-course-update",type=int,default=None,
+        help="Exercise a chosen course milestone in a read-only native preflight")
     parser.add_argument("--randomization-profile",default="requested")
     parser.add_argument("--randomization-strength",type=float,default=1.)
     parser.add_argument("--training-profile",choices=("legacy", *PROFILE_PATHS),default="legacy")
@@ -96,6 +99,8 @@ def main():
     parser.add_argument("--motion-update-offset",type=int,default=0,
         help="Retain the old motion course while the new jump course starts at update zero")
     args = parser.parse_args()
+    basic_motion = args.training_profile == BASIC_MOTION_PROFILE
+    mixed_profile = is_mixed_profile(args.training_profile)
     from wheeled_tasks.wheelbipe_port.training_contract import (
         constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,CONSTRAINT_DIAGNOSTIC_SCOPE,
         projection_penalty,
@@ -110,7 +115,7 @@ def main():
             raise ValueError("Legacy training does not support course scaling")
         caps = profile.get("caps")
         study = None
-        body_ringing = None
+        body_ringing = profile.get("body_ringing")
         if args.oscillation_study is not None:
             study_path = ROOT/"contracts/wheelbipe_oscillation_recovery_v1.json"
             study = json.loads(study_path.read_text())
@@ -152,6 +157,11 @@ def main():
         parser.error(str(error))
     if args.num_envs<1 or args.iterations<1 or args.steps<1 or not 0.<=args.randomization_strength<=1.:
         parser.error("Invalid positive budget or randomization strength")
+    if basic_motion and (args.task != "flat" or (args.mode == "train" and args.iterations != profile["total_updates"])):
+        parser.error("Basic motion uses flat terrain and its frozen 10000-update training course")
+    if args.preflight_course_update is not None and (args.mode != "preflight" or not mixed_profile
+            or not 0 <= args.preflight_course_update < profile["total_updates"]):
+        parser.error("--preflight-course-update requires a mixed preflight and an update within its course")
     if not 1<=args.solver_position_iterations<=255 or not 0<=args.solver_velocity_iterations<=255:
         parser.error("PhysX solver iterations must be within 1..255 positions / 0..255 velocities")
     if (args.mode=="evaluate") != (args.checkpoint is not None):
@@ -240,12 +250,13 @@ def main():
             cfg.port_mixed_spec["caps"] = caps
         if study is not None:
             cfg.port_mixed_spec["oscillation_study"] = study_pin
-            if body_ringing is not None:
-                cfg.port_mixed_spec["body_ringing"] = body_ringing
-                ringing_weights = body_ringing["reward_weights"]
-                if args.oscillation_study == "caps-with-ringing-metrics":
-                    ringing_weights = dict.fromkeys(ringing_weights, 0.)
-                cfg.rewards.update(ringing_weights)
+        if body_ringing is not None:
+            cfg.port_mixed_spec["body_ringing"] = body_ringing
+            ringing_weights = body_ringing["reward_weights"]
+            if args.oscillation_study == "caps-with-ringing-metrics":
+                ringing_weights = dict.fromkeys(ringing_weights, 0.)
+            cfg.rewards.update(ringing_weights)
+        if study is not None:
             effective = json.dumps(cfg.port_mixed_spec, sort_keys=True, separators=(",", ":")).encode()
             cfg.port_profile_sha256 = hashlib.sha256(effective).hexdigest()
         from wheeled_tasks.wheelbipe_port.training_profile import apply_control_overrides
@@ -255,13 +266,15 @@ def main():
             tuck_gain=args.tuck_spring_gain,tuck_cap_nm=args.tuck_spring_cap_nm)
         cfg.port_motion_update_offset = args.motion_update_offset
         cfg.port_start_completed_updates = managed.completed if managed is not None else 0
+        if args.preflight_course_update is not None:
+            cfg.port_start_completed_updates = args.preflight_course_update
         if args.mode == "benchmark":
             if args.iterations != 50 or args.resume is not None or args.managed_control_dir is not None:
                 raise ValueError("Diagnostic benchmarks require exactly 50 fresh unmanaged updates")
             cfg.port_start_completed_updates = args.benchmark_course_update
             cfg.port_skip_balls_diagnostic = args.benchmark_without_balls
             cfg.port_benchmark_full_ball_coverage = True
-        if args.training_profile in ("foundation-v1","foundation-v2","foundation-jump-v1",
+        if basic_motion or args.training_profile in ("foundation-v1","foundation-v2","foundation-jump-v1",
                                      "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13"):
             apply_phase(cfg,cfg.port_start_completed_updates+args.motion_update_offset)
         if args.gas_feedforward is not None:
@@ -271,7 +284,7 @@ def main():
             cfg.events.reset_base.params["pose_range"] = {}
             cfg.events.reset_base.params["velocity_range"] = {}
             cfg.commands.special_modes = {}
-        if args.training_profile.startswith("foundation-jump-"):
+        if mixed_profile:
             from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
             env = WheelbipeMixedEnv(cfg)
         else:
@@ -340,8 +353,13 @@ def main():
         native["loop_excluded_from_articulation"] = all(UsdPhysics.Joint(p).GetExcludeFromArticulationAttr().Get() for p in loops)
         if not native["loop_excluded_from_articulation"]:
             raise ValueError("A loop was inserted into the reduced-coordinate tree")
-        if env.robot.num_joints!=18 or env.robot.num_bodies!=21:
+        if env.robot.num_joints!=(19 if basic_motion else 18) or env.robot.num_bodies!=21:
             raise ValueError("Full v2.0.2 topology differs")
+        if basic_motion:
+            native["gimbal"] = {**env.world_yaw, "asset_sha256": sha(ROOT/env.world_yaw["usd"]),
+                               "yaw_joint": "M_joint1", "pitch_joint_fixed": "M_joint2"}
+            native["terrain_tasks"] = []
+            native["task_lanes"] = dict(zip(env.task_schedule.tasks, env.task_schedule.task_counts.int().tolist()))
         if caps is not None:
             native["caps"] = caps
         if study is not None:
@@ -357,7 +375,7 @@ def main():
             setattr(agent.policy,key,value)
         dump_yaml(str(args.output/"params/env.yaml"),cfg)
         dump_yaml(str(args.output/"params/agent.yaml"),agent)
-        if args.training_profile.startswith("foundation-jump-"):
+        if mixed_profile:
             save(args.output/"params/course.json",cfg.port_mixed_spec)
             receipt["effective_course_sha256"] = cfg.port_profile_sha256
         if args.mode=="preflight":
@@ -413,6 +431,18 @@ def main():
             if getattr(env, "terrain_objectives", None) is not None:
                 receipt["ball_field"] = (env.ball_field.diagnostics(env.terrain.env_origins)
                     if env.ball_field is not None else dict(count=0, simulated_bodies=0))
+            if basic_motion:
+                from wheeled_tasks.wheelbipe_port.basic_motion import RPM_TO_RAD_S
+                spin = env.task_schedule.mask("spin")
+                receipt["basic_motion"] = dict(
+                    num_envs=args.num_envs, phase_start_update=env.port_training_phase,
+                    jump_observer_present=env.jump_observer is not None, terrain_observer_present=env.terrain_objectives is not None,
+                    max_target_spin_rpm=float(env.task_schedule.commands[spin, 2].abs().max()/RPM_TO_RAD_S),
+                    actual_spin_positive_commands=int((env.command[spin, 2]>0.).sum()),
+                    actual_spin_negative_commands=int((env.command[spin, 2]<0.).sum()),
+                    gimbal_heading_anchor_ready_envs=int(env._gimbal_anchor_ready.sum()),
+                    gimbal_effort_abs_max_nm=float(env.gimbal_yaw_effort.abs().max()),
+                    ringing_reward_eligible_envs=int(env.basic_objectives.ringing_scope.sum()))
         elif args.mode in ("train","benchmark"):
             env.port_sequence_metrics_in_runner = True
             if caps is not None and (caps["spatial_weight"] or caps["temporal_weight"]):
@@ -444,7 +474,7 @@ def main():
                 original_log(values,*log_args,**log_kwargs)
                 for tag, value in getattr(runner.alg, "smoothness_metrics", {}).items():
                     runner.writer.add_scalar(tag, value, values["it"])
-                if args.training_profile.startswith("foundation-jump-"):
+                if mixed_profile:
                     from wheeled_tasks.wheelbipe_port.mixed_curriculum import rollout_metrics
                     storage = runner.alg.storage
                     rollout = rollout_metrics(env.task_schedule.role, storage.advantages,
@@ -461,7 +491,7 @@ def main():
                             runner.writer.add_scalar("Retention/"+task+"/advantage_warning",int(advantage_streak[task] >= 500),values["it"])
                             if advantage_streak[task] == 500:
                                 print("RETENTION WARNING "+json.dumps(dict(task=task,advantage_ratio=ratio,consecutive_updates=500)),flush=True)
-                    if env.jump_observer.sequence is not None:
+                    if env.jump_observer is not None and env.jump_observer.sequence is not None:
                         for tag, value in env.jump_observer.sequence.metrics().items():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.oscillation is not None:

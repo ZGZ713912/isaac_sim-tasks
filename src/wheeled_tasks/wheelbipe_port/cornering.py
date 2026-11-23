@@ -69,7 +69,8 @@ class CorneringObjectives:
         self.grace = spec["level"]["reset_grace_s"]
         self.alpha = -math.expm1(-policy_dt/self.settings["reference_tau_s"])
         self.lanes, self.weight = lanes, mass*GRAVITY
-        self.unloaded_force_n = spec["jump"]["force_threshold_n"]
+        self.unloaded_force_n = (spec["jump"]["force_threshold_n"] if "jump" in spec
+                                 else self.settings["min_wheel_contact_force_n"])
         margin = self.settings["reach_margin_m"]
         self.geometry = wheel_y, radius, half_width, lower+margin, upper-margin
         extremes = mass.new_tensor([-1., 0., 1.])*math.atan(self.limit/GRAVITY)

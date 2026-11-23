@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 
 PROFILE_PATH = Path(__file__).resolve().parents[3]/"contracts/wheelbipe_foundation_repair_v1.json"
+BASIC_MOTION_PROFILE = "basic-motion-v17"
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
                  "foundation-jump-v1": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v1.json"),
@@ -22,10 +23,15 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v10": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v10.json"),
                  "foundation-jump-v11": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v11.json"),
                  "foundation-jump-v12": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v12.json"),
-                 "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json")}
+                 "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json"),
+                 BASIC_MOTION_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v17.json")}
 SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13")
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
+
+
+def is_mixed_profile(name):
+    return name.startswith("foundation-jump-") or name == BASIC_MOTION_PROFILE
 
 
 def physics_frequency(spec, requested=None):
@@ -174,7 +180,7 @@ def configure_profile(cfg, name, *, course_updates=None):
     if "real2sim" in spec:
         from .real2sim import load
         cfg.port_real2sim = load(spec["real2sim"])
-    if name in ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13"):
+    if name in ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", BASIC_MOTION_PROFILE):
         from .real2sim import V11_SCHEMA
         calibration = cfg.port_real2sim or {}
         if (calibration.get("schema") != V11_SCHEMA
@@ -206,13 +212,16 @@ def configure_profile(cfg, name, *, course_updates=None):
     # yaw sampling is narrow. Train explicit yaw commands in every new phase.
     cfg.commands.heading_command = False
     cfg.commands.rel_heading_envs = 0.
-    for mode_name, mode in cfg.commands.special_modes.items():
-        mode.iteration_start = spec["special_mode_starts"].get(mode_name, spec["total_updates"])
+    if name == BASIC_MOTION_PROFILE:
+        cfg.commands.special_modes = {}
+    else:
+        for mode_name, mode in cfg.commands.special_modes.items():
+            mode.iteration_start = spec["special_mode_starts"].get(mode_name, spec["total_updates"])
     cfg.use_leg_random_start = True
     cfg.events.reset_base.params["pose_range"] = {}
     cfg.events.reset_base.params["velocity_range"] = {}
     apply_phase(cfg, 0, spec)
-    if name.startswith("foundation-jump-"):
+    if is_mixed_profile(name):
         from .mixed_curriculum import reward_names, validate
         validate(spec)
         cfg.port_mixed_spec = spec
@@ -220,6 +229,8 @@ def configure_profile(cfg, name, *, course_updates=None):
         cfg.rewards.update(spec.get("terrain_reward_weights", {}))
         cfg.rewards.update(spec.get("oscillation", {}).get("reward_weights", {}))
         cfg.rewards.update(spec.get("cornering", {}).get("reward_weights", {}))
+        cfg.rewards.update(spec.get("basic_motion_reward_weights", {}))
+        cfg.rewards.update(spec.get("body_ringing", {}).get("reward_weights", {}))
         if "motion" in spec:
             from .motion import observation_contract
             cfg.port_motion = deepcopy(spec["motion"])

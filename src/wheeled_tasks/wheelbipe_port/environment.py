@@ -12,7 +12,8 @@ from isaaclab.terrains import TerrainImporter
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_from_euler_xyz
 from agent_tasks.direct.wheelbipe.wheelbipe_V14.env import WheelbipeV14Env
 
-from .model import ACTIVE, BODY_ALIASES, BUNDLE, JOINT_ALIASES, ROOT, CollisionSupport, PairedTargets, ResetLookup, digest
+from .model import (ACTIVE, BODY_ALIASES, BUNDLE, GIMBAL_YAW_ALIAS, GIMBAL_YAW_JOINT, JOINT_ALIASES,
+                    ROOT, CollisionSupport, PairedTargets, ResetLookup, digest)
 from .real2sim import control_substeps, quantize_uniform
 
 
@@ -32,7 +33,8 @@ class MappedArticulation(Articulation):
     """Expose semantic names without changing a CAD frame, axis, or USD joint."""
     @property
     def joint_names(self):
-        return [JOINT_ALIASES[n] for n in super().joint_names]
+        return [GIMBAL_YAW_ALIAS if name == GIMBAL_YAW_JOINT else JOINT_ALIASES[name]
+                for name in super().joint_names]
 
     @property
     def body_names(self):
@@ -80,7 +82,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
         super().__init__(cfg, *args, **kwargs)
         from wheeled_tasks.chassis.full_robot_v202 import FullRobotV202
         self.asset = FullRobotV202()
-        self.reset_lookup = ResetLookup(self.robot.cad_joint_names,self.device)
+        self.reset_lookup = ResetLookup(self.robot.cad_joint_names,self.device,
+            zero_yaw_joint="world_yaw" in cfg.robot_cfg.actuators)
         self.collision_support = CollisionSupport(self.robot.cad_joint_names,self.device)
         self.reset_penetration_peak = torch.zeros((),device=self.device)
         self.control, self.wheel_response = self.asset.components(self.num_envs,self.device)
