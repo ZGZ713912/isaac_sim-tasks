@@ -15,6 +15,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
     def __init__(self, *args, **kwargs):
         self.task_schedule = self.jump_observer = self.platform_observer = None
         self.step_up_observer = None
+        self._step_up_wheel_materials = None
         self._step_up_step_log = {}
         self._early_schedule = None
         self.terrain_objectives = self.ball_field = None
@@ -50,6 +51,17 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self._mixed_sensor_other_ids = [i for i in range(len(self.contact_sensor.body_names))
                                        if i not in self._mixed_sensor_wheel_ids]
         if self.step_up_observer is not None:
+            sequence = self.step_up_observer.ground_sequence
+            if sequence is not None:
+                view = self.robot.root_physx_view
+                shapes = self._get_material_indices([".*_wheel_link"])
+                if not shapes:
+                    raise ValueError("Ground recovery requires wheel contact materials")
+                baseline = view.get_material_properties().clone()
+                self._step_up_wheel_materials = (baseline, shapes, baseline[:, shapes, :2].clone(),
+                                                 torch.zeros(self.num_envs, dtype=torch.bool, device=self.device))
+                self.domain_receipt["ground_recovery_wheel_contact_friction_multiplier"] = sequence[
+                    "wheel_contact_friction_multiplier"]
             base, = self._find_contact_sensor_indices("base_link")
             self._step_up_base_sensor_id = base
             self._step_up_leg_sensor_ids = [i for i in self._find_contact_sensor_indices(("left_", "right_"))
@@ -267,6 +279,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             return
         schedule = self.task_schedule
         schedule.reset(env_ids, getattr(self, "_mixed_update", 0))
+        if self._step_up_wheel_materials is not None:
+            self._update_ground_recovery_friction(env_ids)
         self.jump_observer.reset(env_ids)
         selected = (schedule.mask("jump") | schedule.mask("airborne"))[env_ids]
         ids = env_ids[selected]
@@ -330,6 +344,34 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
 
         if self.terrain_objectives is not None:
             self._reset_v9_terrain(env_ids)
+
+    def _update_ground_recovery_friction(self, env_ids):
+        from .step_up import GROUND_RECOVERY, ground_recovery_wheel_friction
+
+        materials, shapes, baseline, previous = self._step_up_wheel_materials
+        ground = self.task_schedule.step_up_practice[env_ids] == GROUND_RECOVERY
+        changed = ground != previous[env_ids]
+        ids = env_ids[changed].cpu()
+        if len(ids):
+            multiplier = self.step_up_observer.ground_sequence["wheel_contact_friction_multiplier"]
+            materials[ids[:, None], shapes, :2] = ground_recovery_wheel_friction(
+                baseline[ids], ground[changed].cpu(), multiplier)
+            self.robot.root_physx_view.set_material_properties(materials, ids)
+            previous[env_ids] = ground
+
+    def verify_ground_recovery_friction(self):
+        from .step_up import GROUND_RECOVERY, ground_recovery_wheel_friction
+
+        _, shapes, baseline, previous = self._step_up_wheel_materials
+        ground = (self.task_schedule.step_up_practice == GROUND_RECOVERY).cpu()
+        multiplier = self.step_up_observer.ground_sequence["wheel_contact_friction_multiplier"]
+        expected = ground_recovery_wheel_friction(baseline, ground, multiplier)
+        actual = self.robot.root_physx_view.get_material_properties()[:, shapes, :2]
+        if not torch.equal(ground, previous.cpu()) or not torch.allclose(actual, expected, atol=1.e-6, rtol=0.):
+            raise ValueError("Native wheel friction differs from the ground recovery contract")
+        return dict(multiplier=multiplier, ground_lanes=int(ground.sum()), other_lanes=int((~ground).sum()),
+                    ground_range=None if not ground.any() else [float(actual[ground].min()), float(actual[ground].max())],
+                    verified=True)
 
     def _reset_idx(self, env_ids):
         super()._reset_idx(env_ids)

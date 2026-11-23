@@ -428,6 +428,8 @@ def main():
                 spring_force_range_N=[minimum_spring,maximum_spring],resets=terminated,
                 all_state_reward_observation_finite=True)
             if ascent is not None:
+                if ascent.ground_sequence is not None:
+                    receipt["step_up_ground_wheel_friction"] = env.verify_ground_recovery_friction()
                 receipt["step_up_passive_prelude"] = dict(policy_frames=passive_frames,
                     passive_motor_effort_peak_nm=passive_effort_peak, handoff_count=released,
                     supported_handoffs=supported_releases,

@@ -28,6 +28,10 @@
       "final_fraction": 0.30,
       "knee_practice_fraction": 0.60,
       "ground_passive_settle_s": 0.16,
+      "ground_sequence": {
+        "fold_tolerance_deg": 2.0,
+        "wheel_contact_friction_multiplier": 2.0
+      },
       "deck_passive_settle_s": 0.02,
       "chassis_past_edge_m": [0.12, 0.17],
       "hip_chassis_past_edge_m": [0.155, 0.190],

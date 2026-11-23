@@ -36,6 +36,11 @@ def validate_step_up(platform, jump, max_stance_height):
             or platform["width_m"] <= .6 or platform["flat_offset_m"] <= speed[1]*platform["episode_seconds"]+1.):
         raise ValueError("Invalid step-up lanes, drive speeds or unlock schedule")
     practice = platform["recovery_practice"]
+    sequence = practice.get("ground_sequence")
+    if sequence is not None and (not 0. < sequence["fold_tolerance_deg"] <= 5.
+            or not math.isfinite(sequence["wheel_contact_friction_multiplier"])
+            or sequence["wheel_contact_friction_multiplier"] <= 0.):
+        raise ValueError("Invalid ground recovery sequence settings")
     depth = practice["chassis_past_edge_m"]
     hip_depth = practice["hip_chassis_past_edge_m"]
     gap = practice["wheel_above_belly_m"]
@@ -110,6 +115,11 @@ def recovery_reset_pose(lookup, collision_support, platform, past_edge, rise, le
     return q, root_z
 
 
+def ground_recovery_wheel_friction(baseline, ground, multiplier):
+    """Scale both contact coefficients once from their sampled baseline."""
+    return baseline*torch.where(ground, multiplier, 1.)[:, None, None]
+
+
 @dataclass
 class StepUpPhysics:
     chassis: torch.Tensor
@@ -135,6 +145,7 @@ class StepUpObserver:
         self.p, self.j = schedule.spec["platform"], schedule.spec["jump"]
         self.c = self.p["step_up"]
         practice = self.p["recovery_practice"]
+        self.ground_sequence = practice.get("ground_sequence")
         deck_settle = practice["deck_passive_settle_s"]
         self.settle_times = mass.new_tensor((0., deck_settle, deck_settle, practice["ground_passive_settle_s"]))
         self.weight = mass*9.81
@@ -145,6 +156,9 @@ class StepUpObserver:
                                    "ground_wheel_support", "both_wheels_under_on_ground",
                                    "practice_handoff", "practice_supported_handoff", "deck_clear_at_handoff",
                                    "physical_done_candidate", "early_termination", "success", "failed")}
+        if self.ground_sequence is not None:
+            for key in ("ground_fold_ready", "ground_hip_return", "ground_balance_started"):
+                self.events[key] = torch.zeros_like(mass, dtype=torch.bool)
         self.interval = {key: torch.zeros_like(mass) for key in ("impact", "recovery")}
         self.standing = {key: torch.zeros_like(mass) for key in ("height_error_m", "speed_error_m_s")}
         self.standing["support"] = torch.zeros_like(mass, dtype=torch.bool)
@@ -154,10 +168,12 @@ class StepUpObserver:
         for key in ("riser_touched", "struck", "base_touch", "leg_touch", "early_lift", "success", "finished",
                     "finish_event", "touch_seen", "dual_support_seen", "transitioning", "physical_done_seen",
                     "practice_placed", "practice_started", "upper_support_now", "front_touched",
-                    "knees_near_extended_stop", "wheel_below_rim"):
+                    "knees_near_extended_stop", "wheel_below_rim", "ground_folded", "ground_balancing",
+                    "ground_returned", "ground_wheels_under"):
             setattr(self, key, torch.zeros_like(mass, dtype=torch.bool))
         for key in ("entry_x", "rim_proximity", "knee_at_lift", "hip_at_tuck", "wheel_x_at_tuck",
-                    "tuck_peak", "last_knee", "tuck"):
+                    "tuck_peak", "last_knee", "tuck", "ground_knee_start", "ground_hip_at_fold",
+                    "ground_wheel_x_at_fold"):
             setattr(self, key, torch.zeros_like(mass[:, None].expand(-1, 2)))
         self.wheel_was_above_belly = torch.zeros_like(self.entry_x, dtype=torch.bool)
         self.previous_clear = torch.zeros_like(self.wheel_was_above_belly)
@@ -209,6 +225,30 @@ class StepUpObserver:
         self.events[name] |= first
         seen |= reached
         return first
+
+    def _ground_progress(self, state, active, first_practice, dual_support):
+        # knee is measured relative to the mechanical 40 degree lower bound.
+        tolerance = math.radians(self.ground_sequence["fold_tolerance_deg"])
+        knee = state.knee.clamp_min(0.)
+        self.ground_knee_start = torch.where(first_practice[:, None], knee, self.ground_knee_start)
+        fold = (1.-knee/self.ground_knee_start.clamp_min(tolerance)).clamp(0., 1.).amin(-1)
+        folded_now = active & ~self.ground_balancing & (knee <= tolerance).all(-1)
+        first_fold = self._record("ground_fold_ready", folded_now, self.ground_folded)
+        self.ground_hip_at_fold = torch.where(first_fold[:, None], state.hip, self.ground_hip_at_fold)
+        self.ground_wheel_x_at_fold = torch.where(first_fold[:, None], state.wheel_body_x, self.ground_wheel_x_at_fold)
+        hip_delta = self.ground_hip_at_fold-state.hip
+        rotation = (torch.atan2(hip_delta.sin(), hip_delta.cos())/math.radians(self.c["hip_return_deg"])).clamp(0., 1.)
+        travel = self.ground_wheel_x_at_fold.abs().clamp_min(self.c["wheel_under_chassis_m"])
+        toward_body = ((self.ground_wheel_x_at_fold.abs()-state.wheel_body_x.abs())/travel).clamp(0., 1.)
+        fold_quality = (1.-knee/(2.*tolerance)).clamp(0., 1.)
+        swing = (rotation*toward_body*fold_quality).amin(-1)
+        returning = folded_now & self.ground_folded & ~first_fold
+        self._record("ground_hip_return", returning & (swing > 0.), self.ground_returned)
+        at_body = (state.wheel_body_x.abs() <= self.c["wheel_under_chassis_m"]).all(-1)
+        self.ground_wheels_under |= returning & at_body & (swing > 0.)
+        self._record("ground_balance_started", active & self.ground_wheels_under & dual_support,
+                     self.ground_balancing)
+        return fold*active, swing*returning
 
     def observe(self, age, state):
         c, p, j = self.c, self.p, self.j
@@ -381,6 +421,16 @@ class StepUpObserver:
         placement = return_progress*(.45+.35*cleared_rim+.20*under_body)
         tuck_quality = torch.minimum(tuck_from_practice, self.tuck_peak)
         hip_score = (placement*turn*tuck_quality*limb_context).mean(-1)
+        if self.ground_sequence is not None:
+            ground_active = active & ground
+            ground_fold, ground_hip = self._ground_progress(
+                state, ground_active & ~self.ground_balancing, first_practice & ground, dual_support & ground)
+            knee_score = torch.where(ground, ground_fold, knee_score)
+            hip_score = torch.where(ground, ground_hip, hip_score)
+            support_score = torch.where(ground & ~self.ground_balancing, 0., support_score)
+            before_balance = ground_active & ~self.ground_balancing
+            self.posture_transition_weight = torch.where(ground_active, before_balance.float(), self.posture_transition_weight)
+            self.height_transition_weight = torch.where(ground_active, before_balance.float(), self.height_transition_weight)
 
         # Each objective pays for improvements independently, once per trial.
         progress = torch.stack((approach_score, body_score, lift_score, knee_score*manoeuvring,
@@ -440,6 +490,8 @@ class StepUpObserver:
                   & ((base_load+leg_load) <= c["settle_nonwheel_load_bodyweights"]*self.weight)
                   & (standing_height >= c["settle_min_height_m"])
                   & (vz.abs() <= c["settle_vertical_speed_m_s"]))
+        if self.ground_sequence is not None:
+            stable &= ~ground | self.ground_balancing
         self.support_time = torch.where(stable, self.support_time+self.dt, 0.)
         self.progress_m = torch.maximum(self.progress_m, torch.where(dual_support, top_depth.amin(-1), 0.))
         pitch = torch.atan2(state.gravity[:, 0], -state.gravity[:, 2])
@@ -448,7 +500,8 @@ class StepUpObserver:
         pitch_weight = 1.-self.posture_transition_weight
         recovery = self.support_fraction*(1.-pitch_weight*(1.-upright_score))
         recovery *= torch.exp(-.5*pitch_weight*(pitch_error+pitch_motion))
-        self.interval["recovery"] += torch.where(contact, recovery, 0.)*self.dt
+        recovery_contact = contact if self.ground_sequence is None else contact & (~ground | self.ground_balancing)
+        self.interval["recovery"] += torch.where(recovery_contact, recovery, 0.)*self.dt
 
     def finish(self, done, terminated):
         finished = done & self.lanes() & ~self.finished

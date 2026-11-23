@@ -12,7 +12,7 @@ from wheeled_tasks.wheelbipe_port.motion import motion_terms, observation_contra
 from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid, scenario_override
 from wheeled_tasks.wheelbipe_port.step_up import (
     FULL_ASCENT, GROUND_RECOVERY, HIP_RECOVERY, KNEE_RECOVERY, PROGRESS_TERMS, StepUpObserver, StepUpPhysics,
-    recovery_reset_pose,
+    ground_recovery_wheel_friction, recovery_reset_pose,
 )
 from wheeled_tasks.wheelbipe_port.training_profile import STEP_UP_PROFILE, profile_sha256, specification
 
@@ -215,7 +215,7 @@ class Trial:
             wheel_bottom=rows(bilateral(bottom)), wheel_extent_x=rows([.06,.06]),
             wheel_body_x=rows(bilateral(rel_x)),
             wheel_force=wheel_force, base_force=rows(base),
-            leg_force=rows(leg)[:, None, :], knee=rows([knee,knee]), hip=rows([hip,hip]),
+            leg_force=rows(leg)[:, None, :], knee=rows(bilateral(knee)), hip=rows(bilateral(hip)),
             velocity=torch.column_stack((velocity,torch.zeros((size,2)))),
             gravity=rows([0.,0.,-1.]), pitch_rate=torch.zeros(size))
         for _ in range(ticks):
@@ -409,7 +409,7 @@ def test_deck_practice_can_earn_credit_for_restoring_lost_wheel_clearance():
     assert t.best("wheel_lift") == pytest.approx(1.)
 
 
-@pytest.mark.parametrize("mode", [KNEE_RECOVERY, HIP_RECOVERY, GROUND_RECOVERY])
+@pytest.mark.parametrize("mode", [KNEE_RECOVERY, HIP_RECOVERY])
 def test_forward_hip_return_is_rewarded_while_the_folded_wheels_are_still_behind(mode):
     t = Trial()
     t.schedule.step_up_practice[t.lane] = mode
@@ -448,10 +448,10 @@ def test_unfolded_knee_cannot_earn_hip_return_and_floor_has_its_own_support_plan
     assert metrics["StepUp/deck_dual_support_env_count"] == 0.
     assert not t.reached("wheels_up") and not t.reached("hips_under")
     t.observe(**floor, knee=.80, hip=0., ticks=121)
-    assert t.finish()
+    assert not t.finish()
 
 
-def test_height_tracking_restores_as_a_loaded_wheel_moves_under_the_belly():
+def test_ground_height_tracking_waits_for_the_ordered_balance_phase():
     t = Trial()
     t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
     floor = dict(depth=-40.,wheel_x=-40.,bottom=0.,root_z=.26,fz=(100.,0.),vx=0.)
@@ -460,13 +460,13 @@ def test_height_tracking_restores_as_a_loaded_wheel_moves_under_the_belly():
     t.observe(**floor,rel_x=(-.11,-.25))
     assert not t.observer.touch_seen[t.lane]
     assert t.observer.transition_weight[t.lane] == 1.
-    assert 0. < t.observer.height_transition_weight[t.lane] < 1.
+    assert t.observer.height_transition_weight[t.lane] == 1.
     t.observe(**floor,rel_x=(0.,-.25))
     assert t.observer.touch_seen[t.lane] and not t.observer.dual_support_seen[t.lane]
-    assert t.observer.height_transition_weight[t.lane] == 0.
+    assert t.observer.height_transition_weight[t.lane] == 1.
 
 
-@pytest.mark.parametrize("mode", [KNEE_RECOVERY, HIP_RECOVERY, GROUND_RECOVERY])
+@pytest.mark.parametrize("mode", [KNEE_RECOVERY, HIP_RECOVERY])
 def test_pitch_only_returns_after_both_wheels_are_underneath_and_start_supporting(mode):
     t = Trial()
     t.schedule.step_up_practice[t.lane] = mode
@@ -490,6 +490,47 @@ def test_pitch_only_returns_after_both_wheels_are_underneath_and_start_supportin
     t.observe(**remapped,rel_x=0.,fz=110.)
     assert pitch_terms() == dict(level_pitch=1.,flat_orientation_y_v=1.,flat_orientation_y_exp=1.,
                                  level_roll=1.,ang_vel_xy=10.)
+
+
+def test_ground_recovery_requires_bilateral_fold_then_retained_hip_return_before_balance():
+    t = Trial()
+    t.schedule.step_up_practice[t.lane] = GROUND_RECOVERY
+    rear = dict(depth=-40., wheel_x=-40.3, bottom=.02, root_z=.181, rel_x=-.30, fz=0.)
+    floor = dict(depth=-40., wheel_x=-40., bottom=0., root_z=.305, rel_x=0., vx=0.)
+    rad = math.radians
+    t.observe(**rear, knee=rad(50), hip=.6)
+    t.observe(**rear, knee=(0., rad(50)), hip=.6)
+    assert t.best("knee_flex") == 0.
+    t.observe(**floor, knee=rad(10), hip=0.)
+    partial = t.best("knee_flex")
+    assert 0. < partial < 1. and t.best("hip_return") == 0.
+    assert t.best("deck_support") == 0. and t.observer.posture_transition_weight[t.lane] == 1.
+    terms = {"level_pitch": torch.ones_like(t.schedule.height),
+             "ang_vel_xy": torch.full_like(t.schedule.height, 10.)}
+    t.observer.adjust_posture_terms(terms, torch.full_like(t.schedule.height, 3.))
+    assert terms["level_pitch"][t.lane] == 0. and terms["ang_vel_xy"][t.lane] == 1.
+    t.observe(**rear, knee=rad(1), hip=.6)
+    assert t.observer.events["ground_fold_ready"][t.lane]
+    t.observe(**rear, knee=0., hip=.6)
+    assert t.best("knee_flex") == pytest.approx(1.)
+    t.observe(**floor, knee=(0., rad(10)), hip=0.)
+    assert t.best("hip_return") == 0. and not t.observer.ground_balancing[t.lane]
+    t.observe(**(floor | dict(fz=(100.,0.))), knee=0., hip=0.)
+    assert t.best("hip_return") > 0. and t.observer.posture_transition_weight[t.lane] == 1.
+    t.observe(**floor, knee=0., hip=0.)
+    assert t.observer.events["ground_balance_started"][t.lane]
+    assert t.observer.posture_transition_weight[t.lane] == t.observer.height_transition_weight[t.lane] == 0.
+    t.observe(**floor, knee=.5, hip=0., ticks=121)
+    assert t.finish()
+
+
+def test_ground_recovery_doubles_both_contact_coefficients_without_accumulating():
+    baseline = torch.tensor([[[.30, .31], [.45, .42]], [[.50, .40], [.40, .30]]])
+    ground = torch.tensor([True, False])
+    applied = ground_recovery_wheel_friction(baseline, ground, 2.)
+    assert torch.equal(applied[0], 2.*baseline[0])
+    assert torch.equal(applied[1], baseline[1])
+    assert torch.equal(ground_recovery_wheel_friction(baseline, ~ground, 2.)[0], baseline[0])
 
 
 def test_wheelbipe_native_ppo_excludes_passive_samples_from_actor_and_critic():
