@@ -140,7 +140,7 @@ class WheelbipeSession(ManagedSession):
         spec = dict(protocol=PROTOCOL, kind=KIND, name=name or root.name,
                     architecture=("Wheelbipe175->6 / RSL-PPO" if _option(arguments,"--training-profile") in (
                                   "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13",
-                                  "basic-motion-v17", "basic-motion-v18")
+                                  "basic-motion-v17", "basic-motion-v18", "basic-motion-v19")
                                   else "Wheelbipe35->6 / RSL-PPO"), source=str(source), script=str(script),
                     python=executable, supervisor_python=sys.executable,
                     training_args=arguments, updates=int(updates), num_envs=int(envs), seed=int(seed),

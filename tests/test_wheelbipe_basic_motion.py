@@ -6,8 +6,8 @@ import torch
 from wheeled_tasks.wheelbipe_port.basic_motion import BasicMotionObjectives, RPM_TO_RAD_S, yaw_servo
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule, quota_counts, reward_names
 from wheeled_tasks.wheelbipe_port.training_profile import (
-    BASIC_MOTION_HEIGHT_PROFILE, BASIC_MOTION_PROFILE, is_mixed_profile, phase_for_update, profile_sha256,
-    specification,
+    BASIC_MOTION_HEIGHT_PROFILE, BASIC_MOTION_LOW_STANCE_PROFILE, BASIC_MOTION_PROFILE, is_mixed_profile,
+    phase_for_update, profile_sha256, specification,
 )
 
 
@@ -19,6 +19,30 @@ def test_v18_changes_only_the_height_error_penalty():
     assert current == expected
     assert is_mixed_profile(BASIC_MOTION_HEIGHT_PROFILE)
     assert profile_sha256(BASIC_MOTION_HEIGHT_PROFILE) != profile_sha256(BASIC_MOTION_PROFILE)
+
+
+def test_v19_preserves_the_v17_course_and_scopes_the_extra_height_reward():
+    spec = specification(BASIC_MOTION_LOW_STANCE_PROFILE)
+    baseline = specification(BASIC_MOTION_PROFILE)
+    baseline["schema"] = "wheelbipe-basic-motion-v19"
+    baseline["low_stance_bonus"] = spec["low_stance_bonus"]
+    baseline["reward_overrides"]["low_stance_height_tracking"] = 1.5
+    assert spec == baseline
+    # The bonus adds no penalty when tracking is poor, and pays for keeping
+    # both commanded motion components while lowering.
+    objective = BasicMotionObjectives(TaskSchedule(96, "cpu", 214, spec), .02)
+    command = torch.tensor([.23, .23, .23, .23, .255, .28, .305, .23])
+    actual = torch.tensor([.23, .29, .23, .23, .255, .28, .305, .23])
+    ready = torch.tensor([True, True, True, True, True, True, True, False])
+    terms = {"motion_tracking": torch.tensor([1., 1., 0., 1., 1., 1., 1., 1.]),
+             "track_ang_vel_z": torch.tensor([1., 1., 1., 0., 1., 1., 1., 1.])}
+    objective.add_low_stance_reward(terms, ready, command, command, actual, 2000)
+    assert "low_stance_height_tracking" not in terms
+    objective.add_low_stance_reward(terms, ready, command, command, actual, 2750)
+    expected = torch.tensor([1., math.exp(-1), 0., 0., .5, 0., 0., 0.])
+    torch.testing.assert_close(terms["low_stance_height_tracking"], expected * .5, atol=1.e-6, rtol=0.)
+    objective.add_low_stance_reward(terms, ready, command, command, actual, 3500)
+    torch.testing.assert_close(terms["low_stance_height_tracking"], expected, atol=1.e-6, rtol=0.)
 
 
 def test_basic_motion_course_allocates_all_lanes_without_specialty_observers():

@@ -17,6 +17,8 @@
 
 `basic-motion-v18` 通过 `contracts/wheelbipe_basic_motion_v18.json` 继承整套平地课程，将高度误差的平方代价从 `-(10e_h)^2` 调整为 `-3(10e_h)^2`。`e_h` 以米计，表达式是时间缩放前的每秒奖励。10 cm 高度误差的该项代价由每秒 1 增至 3，接近指令时仍有原来的窄幅指数追踪项。用 `--training-profile basic-motion-v18` 启动该合同，从零训练。
 
+`basic-motion-v19` 恢复 V17 的全局高度权重，通过 `contracts/wheelbipe_basic_motion_v19.json` 增加低姿高度奖励。第 2,000 至 3,500 次更新逐步加到每秒最多 1.5，0.23 m 指令取全权重，到 0.28 m 线性减至零。高度跟踪的指数项以 0.06 m 为误差宽度，乘现有的水平速度和 yaw 跟踪核。在训练的基础动作已具备后，增加跟住指令同时降高的收益。使用 `--training-profile basic-motion-v19` 从零启动，TensorBoard `Episode/Reward/low_stance_height_tracking` 记录实际贡献。
+
 仿真解锁 CAD 云台 yaw 轴，pitch 保持固定。独立力矩伺服保持每次回合开始时云台连杆的世界航向，使用轮腿 RMCS V14 的航向和角速度 P 环参数，带实际 CAD 质量与反作用。该模型采用名义伺服参数。底盘 actor 仍使用五帧 35 维历史和六维动作，云台状态、世界位置、接触力只用于伺服、奖励和诊断。RMCS V14 的既有底盘 yaw 指令上限为约 100 rpm，120/180 rpm 是本课程仿真目标。
 
 轮腿控制台保留原进程的暂停与继续。正式训练用冻结源和以下参数注册；实际会话名、解释器和目录按运行主机指定。

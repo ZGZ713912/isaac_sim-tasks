@@ -554,8 +554,13 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             return terms
         age = self._mixed_interval_age
         if self.basic_objectives is not None:
-            terms = self.basic_objectives.reward_terms(terms, self.command, self.robot.data,
-                self.finish_init & (age >= self.cfg.port_mixed_spec["level"]["reset_grace_s"]))
+            data = self.robot.data
+            ready = self.finish_init & (age >= self.cfg.port_mixed_spec["level"]["reset_grace_s"])
+            terms = self.basic_objectives.reward_terms(terms, self.command, data, ready)
+            if self.basic_objectives.low_stance_bonus is not None:
+                measured_height = data.root_pos_w[:, 2] - self.terrain.env_origins[:, 2]
+                self.basic_objectives.add_low_stance_reward(terms, ready, self.height_cmd,
+                    self._get_height_reward_target_height(), measured_height, self._mixed_update)
             self._add_cornering_rewards(terms)
             return terms
         ref = self.task_schedule.reference(age)

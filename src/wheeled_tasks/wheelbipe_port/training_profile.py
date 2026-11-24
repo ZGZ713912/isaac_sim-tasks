@@ -10,7 +10,9 @@ from pathlib import Path
 PROFILE_PATH = Path(__file__).resolve().parents[3]/"contracts/wheelbipe_foundation_repair_v1.json"
 BASIC_MOTION_PROFILE = "basic-motion-v17"
 BASIC_MOTION_HEIGHT_PROFILE = "basic-motion-v18"
-BASIC_MOTION_PROFILES = (BASIC_MOTION_PROFILE, BASIC_MOTION_HEIGHT_PROFILE)
+BASIC_MOTION_LOW_STANCE_PROFILE = "basic-motion-v19"
+BASIC_MOTION_PROFILES = (BASIC_MOTION_PROFILE, BASIC_MOTION_HEIGHT_PROFILE, BASIC_MOTION_LOW_STANCE_PROFILE)
+_DERIVED_BASIC_MOTION_PROFILES = BASIC_MOTION_PROFILES[1:]
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
                  "foundation-jump-v1": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v1.json"),
@@ -27,7 +29,8 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v12": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v12.json"),
                  "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json"),
                  BASIC_MOTION_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v17.json"),
-                 BASIC_MOTION_HEIGHT_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v18.json")}
+                 BASIC_MOTION_HEIGHT_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v18.json"),
+                 BASIC_MOTION_LOW_STANCE_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v19.json")}
 SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13")
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
@@ -70,10 +73,10 @@ def solver_settings(spec, *, solver_type=None, position_iterations=None, velocit
 
 def specification(name="foundation-v1", course_updates=None):
     spec = json.loads(PROFILE_PATHS[name].read_text())
-    if name == BASIC_MOTION_HEIGHT_PROFILE:
-        base = specification(spec["extends"])
-        base["schema"] = spec["schema"]
-        base["reward_overrides"].update(spec["reward_overrides"])
+    if name in _DERIVED_BASIC_MOTION_PROFILES:
+        base = specification(spec.pop("extends"))
+        base["reward_overrides"].update(spec.pop("reward_overrides"))
+        base.update(spec)
         spec = base
     if course_updates is None:
         return spec
@@ -116,7 +119,7 @@ def specification(name="foundation-v1", course_updates=None):
 
 def profile_sha256(name="foundation-v1", course_updates=None):
     data = (PROFILE_PATHS[name].read_bytes()
-            if course_updates is None and name != BASIC_MOTION_HEIGHT_PROFILE else
+            if course_updates is None and name not in _DERIVED_BASIC_MOTION_PROFILES else
             json.dumps(specification(name,course_updates),sort_keys=True,separators=(",",":")).encode())
     return hashlib.sha256(data).hexdigest()
 

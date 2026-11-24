@@ -31,6 +31,14 @@ def validate_basic_motion(spec):
     weights = spec["basic_motion_reward_weights"]
     if set(weights) != set(REWARD_NAMES) or any(not math.isfinite(w) or w >= 0. for w in weights.values()):
         raise ValueError("Basic-motion roll and drift rewards require finite costs")
+    if "low_stance_bonus" in spec:
+        low = spec["low_stance_bonus"]
+        weight = spec["reward_overrides"]["low_stance_height_tracking"]
+        if (not 0 <= low["start_update"] < low["full_update"] < spec["total_updates"]
+                or not 0. < low["full_height_m"] < low["cutoff_height_m"] < math.inf
+                or not 0. < low["error_width_m"] < math.inf
+                or not 0. < weight < math.inf):
+            raise ValueError("Low-stance tracking requires a finite bonus, valid height range and update ramp")
 
 
 def sample_commands(schedule, age, phase):
@@ -132,6 +140,7 @@ class BasicMotionObjectives:
     def __init__(self, schedule, dt):
         self.schedule = schedule
         self.cfg = schedule.basic
+        self.low_stance_bonus = schedule.spec.get("low_stance_bonus")
         self.level = schedule.spec["level"]
         self.hold_steps = math.ceil(self.cfg["hold_grace_s"]/dt)
         self.position_ticks = torch.zeros_like(schedule.role)
@@ -176,6 +185,20 @@ class BasicMotionObjectives:
         terms["track_ang_vel_z_square"] = torch.where(spin, (1.+yaw_error.square()).sqrt()-1.,
                                                        terms["track_ang_vel_z_square"])
         return terms
+
+    def add_low_stance_reward(self, terms, ready, command_height, target_height, measured_height, completed_updates):
+        cfg = self.low_stance_bonus
+        if completed_updates <= cfg["start_update"]:
+            return
+        ramp = min(1., (completed_updates - cfg["start_update"]) / (cfg["full_update"] - cfg["start_update"]))
+        cutoff = cfg["cutoff_height_m"]
+        low_command = ((cutoff - command_height) / (cutoff - cfg["full_height_m"])).clamp(0., 1.)
+        height_score = torch.exp(-((measured_height - target_height) / cfg["error_width_m"]).square())
+        # The positive term gives more credit for lowering while keeping the
+        # requested linear and angular motion, including zero speed in stance.
+        terms["low_stance_height_tracking"] = (
+            ready * ramp * low_command * height_score * terms["motion_tracking"] * terms["track_ang_vel_z"]
+        )
 
     def ringing_reward_scope(self, command, ring):
         scope = self.schedule.mask("stand") | self.schedule.mask("forward") | self.schedule.mask("reverse")

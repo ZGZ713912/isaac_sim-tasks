@@ -1,0 +1,14 @@
+{
+  "schema": "wheelbipe-basic-motion-v19",
+  "extends": "basic-motion-v17",
+  "reward_overrides": {
+    "low_stance_height_tracking": 1.5
+  },
+  "low_stance_bonus": {
+    "start_update": 2000,
+    "full_update": 3500,
+    "full_height_m": 0.23,
+    "cutoff_height_m": 0.28,
+    "error_width_m": 0.06
+  }
+}
