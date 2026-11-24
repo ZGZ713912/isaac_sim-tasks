@@ -10,12 +10,18 @@ from wheeled_tasks.wheelbipe_port.training_profile import BASIC_MOTION_PROFILE, 
 
 def test_basic_motion_course_allocates_all_lanes_without_specialty_observers():
     spec = specification(BASIC_MOTION_PROFILE)
+    expected_tasks = ("stand", "forward", "reverse", "height", "turn", "dash", "spin")
+    excluded_tasks = {"jump", "airborne", "slope", "step_down", "bump"}
+    assert tuple(spec["tasks"]) == expected_tasks
+    assert tuple(spec["task_fractions"]) == expected_tasks
+    assert not excluded_tasks.intersection(spec)
     counts = quota_counts(4096, spec)
     assert counts == dict(stand=901, forward=696, reverse=696, height=655, turn=492, dash=164, spin=492)
     assert spec["total_updates"] == 10000
-    assert not {"jump", "airborne", "slope", "balls", "platform", "step_down", "bump"}.intersection(spec)
     schedule = TaskSchedule(128, "cpu", 214, spec)
     assert schedule.terrain is None and not schedule.has_platform
+    assert schedule.tasks == expected_tasks
+    assert not excluded_tasks.intersection(schedule.tasks)
     assert len(reward_names(spec)) == 10
 
 
@@ -39,6 +45,27 @@ def test_spin_commands_have_both_directions_and_low_stance_high_rate():
         again = lanes.update_commands(age, phase)
         for actual, expected in zip(again, before, strict=True):
             torch.testing.assert_close(actual, expected)
+
+
+def test_height_reward_scales_and_bilateral_metrics():
+    spec = specification(BASIC_MOTION_PROFILE)
+    weights = spec["reward_overrides"]
+    parameters = spec["parameter_overrides"]
+    assert weights["track_height_exp_soft"] == weights["track_height_exp_tight"] == 1.
+    assert weights["track_height_square"] == -.25
+    assert parameters["height_soft_sigma"] > parameters["height_tight_sigma"] > 0.
+    count = 128
+    lanes = TaskSchedule(count, "cpu", 214, spec)
+    objective = BasicMotionObjectives(lanes, .02)
+    zero = torch.zeros(count)
+    data = SimpleNamespace(root_pos_w=torch.tensor([0., 0., .31]).expand(count, -1),
+        root_lin_vel_b=torch.zeros(count, 3), root_ang_vel_w=torch.zeros(count, 3),
+        projected_gravity_b=torch.tensor([0., 0., -1.]).expand(count, -1))
+    logs = objective.statistics(data, lanes.commands, zero+.35, zero, zero == 0,
+        zero, zero, zero, torch.tensor([.22, .24]).expand(count, -1))
+    torch.testing.assert_close(logs["BasicMotion/height/height_signed_error_m"], torch.tensor(-.04))
+    torch.testing.assert_close(logs["BasicMotion/height/height_mae_m"], torch.tensor(.04))
+    torch.testing.assert_close(logs["BasicMotion/height/left_right_reach_difference_m"], torch.tensor(.02))
 
 
 def test_arcs_keep_all_four_directions_and_straight_scope_pays_only_settled_lanes():

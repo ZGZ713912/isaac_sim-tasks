@@ -568,11 +568,12 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 joint_vel=self.robot.data.joint_vel[lane].cpu().tolist(),
                 previous_motor_effort_Nm=self.motor_effort[lane].cpu().tolist())
         self.port_constraint_gap_peak = torch.maximum(self.port_constraint_gap_peak,peak)
+        return peak
 
     def _get_observations(self):
         observations = super()._get_observations()
         if self._port_ready:
-            self._measure_constraint_peak()
+            gap_sample_peak = self._measure_constraint_peak()
             logs = self.extras.setdefault("log",{})
             if self.leg_transmission is not None:
                 leg_ids = [self.motor_ids[i] for i in (0,1,3,4)]
@@ -600,7 +601,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 "Port/leg_target_projected_fraction":(projection>1.e-10).float().mean(),
                 "Port/leg_target_projection_reward_per_policy_step":
                     -self.cfg.port_leg_target_projection_penalty*self.step_dt*projection.mean(),
-                "Port/constraint_gap_policy_sample_max_m":self.constraint_gaps().max(),
+                "Port/constraint_gap_policy_sample_max_m":gap_sample_peak,
                 "Port/constraint_gap_policy_sample_running_max_m":self.port_constraint_gap_peak.clone(),
                 "Port/joint_speed_policy_sample_running_max_mixed_units":self.port_joint_speed_peak.clone(),
                 "Port/rotary_speed_policy_sample_running_max_rad_s":self.port_rotary_speed_peak.clone(),

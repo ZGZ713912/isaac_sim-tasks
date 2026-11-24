@@ -217,12 +217,14 @@
     "track_lin_vel_xy_square": -1,
     "stand_still_lin_vel": -1,
     "track_height_exp_tight": 1,
-    "track_height_square": -1
+    "track_height_exp_soft": 1,
+    "track_height_square": -0.25
   },
   "parameter_overrides": {
     "lin_vel_xy_sigma": 0.5,
     "lin_vel_xy_square_sigma": 0.25,
     "height_tight_sigma": 0.001,
+    "height_soft_sigma": 0.01,
     "height_square_sigma": 10,
     "stand_still_deadzone_threshold": 1e-06
   },

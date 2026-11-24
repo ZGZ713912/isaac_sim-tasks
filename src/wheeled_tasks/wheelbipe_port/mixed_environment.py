@@ -40,6 +40,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         else:
             from .basic_motion import BasicMotionObjectives
             self.basic_objectives = BasicMotionObjectives(self.task_schedule, self.step_dt)
+            self._basic_leg_reach = mass.new_zeros((self.num_envs, 2))
             self._gimbal_world_body_id = self.robot.cad_body_names.index("M_link1")
             self._gimbal_world_joint_id = self.robot.cad_joint_names.index("M_joint1")
             self._gimbal_world_heading = torch.zeros_like(mass)
@@ -501,7 +502,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self._observe_jump()
         terminate, timeout = super()._get_dones()
         if self.basic_objectives is not None:
-            if self.cornering is not None and self._mixed_enabled():
+            if self._mixed_enabled():
                 self._observe_flat_corner()
             return terminate, timeout
         if self._mixed_enabled():
@@ -532,8 +533,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             orientation, self._mixed_wheel_offset.expand(self.num_envs, -1, -1))
         wheel_body = quat_apply_inverse(data.root_quat_w[:, None].expand(-1, 2, -1),
             centers-data.root_pos_w[:, None])
-        self.cornering.observe_pose(data.projected_gravity_b, -wheel_body[..., 2], self.command, self.height_cmd,
-            data.root_lin_vel_b[:, 0], data.root_ang_vel_w[:, 2])
+        self._basic_leg_reach = -wheel_body[..., 2]
+        if self.cornering is not None:
+            self.cornering.observe_pose(data.projected_gravity_b, self._basic_leg_reach, self.command, self.height_cmd,
+                data.root_lin_vel_b[:, 0], data.root_ang_vel_w[:, 2])
 
     def _postprocess_reward_terms(self, terms):
         terms = super()._postprocess_reward_terms(terms)
@@ -647,7 +650,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 logs.update(self.basic_objectives.statistics(data, self.command, self.height_cmd,
                     self.terrain.env_origins[:, 2], valid, self.gimbal_world_yaw_error,
                     data.body_ang_vel_w[:, self._gimbal_world_body_id, 2],
-                    data.joint_vel[:, self._gimbal_world_joint_id]))
+                    data.joint_vel[:, self._gimbal_world_joint_id], self._basic_leg_reach))
                 return rewards
             for name in ("air_alignment", "air_tuck", "air_extension"):
                 logs["Mixed/reward/jump_"+name+"_mean_per_step"] = getattr(

@@ -183,17 +183,21 @@ class BasicMotionObjectives:
                                  & (ring.command_ticks > ring.command_grace))
         return self.ringing_scope
 
-    def statistics(self, data, command, height, ground, valid, gimbal_error, gimbal_rate, gimbal_relative_rate):
+    def statistics(self, data, command, height, ground, valid, gimbal_error, gimbal_rate,
+                   gimbal_relative_rate, leg_reach):
         spin = self.schedule.mask("spin")
         requested_yaw = command[:, 2]
         actual_yaw = data.root_ang_vel_w[:, 2]
         roll = torch.rad2deg(torch.atan2(data.projected_gravity_b[:, 1], -data.projected_gravity_b[:, 2]))
+        height_error = data.root_pos_w[:, 2]-ground-height
+        reach_difference = (leg_reach[:, 0]-leg_reach[:, 1]).abs()
         values = torch.stack((valid.float(), (data.root_lin_vel_b[:, 0]-command[:, 0]).abs(),
-            (data.root_pos_w[:, 2]-ground-height).abs(), roll.abs(), self.drift,
+            height_error, height_error.abs(), reach_difference, roll.abs(), self.drift,
             (requested_yaw-actual_yaw).abs()/RPM_TO_RAD_S, requested_yaw.abs()/RPM_TO_RAD_S,
             actual_yaw*requested_yaw.sign()/RPM_TO_RAD_S, torch.rad2deg(gimbal_error.abs()), gimbal_rate.abs(),
             gimbal_relative_rate.abs(), self.ringing_scope.float()), dim=-1)
-        names = ("vx_mae_m_s", "height_mae_m", "roll_abs_mean_deg", "drift_mean_m", "yaw_mae_rpm",
+        names = ("vx_mae_m_s", "height_signed_error_m", "height_mae_m", "left_right_reach_difference_m",
+                 "roll_abs_mean_deg", "drift_mean_m", "yaw_mae_rpm",
                  "command_abs_mean_rpm", "actual_along_command_mean_rpm", "gimbal_world_yaw_error_abs_mean_deg",
                  "gimbal_world_yaw_rate_abs_mean_rad_s", "gimbal_joint_yaw_rate_abs_mean_rad_s",
                  "ringing_reward_policy_fraction")

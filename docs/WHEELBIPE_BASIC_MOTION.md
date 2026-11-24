@@ -11,19 +11,23 @@
 | 加速、制动 | 4% | 双向高速交替回零 |
 | 原地自旋 | 12% | 两个方向。100 rpm 覆盖全高度、120 rpm 使用 ≤0.30 m、180 rpm 使用 ≤0.26 m。另外包含一组自旋中变高 |
 
-100、120、180 rpm 的指令上限分别从第 2,400、4,000、6,000 次更新生效。自旋指令以 8 rad/s² 渐进，变高指令以 0.20 m/s 限速。固定车体高度与对应的最大指令以 `contracts/wheelbipe_basic_motion_v17.json` 为准。跳跃、台阶、斜坡、小球和倒地自起由其他训练课程负责。
+100、120、180 rpm 的指令上限分别从第 2,400、4,000、6,000 次更新生效。自旋指令以 8 rad/s² 渐进，变高指令以 0.20 m/s 限速。固定车体高度与对应的最大指令以 `contracts/wheelbipe_basic_motion_v17.json` 为准。
+
+V17 训练任务严格限于表中的七项平地基础运动。平地跳跃、airborne、斜坡、下台阶和凸条均不属于本课程：不分配环境、不生成对应场景、不发出相关任务请求，也不计算这些任务的训练目标或奖励。其他训练 profile 的共享引擎仍可保留各自的跳跃和地形实现；这不表示它们会进入 V17 课程。
 
 稳态站立和直行使用 V14 车身振铃与既有腿轮带通及轮目标饱和代价。高度或速度指令改变后先经过命令稳定时间，弧线、专门的变高、自旋和制动保持振铃测量。CAPS 继续在 PPO 损失中约束轮速目标换算为同一前进方向后的平均值，采样由修正版的跟踪门控决定。静止和原地自旋使用世界系 XY 位置漂移代价，零偏航指令时约束航向漂移。平地 roll 目标为 0°，弧线按可达的内倾参考计算 roll 和左右腿长度目标。
 
 仿真解锁 CAD 云台 yaw 轴，pitch 保持固定。独立力矩伺服保持每次回合开始时云台连杆的世界航向，使用轮腿 RMCS V14 的航向和角速度 P 环参数，带实际 CAD 质量与反作用。该模型采用名义伺服参数。底盘 actor 仍使用五帧 35 维历史和六维动作，云台状态、世界位置、接触力只用于伺服、奖励和诊断。RMCS V14 的既有底盘 yaw 指令上限为约 100 rpm，120/180 rpm 是本课程仿真目标。
 
-轮腿控制台保留原进程的暂停与继续。正式训练用冻结源和以下参数注册；实际会话名、解释器和目录按运行主机指定。
+高度跟踪保留严格指数项，并加入宽指数项（权重各 +1；平方误差的指数分母分别为 0.001 和 0.01 m²）。平方误差项的权重从 −1 调为 −0.25。`BasicMotion/<任务>/height_signed_error_m` 和 `height_mae_m` 对比车身离地高度与高度指令；`left_right_reach_difference_m` 记录左右轮心沿车体 −z 方向的伸出差绝对值，不是关节角误差，也不参与奖励。尤其关注变高组；弧线原有的内倾和差动伸腿目标不变。
+
+轮腿控制台保留原进程的暂停与继续。正式训练用冻结源和以下参数注册；实际会话名、解释器和目录按运行主机指定。性能验证使用相同配置的完整 PPO 更新（含 24 步采样和优化），不能用只采样的预检代替。
 
 ```bash
 trainctl wheelbipe init SESSION --source FROZEN_SOURCE --python ISAAC_PYTHON \
   --name V17-basic-motion -- --training-profile basic-motion-v17 --physics-hz 400 \
   --policy-hz 50 --solver-type tgs --solver-position-iterations 12 --solver-velocity-iterations 6 \
-  --num-envs 4096 --iterations 10000 --save-interval 500 --seed 214 --device cuda:0
+  --num-envs 2048 --iterations 10000 --save-interval 500 --seed 214 --device cuda:0
 trainctl wheelbipe start SESSION
 ```
 
