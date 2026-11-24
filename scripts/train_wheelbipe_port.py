@@ -32,7 +32,7 @@ def sha(path):
 
 def main():
     from wheeled_tasks.wheelbipe_port.training_profile import (
-        BASIC_MOTION_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS, apply_simulation_clock,
+        BASIC_MOTION_PROFILES, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS, apply_simulation_clock,
         is_mixed_profile, physics_frequency, solver_settings, specification,
     )
 
@@ -99,7 +99,7 @@ def main():
     parser.add_argument("--motion-update-offset",type=int,default=0,
         help="Retain the old motion course while the new jump course starts at update zero")
     args = parser.parse_args()
-    basic_motion = args.training_profile == BASIC_MOTION_PROFILE
+    basic_motion = args.training_profile in BASIC_MOTION_PROFILES
     mixed_profile = is_mixed_profile(args.training_profile)
     from wheeled_tasks.wheelbipe_port.training_contract import (
         constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,CONSTRAINT_DIAGNOSTIC_SCOPE,

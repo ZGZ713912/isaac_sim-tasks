@@ -5,7 +5,20 @@ import torch
 
 from wheeled_tasks.wheelbipe_port.basic_motion import BasicMotionObjectives, RPM_TO_RAD_S, yaw_servo
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule, quota_counts, reward_names
-from wheeled_tasks.wheelbipe_port.training_profile import BASIC_MOTION_PROFILE, phase_for_update, specification
+from wheeled_tasks.wheelbipe_port.training_profile import (
+    BASIC_MOTION_HEIGHT_PROFILE, BASIC_MOTION_PROFILE, is_mixed_profile, phase_for_update, profile_sha256,
+    specification,
+)
+
+
+def test_v18_changes_only_the_height_error_penalty():
+    current = specification(BASIC_MOTION_HEIGHT_PROFILE)
+    expected = specification(BASIC_MOTION_PROFILE)
+    expected["schema"] = "wheelbipe-basic-motion-v18"
+    expected["reward_overrides"]["track_height_square"] = -3.
+    assert current == expected
+    assert is_mixed_profile(BASIC_MOTION_HEIGHT_PROFILE)
+    assert profile_sha256(BASIC_MOTION_HEIGHT_PROFILE) != profile_sha256(BASIC_MOTION_PROFILE)
 
 
 def test_basic_motion_course_allocates_all_lanes_without_specialty_observers():

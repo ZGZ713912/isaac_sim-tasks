@@ -9,6 +9,8 @@ from pathlib import Path
 
 PROFILE_PATH = Path(__file__).resolve().parents[3]/"contracts/wheelbipe_foundation_repair_v1.json"
 BASIC_MOTION_PROFILE = "basic-motion-v17"
+BASIC_MOTION_HEIGHT_PROFILE = "basic-motion-v18"
+BASIC_MOTION_PROFILES = (BASIC_MOTION_PROFILE, BASIC_MOTION_HEIGHT_PROFILE)
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
                  "foundation-jump-v1": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v1.json"),
@@ -24,14 +26,15 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v11": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v11.json"),
                  "foundation-jump-v12": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v12.json"),
                  "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json"),
-                 BASIC_MOTION_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v17.json")}
+                 BASIC_MOTION_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v17.json"),
+                 BASIC_MOTION_HEIGHT_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v18.json")}
 SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13")
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
 
 
 def is_mixed_profile(name):
-    return name.startswith("foundation-jump-") or name == BASIC_MOTION_PROFILE
+    return name.startswith("foundation-jump-") or name in BASIC_MOTION_PROFILES
 
 
 def physics_frequency(spec, requested=None):
@@ -67,6 +70,11 @@ def solver_settings(spec, *, solver_type=None, position_iterations=None, velocit
 
 def specification(name="foundation-v1", course_updates=None):
     spec = json.loads(PROFILE_PATHS[name].read_text())
+    if name == BASIC_MOTION_HEIGHT_PROFILE:
+        base = specification(spec["extends"])
+        base["schema"] = spec["schema"]
+        base["reward_overrides"].update(spec["reward_overrides"])
+        spec = base
     if course_updates is None:
         return spec
     if name not in SCALABLE or type(course_updates) is not int or course_updates <= 0:
@@ -107,7 +115,8 @@ def specification(name="foundation-v1", course_updates=None):
 
 
 def profile_sha256(name="foundation-v1", course_updates=None):
-    data = (PROFILE_PATHS[name].read_bytes() if course_updates is None else
+    data = (PROFILE_PATHS[name].read_bytes()
+            if course_updates is None and name != BASIC_MOTION_HEIGHT_PROFILE else
             json.dumps(specification(name,course_updates),sort_keys=True,separators=(",",":")).encode())
     return hashlib.sha256(data).hexdigest()
 
@@ -180,7 +189,7 @@ def configure_profile(cfg, name, *, course_updates=None):
     if "real2sim" in spec:
         from .real2sim import load
         cfg.port_real2sim = load(spec["real2sim"])
-    if name in ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", BASIC_MOTION_PROFILE):
+    if name in ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", *BASIC_MOTION_PROFILES):
         from .real2sim import V11_SCHEMA
         calibration = cfg.port_real2sim or {}
         if (calibration.get("schema") != V11_SCHEMA
@@ -212,7 +221,7 @@ def configure_profile(cfg, name, *, course_updates=None):
     # yaw sampling is narrow. Train explicit yaw commands in every new phase.
     cfg.commands.heading_command = False
     cfg.commands.rel_heading_envs = 0.
-    if name == BASIC_MOTION_PROFILE:
+    if name in BASIC_MOTION_PROFILES:
         cfg.commands.special_modes = {}
     else:
         for mode_name, mode in cfg.commands.special_modes.items():

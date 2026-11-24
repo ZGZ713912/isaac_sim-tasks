@@ -1,0 +1,7 @@
+{
+  "schema": "wheelbipe-basic-motion-v18",
+  "extends": "basic-motion-v17",
+  "reward_overrides": {
+    "track_height_square": -3.0
+  }
+}
