@@ -162,6 +162,8 @@ class ActionSmoothnessRunner(OnPolicyRunner):
         recovery = "recovery" in self.smoothness_settings
         tasks = RECOVERY_TASKS if recovery else FLAT_TRANSLATION_TASKS
         flat_lanes = torch.stack([schedule.mask(task) for task in tasks]).any(0)
+        if schedule.low_stance is not None:
+            flat_lanes |= schedule.low_stance.lanes
         wheel_forward_sign = None
         if recovery:
             gate = GroundedRecoveryGate(self.smoothness_settings, flat_lanes, schedule.mask("height"), self.plant.step_dt)

@@ -428,6 +428,8 @@ def main():
             if getattr(env, "cornering", None) is not None:
                 receipt["cornering_metrics"] = {tag:float(value)
                     for tag,value in env.cornering.take_metrics().items()}
+            if getattr(env, "low_stance_objectives", None) is not None:
+                receipt["low_stance_metrics"] = env.low_stance_objectives.take_metrics()
             if getattr(env, "terrain_objectives", None) is not None:
                 receipt["ball_field"] = (env.ball_field.diagnostics(env.terrain.env_origins)
                     if env.ball_field is not None else dict(count=0, simulated_bodies=0))
@@ -502,6 +504,9 @@ def main():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.cornering is not None:
                         for tag, value in env.cornering.take_metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.low_stance_objectives is not None:
+                        for tag, value in env.low_stance_objectives.take_metrics().items():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.terrain_objectives is not None:
                         for tag,value in env.terrain_objectives.metrics().items():

@@ -11,7 +11,9 @@ PROFILE_PATH = Path(__file__).resolve().parents[3]/"contracts/wheelbipe_foundati
 BASIC_MOTION_PROFILE = "basic-motion-v17"
 BASIC_MOTION_HEIGHT_PROFILE = "basic-motion-v18"
 BASIC_MOTION_LOW_STANCE_PROFILE = "basic-motion-v19"
-BASIC_MOTION_PROFILES = (BASIC_MOTION_PROFILE, BASIC_MOTION_HEIGHT_PROFILE, BASIC_MOTION_LOW_STANCE_PROFILE)
+BASIC_MOTION_LOW_STANCE_COURSE_PROFILE = "basic-motion-v20"
+BASIC_MOTION_PROFILES = (BASIC_MOTION_PROFILE, BASIC_MOTION_HEIGHT_PROFILE,
+                         BASIC_MOTION_LOW_STANCE_PROFILE, BASIC_MOTION_LOW_STANCE_COURSE_PROFILE)
 _DERIVED_BASIC_MOTION_PROFILES = BASIC_MOTION_PROFILES[1:]
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
@@ -30,7 +32,8 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json"),
                  BASIC_MOTION_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v17.json"),
                  BASIC_MOTION_HEIGHT_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v18.json"),
-                 BASIC_MOTION_LOW_STANCE_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v19.json")}
+                 BASIC_MOTION_LOW_STANCE_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v19.json"),
+                 BASIC_MOTION_LOW_STANCE_COURSE_PROFILE: PROFILE_PATH.with_name("wheelbipe_basic_motion_v20.json")}
 SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13")
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
@@ -242,6 +245,7 @@ def configure_profile(cfg, name, *, course_updates=None):
         cfg.rewards.update(spec.get("oscillation", {}).get("reward_weights", {}))
         cfg.rewards.update(spec.get("cornering", {}).get("reward_weights", {}))
         cfg.rewards.update(spec.get("basic_motion_reward_weights", {}))
+        cfg.rewards.update(spec.get("low_stance_course", {}).get("reward_weights", {}))
         cfg.rewards.update(spec.get("body_ringing", {}).get("reward_weights", {}))
         if "motion" in spec:
             from .motion import observation_contract

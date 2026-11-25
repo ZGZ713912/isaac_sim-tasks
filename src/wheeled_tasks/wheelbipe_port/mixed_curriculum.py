@@ -12,6 +12,7 @@ import math
 import torch
 
 from .basic_motion import BASIC_MOTION_TASKS, REWARD_NAMES as BASIC_REWARD_NAMES
+from .low_stance import LOW_STANCE_TASK, LowStanceCourse
 
 TASKS = ("stand", "forward", "reverse", "height", "turn", "dash", "spin", "jump", "airborne")
 PLATFORM_TASKS = TASKS + ("platform",)
@@ -20,6 +21,7 @@ TERRAIN_BASE_TASKS = TASKS + ("slope", "step_down", "bump")
 TERRAIN_WITHOUT_PLATFORM_TASKS = TERRAIN_BASE_TASKS + ("balls",)
 REWARD_NAMES = ("jump_height", "jump_push_velocity", "jump_air_placement", "jump_impact", "jump_events")
 PLATFORM_REWARD_NAMES = ("platform_clearance", "platform_events", "platform_impact")
+BASIC_TASK_LISTS = (BASIC_MOTION_TASKS, BASIC_MOTION_TASKS + (LOW_STANCE_TASK,))
 # Platform episode modes: locked lanes run a flat moving jump far from their box.
 FLAT, OVER, DRIVE_OFF = 0, 1, 2
 
@@ -28,7 +30,7 @@ def tasks_for(spec):
     """Contracts without an explicit list keep the historical nine-task order."""
     names = tuple(spec.get("tasks", TASKS))
     if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS, TERRAIN_BASE_TASKS,
-                     BASIC_MOTION_TASKS):
+                     *BASIC_TASK_LISTS):
         raise ValueError("Unsupported mixed task list")
     return names
 
@@ -37,8 +39,9 @@ def reward_names(spec):
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
     cornering = tuple(spec.get("cornering", {}).get("reward_weights", {}))
     common = tuple(spec.get("motion_reward_weights", {}))+oscillation+cornering
-    if tasks_for(spec) == BASIC_MOTION_TASKS:
-        return BASIC_REWARD_NAMES+common
+    if tasks_for(spec) in BASIC_TASK_LISTS:
+        low_stance = tuple(spec.get("low_stance_course", {}).get("reward_weights", {}))
+        return BASIC_REWARD_NAMES+common+low_stance
     sequence = ("jump_release_energy", "jump_clearance") if spec["jump"].get("reward_version", 1) >= 5 else ()
     return (REWARD_NAMES+sequence+(PLATFORM_REWARD_NAMES if "platform" in tasks_for(spec) else ())
         +tuple(spec.get("terrain_reward_weights", {}))+common)
@@ -83,7 +86,7 @@ def validate(spec):
         raise ValueError("Every mixed task requires a positive finite quota")
     if abs(sum(fractions.values())-1.) > 1e-9:
         raise ValueError("Mixed task quotas must sum to one")
-    if tasks == BASIC_MOTION_TASKS:
+    if tasks in BASIC_TASK_LISTS:
         from .basic_motion import validate_basic_motion
         validate_basic_motion(spec)
     else:
@@ -211,6 +214,7 @@ class TaskSchedule:
         self.height = torch.full((count,), (self.basic or spec["jump"])["standing_height_m"], device=device)
         self.next_sample = torch.zeros(count, device=device)
         self.wave_phase = torch.zeros_like(self.height)
+        self.low_stance = None
         if self.basic is None:
             self.delay = torch.zeros_like(self.height)
             self.apex = torch.zeros_like(self.height)
@@ -226,6 +230,8 @@ class TaskSchedule:
             tiers = self.basic["spin_tiers"]
             self.spin_rpm = self.height.new_tensor([tier["rpm"] for tier in tiers])
             self.spin_height_max = self.height.new_tensor([tier["height_max_m"] for tier in tiers])
+            if "low_stance_course" in spec:
+                self.low_stance = LowStanceCourse(self, spec["low_stance_course"])
         self.update = 0
         self.has_platform = "platform" in self.tasks
         if self.has_platform:
@@ -297,6 +303,8 @@ class TaskSchedule:
             self.last_command_age[ids] = 0.
             self.applied_spin[ids] = 0.
             self.applied_height[ids] = self.basic["standing_height_m"]
+            if self.low_stance is not None:
+                self.low_stance.reset(ids, update, self.applied_height)
             return
         j = self.spec["jump"]
         progress = min(max(update/j["difficulty_full_update"], 0.), 1.)

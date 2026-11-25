@@ -4,9 +4,11 @@ from types import SimpleNamespace
 import torch
 
 from wheeled_tasks.wheelbipe_port.basic_motion import BasicMotionObjectives, RPM_TO_RAD_S, yaw_servo
+from wheeled_tasks.wheelbipe_port.low_stance import FORWARD, HOLD, LOWER, REVERSE, LowStanceObjectives
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule, quota_counts, reward_names
 from wheeled_tasks.wheelbipe_port.training_profile import (
-    BASIC_MOTION_HEIGHT_PROFILE, BASIC_MOTION_LOW_STANCE_PROFILE, BASIC_MOTION_PROFILE, is_mixed_profile,
+    BASIC_MOTION_HEIGHT_PROFILE, BASIC_MOTION_LOW_STANCE_COURSE_PROFILE, BASIC_MOTION_LOW_STANCE_PROFILE,
+    BASIC_MOTION_PROFILE, is_mixed_profile,
     phase_for_update, profile_sha256, specification,
 )
 
@@ -54,6 +56,72 @@ def test_basic_motion_course_allocates_all_lanes_without_specialty_observers():
     schedule = TaskSchedule(128, "cpu", 214, spec)
     assert schedule.terrain is None and not schedule.has_platform
     assert len(reward_names(spec)) == 10
+
+
+def test_v20_low_stance_progresses_from_stationary_depth_to_both_directions():
+    spec = specification(BASIC_MOTION_LOW_STANCE_COURSE_PROFILE)
+    baseline = specification(BASIC_MOTION_PROFILE)
+    assert quota_counts(4096, spec)["low_stance"] == 983
+    for field in ("motion", "real2sim", "control", "caps", "phases", "world_yaw", "reward_overrides"):
+        assert spec[field] == baseline[field]
+    assert "low_stance_bonus" not in spec
+    for update, depths in ((0, [.28]), (1200, [.26, .28]), (2400, [.23, .26, .28]), (3600, [.23, .26, .28])):
+        lanes = TaskSchedule(512, "cpu", 214, spec)
+        course = lanes.low_stance
+        ids = course.ids
+        lanes.reset(ids, update)
+        torch.testing.assert_close(course.goal_height[ids].unique(), torch.tensor(depths))
+        initial_height = lanes.applied_height.clone()
+        lower = course.lanes & (course.mode == LOWER)
+        hold = course.lanes & (course.mode == HOLD)
+        torch.testing.assert_close(initial_height[lower], torch.full_like(initial_height[lower], .305))
+        torch.testing.assert_close(initial_height[hold], course.goal_height[hold])
+        phase = dict(phase_for_update(update, spec), completed_update=update)
+        for tick in range(176):
+            command, height = lanes.update_commands(torch.full_like(lanes.height, tick*.02), phase)
+            if tick == 0:
+                torch.testing.assert_close(height[ids], initial_height[ids])
+                assert not command[ids].any()
+            if tick == 55:
+                assert torch.all(height[lower] > .28)
+                assert not command[ids].any()
+        torch.testing.assert_close(height[ids], course.goal_height[ids])
+        if update < 3600:
+            assert not command[ids].any()
+            assert height[~course.lanes & ~lanes.mask("stand")].min() >= .28-1.e-6
+        else:
+            for mode, direction in ((FORWARD, 1.), (REVERSE, -1.)):
+                moving = course.lanes & (course.mode == mode)
+                torch.testing.assert_close((direction*command[moving, 0]).unique(), torch.tensor([.10, .25, .45]))
+
+
+def test_v20_low_stance_height_remains_dense_with_bad_speed_and_no_support():
+    spec = specification(BASIC_MOTION_LOW_STANCE_COURSE_PROFILE)
+    lanes = TaskSchedule(96, "cpu", 214, spec)
+    course = lanes.low_stance
+    objective = LowStanceObjectives(course, feedback_steps=4)
+    command = torch.full_like(lanes.height, .28)
+    height = torch.full_like(command, .39)
+    supported, unsupported, at_height = course.ids[:3]
+    height[at_height] = command[at_height]
+    force = torch.zeros(len(command), 2)
+    ready = torch.ones_like(course.lanes)
+    for foot in (0, 1, 0, 1):
+        force[supported] = 0.
+        force[supported, foot] = 30.
+        objective.observe_support(force, ready)
+    terms = {key: torch.ones_like(height) for key in ("track_height_exp_tight", "track_height_square")}
+    terms["motion_tracking"] = torch.zeros_like(height)
+    terms["track_ang_vel_z"] = torch.zeros_like(height)
+    objective.reward_terms(terms, ready, height, command)
+    cost = terms["low_stance_height_error"]
+    assert cost[supported] == cost[unsupported] > 1.
+    assert cost[at_height] == 0.
+    assert not cost[~course.lanes].any()
+    assert terms["low_stance_support_deficit"][supported] == 0.
+    assert terms["low_stance_support_deficit"][unsupported] == 1.
+    assert torch.all(terms["track_height_exp_tight"][course.lanes] == 0.)
+    assert torch.all(terms["track_height_square"][~course.lanes] == 1.)
 
 
 def test_spin_commands_have_both_directions_and_low_stance_high_rate():

@@ -23,6 +23,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self.body_ringing = None
         self.cornering = None
         self.basic_objectives = None
+        self.low_stance_objectives = None
         spec = cfg.port_mixed_spec
         self.world_yaw = spec.get("world_yaw")
         if self.world_yaw is not None:
@@ -46,6 +47,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self._gimbal_anchor_ready = torch.zeros_like(mass, dtype=torch.bool)
             self.gimbal_world_yaw_error = torch.zeros_like(mass)
             self.gimbal_yaw_effort = torch.zeros_like(mass)
+            if self.task_schedule.low_stance is not None:
+                from .low_stance import LowStanceObjectives
+                course = self.task_schedule.low_stance
+                self.low_stance_objectives = LowStanceObjectives(course, self.cfg.decimation//self.feedback_substeps)
+                lengths = course.reset_leg_lengths
+                self._low_stance_reset_joints = self.reset_lookup.sample(lengths, torch.zeros_like(lengths))
         if self.task_schedule.has_platform:
             self.platform_observer = PlatformObserver(self.task_schedule, self.physics_dt, mass)
         # Platform requests and motion diagnostics share the CAD wheel signs.
@@ -61,6 +68,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if "oscillation" in spec:
             from .oscillation import FLAT_TASKS, OscillationObjectives
             flat = torch.stack([self.task_schedule.mask(task) for task in FLAT_TASKS]).any(0)
+            if self.low_stance_objectives is not None:
+                flat |= self.task_schedule.low_stance.lanes
             self.oscillation = OscillationObjectives(spec["oscillation"], flat, self.feedback_dt, self.step_dt,
                 self.control.wheel_prior["kd"], self.wheel_response.model["software_torque_cap_nm"])
         if "body_ringing" in spec:
@@ -256,6 +265,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             return
         schedule = self.task_schedule
         schedule.reset(env_ids, getattr(self, "_mixed_update", 0))
+        if self.low_stance_objectives is not None:
+            self._reset_low_stance(env_ids)
         if self.jump_observer is None:
             return
         self.jump_observer.reset(env_ids)
@@ -295,6 +306,22 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
 
         if self.terrain_objectives is not None:
             self._reset_v9_terrain(env_ids)
+
+    def _reset_low_stance(self, env_ids):
+        course = self.task_schedule.low_stance
+        ids = env_ids[course.lanes[env_ids]]
+        if not len(ids):
+            return
+        row = course.reset_pose[ids]
+        q = self._low_stance_reset_joints[row]
+        root = self.robot.data.root_state_w[ids].clone()
+        heading = self.robot.data.heading_w[ids]*.5
+        root[:, 3:7] = 0.
+        root[:, 3], root[:, 6] = heading.cos(), heading.sin()
+        root[:, 2] = self.terrain.env_origins[ids, 2]+course.reset_heights[row]
+        root[:, 7:] = 0.
+        self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), None, ids)
+        self.robot.write_root_state_to_sim(root, ids)
 
     def _reset_idx(self, env_ids):
         super()._reset_idx(env_ids)
@@ -337,10 +364,17 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
     def sample_action_smoothness(self, gate):
         data = self.robot.data
         force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
-        return gate.sample(self.command, self.height_cmd, data.root_lin_vel_b[:, :2],
+        selected = gate.sample(self.command, self.height_cmd, data.root_lin_vel_b[:, :2],
             data.root_lin_vel_w[:, 2], data.root_ang_vel_b[:, 2], data.projected_gravity_b[:, 2], force_z)
+        course = self.task_schedule.low_stance
+        if course is not None:
+            height = data.root_pos_w[:, 2]-self.terrain.env_origins[:, 2]
+            selected &= (~course.lanes | course.tracked_height(height, self.height_cmd))[:, None]
+        return selected
 
     def _pre_physics_step(self, actions):
+        if self.low_stance_objectives is not None:
+            self.low_stance_objectives.begin_interval()
         if self.oscillation is not None:
             self.oscillation.begin_interval(self.command, self.height_cmd)
         if self.body_ringing is not None:
@@ -488,7 +522,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
     def _observe_motor_request(self, velocity, wheel_target, enabled):
         if self.body_ringing is not None:
             self._ringing_motor_enabled = enabled
-        if self.cornering is None and self.oscillation is None:
+        if self.cornering is None and self.oscillation is None and self.low_stance_objectives is None:
             return
         force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
         if self.oscillation is not None:
@@ -496,6 +530,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 self.control.requested_motor_effort[:, 2::3], force_z, enabled)
         if self.cornering is not None:
             self.cornering.observe_support(force_z, enabled)
+        if self.low_stance_objectives is not None:
+            self.low_stance_objectives.observe_support(force_z, enabled)
 
     def _get_dones(self):
         self._observe_jump()
@@ -543,7 +579,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.body_ringing is not None:
             ring_terms.update(self.body_ringing.reward_terms())
         if self.basic_objectives is not None:
-            scope = self.basic_objectives.ringing_reward_scope(self.command, self.body_ringing)
+            extra = None
+            if self.low_stance_objectives is not None:
+                height = self.robot.data.root_pos_w[:, 2]-self.terrain.env_origins[:, 2]
+                extra = self.task_schedule.low_stance.tracked_height(height, self.height_cmd)
+            scope = self.basic_objectives.ringing_reward_scope(self.command, self.body_ringing, extra)
             ring_terms = {name: torch.where(scope, value, 0.) for name, value in ring_terms.items()}
         terms.update(ring_terms)
         if getattr(self.cfg,"port_motion",None) is not None:
@@ -561,6 +601,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 measured_height = data.root_pos_w[:, 2] - self.terrain.env_origins[:, 2]
                 self.basic_objectives.add_low_stance_reward(terms, ready, self.height_cmd,
                     self._get_height_reward_target_height(), measured_height, self._mixed_update)
+            if self.low_stance_objectives is not None:
+                self.low_stance_objectives.reward_terms(terms, ready, height, self.height_cmd)
             self._add_cornering_rewards(terms)
             return terms
         ref = self.task_schedule.reference(age)
@@ -653,6 +695,13 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                     self.terrain.env_origins[:, 2], valid, self.gimbal_world_yaw_error,
                     data.body_ang_vel_w[:, self._gimbal_world_body_id, 2],
                     data.joint_vel[:, self._gimbal_world_joint_id]))
+                if self.low_stance_objectives is not None:
+                    ready = valid & (self._mixed_interval_age >= self.cfg.port_mixed_spec["level"]["reset_grace_s"])
+                    height = data.root_pos_w[:, 2]-self.terrain.env_origins[:, 2]
+                    gravity = data.projected_gravity_b
+                    roll = torch.rad2deg(torch.atan2(gravity[:, 1], -gravity[:, 2]))
+                    self.low_stance_objectives.record(ready, height, self.height_cmd, speed, self.command[:, 0],
+                        roll, self.basic_objectives.drift)
                 return rewards
             for name in ("air_alignment", "air_tuck", "air_extension"):
                 logs["Mixed/reward/jump_"+name+"_mean_per_step"] = getattr(

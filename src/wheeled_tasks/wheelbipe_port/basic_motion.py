@@ -6,6 +6,7 @@ import math
 import torch
 
 from .diagnostics import grouped_sum
+from .low_stance import LOW_STANCE_TASK, validate_low_stance
 from .terrain_objectives import deadband_square
 
 BASIC_MOTION_TASKS = ("stand", "forward", "reverse", "height", "turn", "dash", "spin")
@@ -39,6 +40,13 @@ def validate_basic_motion(spec):
                 or not 0. < low["error_width_m"] < math.inf
                 or not 0. < weight < math.inf):
             raise ValueError("Low-stance tracking requires a finite bonus, valid height range and update ramp")
+    low_stance = spec.get("low_stance_course")
+    if (low_stance is not None) != (LOW_STANCE_TASK in spec["tasks"]):
+        raise ValueError("The low stance course requires a dedicated task quota")
+    if low_stance is not None:
+        if "low_stance_bonus" in spec:
+            raise ValueError("Low stance course and legacy bonus cannot both pay")
+        validate_low_stance(spec, low_stance)
 
 
 def sample_commands(schedule, age, phase):
@@ -48,6 +56,11 @@ def sample_commands(schedule, age, phase):
     spin = schedule.mask("spin")
     height_lane = schedule.mask("height")
     tier = schedule.spin_tier
+    h_min, h_max = phase["height_range_m"]
+    course = schedule.low_stance
+    if course is not None:
+        update = phase.get("completed_update", phase["start_update"])
+        h_min = max(h_min, course.heights_m[course.level_for_update(update)])
     ids = (age >= schedule.next_sample).nonzero().flatten()
     if len(ids):
         n = len(ids)
@@ -75,7 +88,6 @@ def sample_commands(schedule, age, phase):
         dash_sign = 1.-2.*((rank+sample//2) % 2)
         vx = torch.where(dash & sprint, dash_sign*vmax*(.8+.2*schedule.random(n)), vx)
 
-        h_min, h_max = phase["height_range_m"]
         sampled_height = h_min+(h_max-h_min)*schedule.random(n)
         # Across each task, include the three explicit stance targets in addition to continuous samples.
         anchor = (rank+sample) % 6
@@ -99,11 +111,17 @@ def sample_commands(schedule, age, phase):
     # Advance each ramp only by elapsed policy time.
     elapsed = (age-schedule.last_command_age).clamp(0., 1./schedule.spec["policy_hz"])
     schedule.last_command_age.copy_(age)
-    h_min, h_max = phase["height_range_m"]
     height_wave = (h_min+h_max)/2 + (h_max-h_min)/2*torch.sin(
         math.tau*sampling["height_wave_hz"]*age+schedule.wave_phase)
     target_height = torch.where(height_lane | (spin & (tier == 3)), height_wave, schedule.height)
-    height_step = cfg["height_rate_m_s"]*elapsed
+    height_rate = cfg["height_rate_m_s"]
+    if course is not None:
+        normal_floor = h_min if update >= course.settings["drive_start_update"] else course.heights_m[0]
+        target_height = torch.where(stand, target_height.clamp_min(h_min), target_height.clamp_min(normal_floor))
+        low_height, low_vx = course.targets(age)
+        target_height = torch.where(course.lanes, low_height, target_height)
+        height_rate = torch.where(course.lanes, course.settings["lower_rate_m_s"], height_rate)
+    height_step = height_rate*elapsed
     schedule.applied_height.add_((target_height-schedule.applied_height).clamp(-height_step, height_step))
     # Complete the initial descent into the height envelope as yaw accelerates.
     low = schedule.spin_height_max[0]
@@ -115,6 +133,8 @@ def sample_commands(schedule, age, phase):
     schedule.applied_spin.add_((spin_yaw-schedule.applied_spin).clamp(-yaw_step, yaw_step))
     command = schedule.commands.clone()
     command[:, 2] = torch.where(spin, schedule.applied_spin, command[:, 2])
+    if course is not None:
+        command[:, 0] = torch.where(course.lanes, low_vx, command[:, 0])
     return command, schedule.applied_height
 
 
@@ -200,8 +220,10 @@ class BasicMotionObjectives:
             ready * ramp * low_command * height_score * terms["motion_tracking"] * terms["track_ang_vel_z"]
         )
 
-    def ringing_reward_scope(self, command, ring):
+    def ringing_reward_scope(self, command, ring, additional_lanes=None):
         scope = self.schedule.mask("stand") | self.schedule.mask("forward") | self.schedule.mask("reverse")
+        if additional_lanes is not None:
+            scope |= additional_lanes
         self.ringing_scope.copy_(scope & (command[:, 2].abs() <= 1.e-6)
                                  & (ring.command_ticks > ring.command_grace))
         return self.ringing_scope
