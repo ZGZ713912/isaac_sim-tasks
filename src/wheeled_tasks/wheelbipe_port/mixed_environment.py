@@ -19,6 +19,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self._step_up_step_log = {}
         self._early_schedule = None
         self.terrain_objectives = self.ball_field = None
+        self.flat_position_hold = None
         self._mixed_observed_tick = -1
         self._mixed_interval_age = None
         self.motion_history = None
@@ -124,6 +125,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                                                        max_leg_reach=max_leg_reach)
             if self.ball_field is not None:
                 self.ball_field.bind(self.sim, course_update=getattr(self.cfg, "port_start_completed_updates", 0))
+        elif "position_hold" in spec:
+            from .terrain_objectives import PositionHold
+            self.flat_position_hold = PositionHold(self.task_schedule)
 
     def _mixed_enabled(self):
         return self.task_schedule is not None and not hasattr(self, "eval_command")
@@ -385,6 +389,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.body_ringing.reset(env_ids)
         if self.cornering is not None:
             self.cornering.reset(env_ids)
+        if self.flat_position_hold is not None:
+            self.flat_position_hold.reset(env_ids)
 
     def _get_observations(self):
         observations = super()._get_observations()
@@ -446,6 +452,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.terrain_objectives is not None and self._mixed_enabled():
             xy = self.robot.data.root_pos_w[:,:2]-self.terrain.env_origins[:,:2]
             self.terrain_objectives.begin_interval(self._mixed_age(),xy,self.command,self.jump_observer,self.step_dt)
+        elif self.flat_position_hold is not None and self._mixed_enabled():
+            xy = self.robot.data.root_pos_w[:, :2]-self.terrain.env_origins[:, :2]
+            self.flat_position_hold.update(xy, self.command, self.step_dt)
 
     def step(self, action):
         transition = super().step(action)
@@ -552,12 +561,13 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             uses_support_reward = self.terrain_objectives.step_down.support_cfg is not None
             self._observe_v9_terrain(self._mixed_age(physics=True), xy, bottom, support, force_z,
                 world_height if uses_support_reward else height, other_force, leg_reach=-wheel_body[..., 2])
-            if self.cornering is not None and self.port_physics_calls % self.cfg.decimation == 0:
-                center_body = quat_apply_inverse(root_quat[:, None, :].expand(-1, 2, -1),
-                    center-self.robot.data.root_pos_w[:, None, :])
-                data = self.robot.data
-                self.cornering.observe_pose(data.projected_gravity_b, -center_body[..., 2],
-                    self.command, self.height_cmd, self.terrain_objectives.speed, data.root_ang_vel_w[:, 2])
+        if self.cornering is not None and self.port_physics_calls % self.cfg.decimation == 0:
+            data = self.robot.data
+            center_body = quat_apply_inverse(root_quat[:, None, :].expand(-1, 2, -1),
+                center-data.root_pos_w[:, None, :])
+            speed = self.terrain_objectives.speed if self.terrain_objectives is not None else self._motion_state()[0]
+            self.cornering.observe_pose(data.projected_gravity_b, -center_body[..., 2],
+                self.command, self.height_cmd, speed, data.root_ang_vel_w[:, 2])
 
     def _apply_action(self):
         self._observe_jump()
@@ -646,6 +656,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             return terms
         age = self._mixed_interval_age
         ref = self.task_schedule.reference(age)
+        if self.flat_position_hold is not None:
+            from .terrain_objectives import level_costs, roll_pitch_deg
+            level = self.cfg.port_mixed_spec["level"]
+            roll, pitch = roll_pitch_deg(self.robot.data.projected_gravity_b)
+            terms.update(level_costs(roll, pitch, level, age >= level["reset_grace_s"]))
+            terms.update(self.flat_position_hold.reward_terms())
         transient = ref["active"].float()
         height_transient = transient
         if self.step_up_observer is not None:

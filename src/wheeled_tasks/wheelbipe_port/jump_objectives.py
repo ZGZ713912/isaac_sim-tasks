@@ -38,12 +38,22 @@ def validate_objective(j):
             or spec["leg_motor_cap_nm"] != 40.
             or not 0. <= spec["push_torque_cost_fraction"] <= 1.):
         raise ValueError("Invalid jump stage timing, torque cap or effort cost")
+    if (tracking := j.get("supported_push_tracking")) is not None:
+        if any(not math.isfinite(tracking[key]) or tracking[key] <= 0.
+               for key in ("scale_per_s", "velocity_width_m_s")):
+            raise ValueError("Invalid supported push tracking weights")
     return spec
 
 
 def energy_shape(vz, scale_m):
     """Bounded, monotone upward kinetic energy per unit weight; no target peak."""
     return -torch.expm1(-vz.clamp_min(0.).square()/(2.*9.81*scale_m))
+
+
+def push_velocity_gain(vz, target, width):
+    """One-sided tracking centered at zero vertical speed."""
+    shortfall = (target-vz).clamp_min(0.)
+    return torch.exp(-(shortfall/width).square())-torch.exp(-(target/width).square())
 
 
 def descent_time(clearance, vz):
@@ -56,6 +66,7 @@ class JumpSequence:
     def __init__(self, schedule, dt, mass):
         self.schedule, self.dt, self.mass = schedule, dt, mass
         self.spec = validate_objective(schedule.spec["jump"])
+        self.push_tracking = schedule.spec["jump"].get("supported_push_tracking")
         z = schedule.height
         names = ("release_vz", "release_com_height", "flight_com_rise", "air_start_age",
             "tuck_time", "tuck_delay", "reextension",
@@ -64,6 +75,8 @@ class JumpSequence:
             "push_saturation_time", "push_force_peak_bw", "landing_force_peak_bw",
             "landing_down_vz", "interval_landing_force", "interval_release_bonus",
             "interval_push_payment", "interval_clearance_payment", "best_push_shape")
+        if self.push_tracking is not None:
+            names += ("interval_push_tracking",)
         self.values = {key: torch.zeros_like(z) for key in names}
         for key in ("capture_valid", "tuck_held", "extended", "buffered", "apex_sampled", "recorded"):
             self.values[key] = torch.zeros_like(z, dtype=torch.bool)
@@ -86,6 +99,8 @@ class JumpSequence:
         self.values["interval_release_bonus"].zero_()
         self.values["interval_push_payment"].zero_()
         self.values["interval_clearance_payment"].zero_()
+        if self.push_tracking is not None:
+            self.values["interval_push_tracking"].zero_()
 
     def measure(self, observer, age, air, touching, first_air, lost_candidate,
                 wheel_clearance, nonwheel_force, gravity, physics):
@@ -136,6 +151,11 @@ class JumpSequence:
         # sampling rate. Repeated sub-threshold bounces cannot farm velocity.
         self.last_push_density = gain/self.dt
         v["interval_push_payment"] += gain
+        if self.push_tracking is not None:
+            bilateral = (physics.wheel_force_z > s.spec["jump"]["force_threshold_n"]).all(-1)
+            supported = self.push & ref["push"] & bilateral
+            tracking = push_velocity_gain(physics.com_vz, ref["velocity"], self.push_tracking["velocity_width_m_s"])
+            v["interval_push_tracking"] += self.push_tracking["scale_per_s"]*self.dt*supported*tracking
         # Save the first collision, even when flight and landing both occur
         # inside one policy interval. Push contact never enters this payment.
         landing = active & observer.flown & touching

@@ -46,6 +46,11 @@ def scenario_grid(suite, *, update=20000, tasks=None):
         for height,speed in itertools.product((.23,.305,.42),(0.,-.05,.05,-.1,.1,-.25,.25,-.5,.5,-1.,1.,-2.7,2.7)):
             task = "forward" if speed > 0. else "reverse" if speed < 0. else "stand"
             add(task,task,command=[speed,0.,0.],height=height,motion_probe=True)
+    elif suite == "flat_jump":
+        for speed, apex in itertools.product((0., -.5, .5), (.43, .48)):
+            add("jump", "jump", command=[speed, 0., 0.], height=.305, apex=apex)
+        for clearance in (.06, .12):
+            add("airborne", "airborne", command=[0., 0., 0.], height=.305, drop_m=clearance)
     elif suite == "arc":
         for speed,height,sx,sz in itertools.product((1.5,2.7),(.305,.42),(1,-1),(1,-1)):
             task = "forward" if sx > 0 else "reverse"
@@ -146,6 +151,9 @@ def scenario_override(spec, cell, target_envs):
         patch[task] = cfg
     if "apex" in cell:
         patch["jump"] = dict(apex_start_m=[cell["apex"]]*2,apex_final_m=[cell["apex"]]*2)
+    if "drop_m" in cell:
+        patch["jump"] = dict(air_clearance_start_m=[cell["drop_m"]]*2,
+                            air_clearance_final_m=[cell["drop_m"]]*2)
     return patch,count
 
 
@@ -245,6 +253,13 @@ class ScenarioRecorder:
             row.update(terminated=bool(terminated[i]),elapsed_s=float(age[i]))
             row["completed_window"] = bool(age[i] >= c["end_s"]-.025)
             row["jump_success"] = bool(e.jump_observer.succeeded[i]) and not bool(terminated[i])
+            if c["cell"]["kind"] in ("jump", "airborne"):
+                observer = e.jump_observer
+                row.update(confirmed_flight=bool(observer.flown[i]), wheel_landing=bool(observer.landed[i]))
+                if observer.sequence is not None:
+                    seq = observer.sequence.values
+                    for name in ("release_vz", "flight_com_rise", "max_tuck", "reextension", "buffer_compression"):
+                        row[name] = float(seq[name][i])
             if c["cell"]["kind"] == "platform" and not c["cell"]["over"]:
                 row["jump_success"] = bool(e.platform_observer.drop_succeeded[i]) and not bool(terminated[i])
             if c["cell"]["kind"] == "step_up":
@@ -339,6 +354,13 @@ class ScenarioRecorder:
         success = sum(self.passed_episode(cell,r) for r in rows)
         metrics["success_fraction"] = success/count if count else None
         metrics["wilson_95_lower"] = wilson_lower(success,count)
+        if cell["kind"] in ("jump", "airborne"):
+            metrics.update(confirmed_flight_episodes=sum(r["confirmed_flight"] for r in rows),
+                           wheel_landing_episodes=sum(r["wheel_landing"] for r in rows))
+            flight = [r for r in rows if r["confirmed_flight"]]
+            for name in ("release_vz", "flight_com_rise", "max_tuck", "reextension", "buffer_compression"):
+                values = [r[name] for r in flight if name in r]
+                metrics[name+"_flight_mean"] = sum(values)/len(values) if values else None
         if cell["kind"] == "step_up":
             from .step_up import MILESTONES
             metrics.update({name+"_episodes": sum(r["step_up_milestones"][name] for r in rows)
@@ -400,7 +422,7 @@ class ScenarioRecorder:
                 and r["tail_distance_m"]/max(r["tail_samples"]*.02,.02) <= .02)
         if kind in ("slope_stand","stand"): return r["radius_max_m"] <= .05 and tilt <= 2.5
         if kind in ("slope_drive","forward","reverse"): return r["speed_error_sum"]/r["samples"] <= .1 and tilt <= 3
-        if kind in ("slope_jump","jump","platform"):
+        if kind in ("slope_jump","jump","airborne","platform"):
             return r["jump_success"] if kind != "slope_jump" else (r["jump_success"] and r["slope_jump_tilt_max_deg"] <= 8
                 and r["post_landing_window_complete"] and r["post_landing_slide_m"] <= .05
                 and (cell["speed"] > 0 or r["landing_offset_m"] <= .15))
