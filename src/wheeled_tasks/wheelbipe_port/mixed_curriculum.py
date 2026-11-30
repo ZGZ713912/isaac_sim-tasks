@@ -252,13 +252,13 @@ class TaskSchedule:
         return self.role == self.tasks.index(name)
 
     def requesters(self):
-        """Lanes that receive the explicit jump request (identical to jump lanes without platforms)."""
+        """Select the jump requests while preserving cached task memberships."""
         selected = self.mask("jump")
         if self.has_platform and not self.step_up:
-            selected |= self.mask("platform")
+            selected = selected | self.mask("platform")
         if self.terrain is not None:
             from .terrain_curriculum import JUMP
-            selected |= self.mask("slope") & (self.terrain.mode == JUMP)
+            selected = selected | (self.mask("slope") & (self.terrain.mode == JUMP))
         return selected
 
     def random(self, count):

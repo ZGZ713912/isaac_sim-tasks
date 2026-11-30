@@ -8,6 +8,7 @@ import torch
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule, quota_counts, validate
 from wheeled_tasks.wheelbipe_port.real2sim import V20_RIGID_SCHEMA, control_substeps, load
 from wheeled_tasks.wheelbipe_port.rsl_compat import WheelbipeRsl233Env
+from wheeled_tasks.wheelbipe_port.terrain_curriculum import JUMP, STAND
 from wheeled_tasks.wheelbipe_port.terrain_objectives import TerrainObjectives
 from wheeled_tasks.wheelbipe_port.training_profile import (
     FULL_CURRICULUM_PROFILE, STEP_UP_PROFILE, configure_profile, physics_frequency, specification,
@@ -34,6 +35,19 @@ def test_v20_keeps_the_full_v16_course_without_a_ball_field():
         assert schedule.terrain.limits()["coverage"] == 0.
     mass = torch.full_like(schedule.height, 9.)
     assert TerrainObjectives(schedule, .005, mass, max_leg_reach=torch.full((2,), .37)).balls is None
+
+
+def test_slope_jump_requests_do_not_change_immutable_task_quotas():
+    course = specification(FULL_CURRICULUM_PROFILE)
+    schedule = TaskSchedule(1024, "cpu", 214, course)
+    schedule.terrain.mode[schedule.mask("slope")] = STAND
+    slope_lane = schedule.terrain.ids["slope"][0]
+    schedule.terrain.mode[slope_lane] = JUMP
+    assert schedule.requesters()[slope_lane]
+    assert not schedule.mask("jump")[slope_lane]
+    assert int(schedule.mask("jump").sum()) == quota_counts(1024, course)["jump"]
+    schedule.terrain.mode[slope_lane] = STAND
+    assert not schedule.requesters()[slope_lane]
 
 
 def test_v20_uses_the_identified_motor_data_with_native_armature():
