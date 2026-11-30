@@ -508,6 +508,8 @@ def main():
             if full_course:
                 # 2.3.3 creates the writer in learn(); the initial save needs the logger identity first.
                 runner.logger_type = agent_cfg.get("logger", "tensorboard").lower()
+                # Frozen runs already have a deployment manifest. A venv can live in a different checkout.
+                runner.git_status_repos = [str(ROOT)] if (ROOT/".git").exists() else []
             else:
                 runner._prepare_logging_writer()
             advantage_streak = {task:0 for task in getattr(getattr(env,"task_schedule",None),"tasks",())}
