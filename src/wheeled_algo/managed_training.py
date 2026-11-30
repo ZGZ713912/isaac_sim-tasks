@@ -113,12 +113,28 @@ class WheelbipeSession(ManagedSession):
         runtime_environment.update(environment or {})
         if any(key not in RUNTIME_ENVIRONMENT or "\0" in value for key, value in runtime_environment.items()):
             raise ValueError("Only the documented simulation runtime environment keys can be frozen")
+        continuation = _option(arguments, "--continue-from")
+        warm_start = _option(arguments, "--init-actor-from")
+        actor_pin = None
+        if warm_start:
+            if continuation or _option(arguments, "--training-profile") != "foundation-jump-v15":
+                raise ValueError("Actor initialization requires the explicit V15 training profile")
+            actor_path = Path(warm_start).expanduser().resolve(strict=True)
+            if str(actor_path) != warm_start or not actor_path.is_file():
+                raise ValueError("Use the absolute resolved path of the actor-only export")
+            actor_pin = file_pin(actor_path)
+        transfer = None
+        if continuation:
+            from wheeled_algo.learning_transfer import admission
+            transfer = admission(continuation, arguments)
         root = Path(root).expanduser().resolve()
         root.mkdir(parents=True, mode=0o700, exist_ok=False)
         (root / "attempts").mkdir()
         (root / "controller/src/wheeled_algo").mkdir(parents=True)
         sources = [file_pin(path) for path in _source_files(source, script)]
-        pins, manifests = [], []
+        pins, manifests = list(transfer["pins"]) if transfer else [], []
+        if actor_pin is not None:
+            pins.append(actor_pin)
         for index in range(0, len(sources), 400):
             manifest = root / f"source_manifest_{index // 400:03d}.json"
             write_json(manifest, sources[index:index + 400])
@@ -133,11 +149,14 @@ class WheelbipeSession(ManagedSession):
         controller_init.write_text("")
         pins.append(file_pin(controller_init))
         spec = dict(protocol=PROTOCOL, kind=KIND, name=name or root.name,
-                    architecture="Wheelbipe35->6 / RSL-PPO", source=str(source), script=str(script),
+                    architecture=("Wheelbipe175->6 / RSL-PPO" if _option(arguments,"--training-profile") in ("foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20")
+                                  else "Wheelbipe35->6 / RSL-PPO"), source=str(source), script=str(script),
                     python=executable, supervisor_python=sys.executable,
                     training_args=arguments, updates=int(updates), num_envs=int(envs), seed=int(seed),
                     device=_option(arguments, "--device", "cuda:0"), pins=pins, source_manifests=manifests,
                     runtime_environment=runtime_environment,
+                    learning_continuation=transfer,
+                    actor_initialization=actor_pin,
                     created_boot=boot_id(), created_at=timestamp(),
                     cold_resume_semantics="Learning state and curriculum clock restored; physical episodes/history reset")
         write_json(root / "session.json", spec)
@@ -267,6 +286,7 @@ class _Stop:
 class ManagedWorker:
     def __init__(self, directory, output, resume):
         self.control = TrainingControl(directory)
+        self.control.state["pause_count"] = 0
         self.binding = self.control.binding
         self.session = WheelbipeSession(self.binding["root"])
         self.output = Path(output).resolve()
@@ -285,7 +305,7 @@ class ManagedWorker:
         self.previous_handlers = {}
         self.endpoint_phase = None
 
-    def attach(self, runner, env, resume):
+    def attach(self, runner, env, resume, continuation=None, actor_initialization=None):
         from wheeled_algo.durable_checkpoint import load_checkpoint
 
         self.runner, self.env = runner, env
@@ -300,7 +320,21 @@ class ManagedWorker:
         else:
             if runner.alg.optimizer.state or self.completed:
                 raise ValueError("A fresh managed session requires empty Adam and zero updates")
-            env.set_training_progress(iteration=0)
+            if continuation:
+                from wheeled_algo.learning_transfer import initialize
+                if str(Path(continuation).resolve()) != self.session.spec["learning_continuation"]["checkpoint"]:
+                    raise ValueError("Continuation input differs from the pinned session")
+                proof = initialize(continuation, runner, env, self.session.spec["training_args"])
+                write_json(self.output / "continuation_verification.json", proof)
+            else:
+                source = self.session.spec.get("actor_initialization")
+                if source is not None or actor_initialization is not None:
+                    if source is None or actor_initialization is None or str(actor_initialization) != source["path"]:
+                        raise ValueError("Actor input differs from the pinned session")
+                    from wheeled_algo.learning_transfer import initialize_actor
+                    proof = initialize_actor(source, runner.alg.policy)
+                    write_json(self.output / "actor_initialization.json", proof)
+                env.set_training_progress(iteration=0)
         for number in (signal.SIGINT, signal.SIGTERM):
             self.previous_handlers[number] = signal.getsignal(number)
             signal.signal(number, lambda signum, frame: setattr(self.stop, "reason", signal.Signals(signum).name))
@@ -319,9 +353,14 @@ class ManagedWorker:
         self.control.state.update(update=self.completed,
             cumulative_transitions=self.binding["prior_transitions"]
                 + (self.completed - self.binding["start_update"]) * self.session.spec["num_envs"] * 24)
-        if not self.control.boundary(self.stop, lambda sequence: self._save(f"pause_{sequence}")):
+        if not self.control.boundary(self.stop, self._checkpoint_for_pause):
             self.endpoint_phase = "stopped"
             raise ManagedStop()
+
+    def _checkpoint_for_pause(self, sequence):
+        checkpoint = self._save(f"pause_{sequence}")
+        self.control.state["pause_count"] += 1
+        return checkpoint
 
     def after_update(self, completed):
         if completed != self.completed + 1:
@@ -332,6 +371,10 @@ class ManagedWorker:
                 + (completed - self.binding["start_update"]) * self.session.spec["num_envs"] * 24)
         if completed < self.budget:
             self._boundary()
+
+    def review_checkpoint(self):
+        """Save a completed update for read-only review without stopping PPO."""
+        return self._save("review")
 
     def commit_endpoint(self, phase):
         if phase not in ("stopped", "completed") or (phase == "completed") != (self.completed == self.budget):

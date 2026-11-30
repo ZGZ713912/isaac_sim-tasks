@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -30,11 +31,30 @@ def sha(path):
 
 
 def main():
+    from wheeled_tasks.wheelbipe_port.training_profile import (
+        FULL_CURRICULUM_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS, STEP_UP_PROFILE,
+        apply_simulation_clock, physics_frequency, solver_settings, specification,
+    )
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode",choices=("preflight","train","evaluate"),default="train")
+    parser.add_argument("--mode",choices=("preflight","train","evaluate","benchmark"),default="train")
+    parser.add_argument("--benchmark-course-update",type=int,default=20000,
+        help="Fresh diagnostic PPO benchmark only: fixed course clock, never used by a managed experiment")
+    parser.add_argument("--preflight-course-update", type=int,
+        help="Select a fixed curriculum phase for a zero-PPO native preflight")
+    parser.add_argument("--iteration-time-limit-s", type=float,
+        help="Save and stop managed training at the first completed update at or above this PPO seconds limit")
+    parser.add_argument("--benchmark-without-balls",action="store_true",
+        help="Diagnostic benchmark only: omit ball rigid bodies, retaining the same task quotas")
     parser.add_argument("--task",choices=("flat","rough"),default="flat")
     parser.add_argument("--num-envs",type=int,default=4096)
     parser.add_argument("--iterations",type=int,default=20000)
+    parser.add_argument("--course-updates",type=int,default=None,
+        help="Scale all v4 curriculum update milestones to this budget; training iterations must match")
+    parser.add_argument("--step-up-fraction",type=float,
+        help="V15-only lane fraction for complete ascent episodes and their locked-height flat practice")
+    parser.add_argument("--step-up-noise-std",type=float,
+        help="V15-only initial PPO action exploration standard deviation")
     parser.add_argument("--save-interval",type=int,default=500)
     parser.add_argument("--seed",type=int,default=107)
     parser.add_argument("--device",default="cuda:0")
@@ -43,20 +63,36 @@ def main():
     parser.add_argument("--steps",type=int,default=500)
     parser.add_argument("--randomization-profile",default="requested")
     parser.add_argument("--randomization-strength",type=float,default=1.)
-    parser.add_argument("--training-profile",choices=("legacy","foundation-v1","foundation-v2"),default="legacy")
+    parser.add_argument("--training-profile",choices=("legacy", *PROFILE_PATHS),default="legacy")
+    parser.add_argument("--caps-spatial-weight", type=float,
+        help="V13 spatial action smoothness weight; 0 disables this loss term")
+    parser.add_argument("--caps-temporal-weight", type=float,
+        help="V13 temporal action smoothness weight; 0 disables this loss term")
+    parser.add_argument("--oscillation-study", choices=("caps", "caps-and-ringing"),
+        help="Compare command-conditioned CAPS with and without the V14 chassis ringing costs")
     parser.add_argument("--gas-feedforward",action=argparse.BooleanOptionalAction,default=None,
         help="Explicitly override cancellation of the physical spring torque; the spring itself is retained")
-    parser.add_argument("--solver-position-iterations",type=int,default=12)
-    parser.add_argument("--solver-velocity-iterations",type=int,default=6)
+    parser.add_argument("--solver-type",choices=("tgs","pgs"),default=None,
+        help="Explicit PhysX solver; otherwise use the frozen profile default")
+    parser.add_argument("--solver-position-iterations",type=int,default=None)
+    parser.add_argument("--solver-velocity-iterations",type=int,default=None)
     parser.add_argument("--external-forces-every-iteration",action=argparse.BooleanOptionalAction,default=False)
-    parser.add_argument("--physics-hz",type=int,choices=(200,500,1000,2000),default=200,
-        help="Explicit integration/feedback frequency; the original policy stays at 50Hz")
+    parser.add_argument("--physics-hz",type=int,choices=PHYSICS_CHOICES,default=None,
+        help="Native integration frequency, using the selected profile's rate by default")
+    parser.add_argument("--policy-hz",type=int,choices=(POLICY_HZ,),default=POLICY_HZ,
+        help="The Wheelbipe policy and history clock")
     parser.add_argument("--leg-armature",type=float,default=.015795,
         help="Additional inertia on each of the four driven leg axes, kg*m^2")
-    parser.add_argument("--leg-kp",type=float,default=160.)
-    parser.add_argument("--leg-kd",type=float,default=2.5)
-    parser.add_argument("--leg-target-projection-penalty",type=float,default=1.,
-        help="Cost weight for unreachable leg targets in rad^2; 0 reproduces the historical objective")
+    parser.add_argument("--leg-kp",type=float,default=None,help="Profile default; v4=80, other profiles=160")
+    parser.add_argument("--leg-kd",type=float,default=None,help="Profile default; v4=1.5, other profiles=2.5")
+    parser.add_argument("--leg-target-overtravel-rad",type=float,default=None,
+        help="Virtual pair-target extension per boundary; actual mechanical protection is unchanged")
+    parser.add_argument("--leg-target-overtravel-scope",choices=("all","jump-request"),default=None)
+    parser.add_argument("--tuck-spring-compensation",choices=("off","model"),default=None)
+    parser.add_argument("--tuck-spring-gain",type=float,default=None)
+    parser.add_argument("--tuck-spring-cap-nm",type=float,default=None)
+    parser.add_argument("--leg-target-projection-penalty",type=float,default=None,
+        help="Cost weight for unreachable leg targets in rad^2; profile default (v5=4, others=1); 0 reproduces the historical objective")
     parser.add_argument("--max-constraint-gap-mm",type=float,default=None,
         help="Optional historical policy-sampled gap limit; omitted means diagnostics only")
     parser.add_argument("--checkpoint",type=Path,help="Read-only evaluation only; never initializes training")
@@ -64,21 +100,76 @@ def main():
         help="Internal binding created by trainctl wheelbipe init/start")
     parser.add_argument("--resume",type=Path,
         help="Full learning state from a cleanly stopped managed attempt; requires --managed-control-dir")
+    parser.add_argument("--continue-from",type=Path,
+        help="Explicit cross-course continuation from the completed foundation-v2 full checkpoint")
+    parser.add_argument("--init-actor-from", type=Path,
+        help="Initialize only the V15 mean actor from an explicit V12 actor-only tensor export")
+    parser.add_argument("--motion-update-offset",type=int,default=0,
+        help="Retain the old motion course while the new jump course starts at update zero")
     args = parser.parse_args()
+    full_course = args.training_profile == FULL_CURRICULUM_PROFILE
+    step_up_course = args.training_profile in (STEP_UP_PROFILE, FULL_CURRICULUM_PROFILE)
     from wheeled_tasks.wheelbipe_port.training_contract import (
         constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,CONSTRAINT_DIAGNOSTIC_SCOPE,
         projection_penalty,
         leg_pd_gains,
+        target_overtravel_rad,
     )
     try:
+        step_up = dict(step_up_fraction=args.step_up_fraction, step_up_noise_std=args.step_up_noise_std)
+        profile = {}
+        if args.training_profile != "legacy":
+            profile = specification(args.training_profile,args.course_updates,**step_up)
+        elif args.course_updates is not None:
+            raise ValueError("Legacy training does not support course scaling")
+        elif any(value is not None for value in step_up.values()):
+            raise ValueError("Step-up sampling overrides require the V15 profile")
+        caps = profile.get("caps")
+        study = None
+        body_ringing = None
+        if args.oscillation_study is not None:
+            study_path = ROOT/"contracts/wheelbipe_oscillation_recovery_v1.json"
+            study = json.loads(study_path.read_text())
+            if (study["schema"] != "wheelbipe-oscillation-recovery-v1"
+                    or args.training_profile != study["base_profile"] or args.mode not in ("train", "preflight")):
+                raise ValueError("The oscillation study requires the V13 mixed profile in train or preflight mode")
+            caps = {**caps, **study["caps"]}
+            study_pin = dict(variant=args.oscillation_study, schema=study["schema"], sha256=sha(study_path))
+            if args.oscillation_study == "caps-and-ringing":
+                body_ringing = study["body_ringing"]
+        for key, value in (("spatial_weight", args.caps_spatial_weight),
+                           ("temporal_weight", args.caps_temporal_weight)):
+            if value is not None:
+                if caps is None or args.mode not in ("train", "benchmark"):
+                    raise ValueError("CAPS weight overrides require the V13 learner")
+                if not math.isfinite(value) or value < 0.:
+                    raise ValueError("CAPS weights must be finite and nonnegative")
+                caps[key] = value
+        args.physics_hz = physics_frequency(profile, args.physics_hz)
+        control_defaults = profile.get("control", {})
+        if args.mode == "train" and args.course_updates is not None and args.iterations != args.course_updates:
+            raise ValueError("--iterations must match the explicit --course-updates budget")
+        args.leg_kp = control_defaults.get("leg_kp_nm_per_rad",160.) if args.leg_kp is None else args.leg_kp
+        args.leg_kd = control_defaults.get("leg_kd_nm_s_per_rad",2.5) if args.leg_kd is None else args.leg_kd
+        if args.leg_target_projection_penalty is None:
+            args.leg_target_projection_penalty = profile.get("leg_target_projection_penalty",1.)
+        if args.leg_target_overtravel_rad is not None:
+            args.leg_target_overtravel_rad = target_overtravel_rad(args.leg_target_overtravel_rad)
         gap_limit = constraint_limit_m(args.max_constraint_gap_mm)
         args.leg_armature = leg_armature_kg_m2(args.leg_armature)
         args.leg_target_projection_penalty = projection_penalty(args.leg_target_projection_penalty)
         args.leg_kp,args.leg_kd = leg_pd_gains(args.leg_kp,args.leg_kd)
+        solver = solver_settings(profile,solver_type=args.solver_type,position_iterations=args.solver_position_iterations,
+            velocity_iterations=args.solver_velocity_iterations)
+        args.solver_type = solver["type"]
+        args.solver_position_iterations = solver["position_iterations"]
+        args.solver_velocity_iterations = solver["velocity_iterations"]
     except ValueError as error:
         parser.error(str(error))
     if args.num_envs<1 or args.iterations<1 or args.steps<1 or not 0.<=args.randomization_strength<=1.:
         parser.error("Invalid positive budget or randomization strength")
+    if full_course and args.mode == "train" and args.iterations != profile["total_updates"]:
+        parser.error("V20 training requires the fixed 20000-update budget")
     if not 1<=args.solver_position_iterations<=255 or not 0<=args.solver_velocity_iterations<=255:
         parser.error("PhysX solver iterations must be within 1..255 positions / 0..255 velocities")
     if (args.mode=="evaluate") != (args.checkpoint is not None):
@@ -87,6 +178,22 @@ def main():
         parser.error("--resume requires a pinned managed session; legacy model-only checkpoints cannot cold-resume")
     if args.managed_control_dir is not None and args.mode!="train":
         parser.error("Only PPO training can use a managed control binding")
+    if args.preflight_course_update is not None and (args.mode != "preflight"
+            or not 0 <= args.preflight_course_update <= profile.get("total_updates", -1)):
+        parser.error("--preflight-course-update requires a mixed preflight and valid completed-update count")
+    if args.iteration_time_limit_s is not None and (args.managed_control_dir is None
+            or not math.isfinite(args.iteration_time_limit_s) or args.iteration_time_limit_s <= 0.):
+        parser.error("--iteration-time-limit-s requires a finite positive limit and managed training")
+    if args.benchmark_without_balls and args.mode != "benchmark":
+        parser.error("Omitting balls is allowed only in a diagnostic benchmark")
+    if args.continue_from is not None and (args.managed_control_dir is None
+            or args.training_profile!="foundation-jump-v1" or args.motion_update_offset!=20000):
+        parser.error("--continue-from requires managed foundation-jump-v1 and --motion-update-offset 20000")
+    if args.motion_update_offset and args.continue_from is None:
+        parser.error("A nonzero motion offset requires explicit cross-course continuation")
+    if args.init_actor_from is not None and (args.training_profile != "foundation-jump-v15"
+            or args.mode != "train" or args.managed_control_dir is None or args.continue_from is not None):
+        parser.error("--init-actor-from requires a managed V15 training session")
     args.output = args.output.resolve()
     managed = None
     endpoint_phase = None
@@ -100,6 +207,7 @@ def main():
         automatic_behavior_stop_enabled=False,behavior_review_exit_updates=[],
         constraint_gap_hard_limit_enabled=gap_limit is not None,
         diagnostic_sampling_scope=CONSTRAINT_DIAGNOSTIC_SCOPE)
+    receipt["physics_solver"] = solver
     path = args.output/"receipt.json"
     save(path,receipt)
     app = None
@@ -110,8 +218,11 @@ def main():
         from wheeled_tasks.wheelbipe_port.model import expose_source, BUNDLE, TABLE, ACTIVE, BODY_ALIASES, JOINT_ALIASES
         expose_source()
         versions = {n:importlib.metadata.version(n) for n in ("isaacsim","isaaclab","torch","rsl-rl-lib")}
-        if versions["rsl-rl-lib"]!="3.0.1" or not versions["isaacsim"].startswith("5.1."):
-            raise ValueError(f"This source-faithful experiment requires Sim5.1/RSL-RL3.0.1: {versions}")
+        rsl_version = "2.3.3" if full_course else "3.0.1"
+        if versions["rsl-rl-lib"] != rsl_version or not versions["isaacsim"].startswith("5.1."):
+            raise ValueError(f"This experiment requires Isaac Sim 5.1 and RSL-RL {rsl_version}: {versions}")
+        if full_course and versions["torch"] != "2.7.0+cu128":
+            raise ValueError(f"V20 requires Torch 2.7.0+cu128: {versions}")
         receipt.update(versions=versions,source_snapshot_sha256=sha(ROOT/"third_party/wheelbipe/provenance.json"),
             asset_manifest_sha256=sha(BUNDLE/"manifest.json"),reset_lookup_sha256=sha(TABLE),
             collision_support_sha256=sha(TABLE.parent/"collision_support.json"))
@@ -138,8 +249,8 @@ def main():
         cfg = (WheelbipePortFlatCfg if args.task=="flat" else WheelbipePortRoughCfg)()
         cfg.scene.num_envs = args.num_envs
         cfg.sim.device = args.device
-        cfg.sim.dt,cfg.decimation = 1./args.physics_hz,args.physics_hz//50
-        cfg.sim.render_interval = cfg.decimation
+        apply_simulation_clock(cfg, args.physics_hz)
+        cfg.sim.physx.solver_type = {"pgs":0,"tgs":1}[args.solver_type]
         cfg.robot_cfg.spawn.articulation_props.solver_position_iteration_count = args.solver_position_iterations
         cfg.robot_cfg.spawn.articulation_props.solver_velocity_iteration_count = args.solver_velocity_iterations
         cfg.robot_cfg.actuators["legs_act"].armature = args.leg_armature
@@ -148,14 +259,43 @@ def main():
         cfg.seed = args.seed
         cfg.port_randomization_profile = args.randomization_profile
         cfg.port_randomization_strength = args.randomization_strength
-        cfg.port_record_peaks = args.mode in ("preflight","train")
+        cfg.port_record_peaks = (args.mode in ("preflight","train")
+                                 or (args.mode == "benchmark" and step_up_course))
         cfg.port_leg_target_projection_penalty = args.leg_target_projection_penalty
         cfg.rewards["port_leg_target_projection"] = -args.leg_target_projection_penalty
         from wheeled_tasks.wheelbipe_port.training_profile import configure_profile,apply_phase
-        configure_profile(cfg,args.training_profile)
+        configure_profile(cfg,args.training_profile,course_updates=args.course_updates,**step_up)
+        if caps is not None:
+            from wheeled_tasks.wheelbipe_port.action_smoothness import validate_settings
+            validate_settings(caps, args.policy_hz)
+            cfg.port_mixed_spec["caps"] = caps
+        if study is not None:
+            cfg.port_mixed_spec["oscillation_study"] = study_pin
+            if body_ringing is not None:
+                cfg.port_mixed_spec["body_ringing"] = body_ringing
+                cfg.rewards.update(body_ringing["reward_weights"])
+            effective = json.dumps(cfg.port_mixed_spec, sort_keys=True, separators=(",", ":")).encode()
+            cfg.port_profile_sha256 = hashlib.sha256(effective).hexdigest()
+        from wheeled_tasks.wheelbipe_port.training_profile import apply_control_overrides
+        apply_control_overrides(cfg,kp=args.leg_kp,kd=args.leg_kd,
+            overtravel=args.leg_target_overtravel_rad,
+            overtravel_scope=args.leg_target_overtravel_scope,tuck_mode=args.tuck_spring_compensation,
+            tuck_gain=args.tuck_spring_gain,tuck_cap_nm=args.tuck_spring_cap_nm)
+        cfg.port_motion_update_offset = args.motion_update_offset
         cfg.port_start_completed_updates = managed.completed if managed is not None else 0
-        if args.training_profile in ("foundation-v1","foundation-v2"):
-            apply_phase(cfg,cfg.port_start_completed_updates)
+        if args.preflight_course_update is not None:
+            cfg.port_start_completed_updates = args.preflight_course_update
+        if args.mode == "benchmark":
+            short_step_up = step_up_course and args.iterations <= 50
+            if ((args.iterations != 50 and not short_step_up)
+                    or args.resume is not None or args.managed_control_dir is not None):
+                raise ValueError("Diagnostic benchmarks require 50 fresh updates (up to 50 for V15 and V20)")
+            cfg.port_start_completed_updates = args.benchmark_course_update
+            cfg.port_skip_balls_diagnostic = args.benchmark_without_balls
+            cfg.port_benchmark_full_ball_coverage = True
+        if args.training_profile in ("foundation-v1","foundation-v2","foundation-jump-v1",
+                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13",STEP_UP_PROFILE,FULL_CURRICULUM_PROFILE):
+            apply_phase(cfg,cfg.port_start_completed_updates+args.motion_update_offset)
         if args.gas_feedforward is not None:
             cfg.port_gas_feedforward = args.gas_feedforward
         if args.mode=="evaluate":
@@ -163,31 +303,56 @@ def main():
             cfg.events.reset_base.params["pose_range"] = {}
             cfg.events.reset_base.params["velocity_range"] = {}
             cfg.commands.special_modes = {}
-        env = WheelbipePortEnv(cfg)
+        if args.training_profile.startswith("foundation-jump-"):
+            from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
+            env = WheelbipeMixedEnv(cfg)
+        else:
+            env = WheelbipePortEnv(cfg)
+        if full_course and (env.leg_transmission is not None or env.ball_field is not None or caps is not None):
+            raise ValueError("V20 requires rigid native legs, a ball-free scene and native PPO")
         wrapped = RslRlVecEnvWrapper(env)
         observations = wrapped.get_observations()
         dimensions = {name:list(value.shape) for name,value in observations.items()}
-        if dimensions["policy"][-1]!=35 or dimensions["critic"][-1]!=78:
+        from wheeled_tasks.wheelbipe_port.motion import observation_contract
+        observation_abi = observation_contract(getattr(cfg,"port_mixed_spec",None))
+        if dimensions["policy"][-1]!=observation_abi["actor_dim"] or dimensions["critic"][-1]!=observation_abi["critic_dim"]:
             raise ValueError(f"Reference observation dimensions differ: {dimensions}")
         leg_ids = [env.motor_ids[i] for i in (0,1,3,4)]
         leg_armatures = torch.as_tensor(env.robot.root_physx_view.get_dof_armatures())[:,leg_ids]
-        if not torch.allclose(leg_armatures,torch.full_like(leg_armatures,args.leg_armature),atol=1.e-8,rtol=0.):
+        expected_armature = (torch.full_like(leg_armatures,args.leg_armature) if env.leg_armature is None
+                             else env.leg_armature.detach().cpu().to(leg_armatures.dtype))
+        if env.leg_transmission is not None:
+            rotor = env.leg_transmission.rotor_inertia.to(leg_armatures)
+            if not torch.allclose(leg_armatures+rotor,expected_armature,atol=1.e-7,rtol=0.):
+                raise ValueError("V11 leg armature transfer changed the total modeled inertia")
+            expected_armature = env.leg_transmission.native_armature.to(leg_armatures)
+        if not torch.allclose(leg_armatures,expected_armature,atol=1.e-7,rtol=0.):
             raise ValueError("Native leg armature differs from the requested per-axis inertia")
-        native = dict(actor_dim=35,critic_dim=78,action_dim=6,observation_shapes=dimensions,
+        native = dict(actor_dim=observation_abi["actor_dim"],critic_dim=78,action_dim=6,observation_shapes=dimensions,
+            observation_contract=observation_abi,
             cad_joint_names=env.robot.cad_joint_names,policy_joint_names=env.robot.joint_names,
             cad_body_names=env.robot.cad_body_names,policy_body_names=env.robot.body_names,
             active_joint_order=[env.robot.cad_joint_names[i] for i in env._actuate_idx],
             policy_action_order=[env.robot.cad_joint_names[i] for i in env._actuate_idx],
             default_joint_pos=env.robot.data.default_joint_pos[0].cpu().tolist(),
             leg_action_scale=env.leg_action_scale,wheel_action_scale=env.wheel_action_scale,
-            policy_dt_s=env.step_dt,physics_dt_s=env.physics_dt,domain=env.domain_receipt,
+            policy_dt_s=env.step_dt,physics_dt_s=env.physics_dt,feedback_dt_s=env.feedback_dt,domain=env.domain_receipt,
             leg_armature_kg_m2=args.leg_armature,leg_armature_joint_names=[ACTIVE[i] for i in (0,1,3,4)],
             leg_kp_Nm_per_rad=env.control.settings["leg_kp"],
             leg_kd_Nm_per_rad_s=env.control.settings["leg_kd"],
             leg_armature_native_readback_kg_m2=leg_armatures[0].cpu().tolist(),
             leg_armature_readback_verified_envs=args.num_envs,
+            leg_armature_randomized=env.leg_armature is not None,
+            real2sim=env.domain_receipt.get("real2sim"),
+            plant_spring_model_sha256=env.plant_gas.cfg["model_sha256"],
+            ppo_overrides=dict(cfg.port_ppo_overrides),
             diagnostic_sampling_scope=CONSTRAINT_DIAGNOSTIC_SCOPE,
             paired_target_signed_delta_bounds_rad=env.paired_targets.bounds.cpu().tolist(),
+            actual_mechanical_signed_delta_bounds_rad=env.paired_targets.mechanical_bounds.cpu().tolist(),
+            virtual_pair_target_overtravel_rad=cfg.port_leg_target_overtravel_rad,
+            virtual_pair_target_overtravel_scope=cfg.port_leg_target_overtravel_scope,
+            tuck_spring_compensation=dict(cfg.port_tuck_spring_compensation),
+            tuck_spring_eligibility="request flight clock AND encoder/PD inward intent; no contact or observer state",
             leg_target_projection_penalty=args.leg_target_projection_penalty,
             leg_target_projection_cost="sum of squared discarded pair targets, rad^2; shared winding unpenalized",
             joint_velocity_guard_scope="asset solver guard; not an identified motor-speed limit",
@@ -211,24 +376,65 @@ def main():
             raise ValueError("A loop was inserted into the reduced-coordinate tree")
         if env.robot.num_joints!=18 or env.robot.num_bodies!=21:
             raise ValueError("Full v2.0.2 topology differs")
+        if full_course:
+            from wheeled_tasks.wheelbipe_port.mixed_curriculum import quota_counts
+            native["allocated_envs"] = {name: int(env.task_schedule.mask(name).sum())
+                                        for name in env.task_schedule.tasks}
+            if native["allocated_envs"] != quota_counts(args.num_envs, profile):
+                raise ValueError("Native V20 task allocation differs from its curriculum")
+            native["leg_drive"] = "rigid_1to1"
+            native["ppo"] = f"RSL-RL {rsl_version} OnPolicyRunner"
+        if caps is not None:
+            native["caps"] = caps
+        if study is not None:
+            native["oscillation_study"] = study_pin
         receipt.update(status="native_started",native=native)
         save(path,receipt)
         agent = (WheelbipeV14FlatPPORunnerCfg if args.task=="flat" else WheelbipeV14RoughPPORunnerCfg)()
         agent.seed,agent.device = args.seed,args.device
         agent.save_interval,agent.max_iterations = args.save_interval,args.iterations
+        for key,value in cfg.port_ppo_overrides.items():
+            setattr(agent.policy,key,value)
+        agent_cfg = agent.to_dict()
+        runner_env = wrapped
+        if full_course:
+            from wheeled_tasks.wheelbipe_port.rsl_compat import WheelbipeRsl233Env
+            policy, algorithm = agent_cfg["policy"], agent_cfg["algorithm"]
+            workload = dict(num_steps_per_env=agent_cfg["num_steps_per_env"],
+                num_learning_epochs=algorithm["num_learning_epochs"], num_mini_batches=algorithm["num_mini_batches"],
+                actor_hidden_dims=policy["actor_hidden_dims"], critic_hidden_dims=policy["critic_hidden_dims"])
+            if workload != profile["ppo_workload"] or agent_cfg["empirical_normalization"]:
+                raise ValueError("V20 requires the frozen PPO workload and unnormalized observations")
+            for key in ("actor_obs_normalization", "critic_obs_normalization", "state_dependent_std"):
+                if policy.pop(key, None) is True:
+                    raise ValueError(f"V20 does not use {key}")
+            agent_cfg.pop("obs_groups", None)
+            runner_env = WheelbipeRsl233Env(wrapped)
         dump_yaml(str(args.output/"params/env.yaml"),cfg)
-        dump_yaml(str(args.output/"params/agent.yaml"),agent)
+        dump_yaml(str(args.output/"params/agent.yaml"),agent_cfg if full_course else agent)
+        if args.training_profile.startswith("foundation-jump-"):
+            save(args.output/"params/course.json",cfg.port_mixed_spec)
+            receipt["effective_course_sha256"] = cfg.port_profile_sha256
         if args.mode=="preflight":
             peak_gap = 0.
             minimum_spring = float("inf")
             maximum_spring = 0.
             terminated = 0
-            calls_before = env.port_physics_calls
+            plant_calls_before = env.port_physics_calls
+            control_calls_before = env.port_control_calls
+            transmission = env.leg_transmission
+            ascent = getattr(env, "step_up_observer", None)
+            passive_frames = released = supported_releases = 0
+            passive_effort_peak = 0.
             for step in range(args.steps):
                 actions = torch.empty(args.num_envs,6,device=env.device).uniform_(-.2,.2)
+                ascent_lanes = ascent.lanes() if ascent is not None else None
                 observations,reward,done,extras = wrapped.step(actions)
-                state = torch.cat((env.robot.data.joint_pos,env.robot.data.joint_vel,
-                                   env.robot.data.root_state_w,env.motor_effort,env.spring_force),-1)
+                parts = (env.robot.data.joint_pos,env.robot.data.joint_vel,env.robot.data.root_state_w,
+                         env.motor_effort,env.spring_force,env.applied_physical_effort)
+                if transmission is not None:
+                    parts += (transmission.position, transmission.velocity)
+                state = torch.cat(parts, -1)
                 if not torch.isfinite(state).all() or not torch.isfinite(reward).all():
                     raise ValueError(f"Nonfinite native state/reward at policy step {step}")
                 if not all(torch.isfinite(v).all() for v in observations.values()):
@@ -239,39 +445,150 @@ def main():
                 minimum_spring = min(minimum_spring,float(env.spring_force.min()))
                 maximum_spring = max(maximum_spring,float(env.spring_force.max()))
                 terminated += int(done.sum())
+                if ascent is not None:
+                    passive = ~extras["policy_learning_mask"]
+                    passive_frames += int(passive.sum())
+                    passive_effort_peak = max(passive_effort_peak, float(
+                        env.motor_effort.masked_fill(~passive[:, None], 0.).abs().amax()))
+                    released += int(ascent.events["practice_handoff"].sum())
+                    supported_releases += int(ascent.events["practice_supported_handoff"].sum())
+                    if (env.reset_terminated & ascent_lanes).any():
+                        raise ValueError("Step-up preflight had an immediate numerical reset")
                 if env.motor_effort[:,(0,1,3,4)].abs().max()>40.00001 or env.motor_effort[:,(2,5)].abs().max()>4.50001:
                     raise ValueError("Electrical torque exceeded its delivered cap")
             receipt.update(status="preflight_complete",native_steps=args.steps,
                 physical_steps=args.steps*cfg.decimation,max_constraint_gap_m=peak_gap,
                 spring_force_range_N=[minimum_spring,maximum_spring],resets=terminated,
                 all_state_reward_observation_finite=True)
+            if ascent is not None:
+                if ascent.ground_sequence is not None:
+                    receipt["step_up_ground_wheel_friction"] = env.verify_ground_recovery_friction()
+                receipt["step_up_passive_prelude"] = dict(policy_frames=passive_frames,
+                    passive_motor_effort_peak_nm=passive_effort_peak, handoff_count=released,
+                    supported_handoffs=supported_releases,
+                    exercises={name: int((env.task_schedule.step_up_practice == kind).sum())
+                               for kind, name in enumerate(("full_or_nonplatform", "deck_knee", "deck_hip", "floor"))})
+                if passive_effort_peak != 0.:
+                    raise ValueError("Step-up passive prelude delivered active motor effort")
             receipt["peak_diagnostic"] = env.port_peak_diagnostic
-            receipt["measured_controller_and_spring_calls"] = env.port_physics_calls-calls_before
-            if receipt["measured_controller_and_spring_calls"]!=args.steps*cfg.decimation:
-                raise ValueError("Feedback PD and spring must run once per physics tick")
+            plant_calls = env.port_physics_calls-plant_calls_before
+            control_calls = env.port_control_calls-control_calls_before
+            receipt.update(measured_plant_calls=plant_calls, measured_controller_calls=control_calls)
+            if env.feedback_substeps == 1:
+                receipt["measured_controller_and_spring_calls"] = plant_calls
+            if plant_calls != args.steps*cfg.decimation or control_calls*env.feedback_substeps != plant_calls:
+                raise ValueError("Native plant or feedback controller missed its scheduled sample")
             check_constraint_gap(peak_gap,gap_limit,"Preflight")
-        elif args.mode=="train":
-            runner = OnPolicyRunner(wrapped,agent.to_dict(),log_dir=str(args.output),device=args.device)
+            if getattr(env, "oscillation", None) is not None:
+                receipt["oscillation_metrics"] = {tag:float(value)
+                    for tag,value in env.oscillation.take_metrics().items()}
+            if getattr(env, "body_ringing", None) is not None:
+                receipt["body_ringing_metrics"] = {tag:float(value)
+                    for tag,value in env.body_ringing.take_metrics().items()}
+            if getattr(env, "cornering", None) is not None:
+                receipt["cornering_metrics"] = {tag:float(value)
+                    for tag,value in env.cornering.take_metrics().items()}
+            if getattr(env, "terrain_objectives", None) is not None:
+                receipt["ball_field"] = (env.ball_field.diagnostics(env.terrain.env_origins)
+                    if env.ball_field is not None else dict(count=0, simulated_bodies=0))
+        elif args.mode in ("train","benchmark"):
+            env.port_sequence_metrics_in_runner = True
+            if caps is not None and (caps["spatial_weight"] or caps["temporal_weight"]):
+                from wheeled_tasks.wheelbipe_port.smoothness_ppo import ActionSmoothnessRunner
+                runner = ActionSmoothnessRunner(runner_env, agent_cfg, plant=env, settings=caps,
+                    log_dir=str(args.output), device=args.device)
+            else:
+                runner = OnPolicyRunner(runner_env,agent_cfg,log_dir=str(args.output),device=args.device)
+            recovery_mask = None
+            if getattr(env, "step_up_observer", None) is not None:
+                from wheeled_algo.recovery_rollout import attach_recovery_rollout_mask
+                recovery_mask = attach_recovery_rollout_mask(runner.alg, num_envs=env.num_envs, wheelbipe=True)
             if runner.alg.optimizer.state and args.resume is None:
                 raise ValueError("A fresh experiment must start with empty Adam")
-            runner._prepare_logging_writer()
+            if full_course:
+                # 2.3.3 creates the writer in learn(); the initial save needs the logger identity first.
+                runner.logger_type = agent_cfg.get("logger", "tensorboard").lower()
+                # Frozen runs already have a deployment manifest. A venv can live in a different checkout.
+                runner.git_status_repos = [str(ROOT)] if (ROOT/".git").exists() else []
+            else:
+                runner._prepare_logging_writer()
+            advantage_streak = {task:0 for task in getattr(getattr(env,"task_schedule",None),"tasks",())}
             if managed is not None:
-                managed.attach(runner,env,args.resume)
+                managed.attach(runner,env,args.resume,args.continue_from,args.init_actor_from)
             start_completed = managed.completed if managed is not None else 0
             receipt["started_from_completed_updates"] = start_completed
             receipt["cold_resume"] = args.resume is not None
+            receipt["cross_course_continuation"] = args.continue_from is not None
+            receipt["actor_initialization"] = (managed.session.spec.get("actor_initialization")
+                                               if managed is not None else None)
+            receipt["source_completed_updates"] = 20000 if args.continue_from else 0
+            receipt["motion_update_offset"] = args.motion_update_offset
+            receipt["initial_optimizer_state_count"] = len(runner.alg.optimizer.state)
+            receipt["initial_learning_rate"] = runner.alg.learning_rate
             receipt["physical_episode_restored"] = False
             initial = {k:v.detach().cpu().clone() for k,v in runner.alg.policy.state_dict().items()}
             runner.save(str(args.output/"model_initial.pt"))
             receipt["initial_checkpoint_sha256"] = sha(args.output/"model_initial.pt")
             original_log = runner.log
+            max_iteration_time = 0.
             def log_progress(values,*log_args,**log_kwargs):
+                nonlocal max_iteration_time
                 original_log(values,*log_args,**log_kwargs)
+                for tag, value in getattr(runner.alg, "smoothness_metrics", {}).items():
+                    runner.writer.add_scalar(tag, value, values["it"])
+                if args.training_profile.startswith("foundation-jump-"):
+                    from wheeled_tasks.wheelbipe_port.mixed_curriculum import rollout_metrics
+                    storage = runner.alg.storage
+                    rollout = rollout_metrics(env.task_schedule.role, storage.advantages,
+                            storage.rewards, storage.returns, env.task_schedule.tasks,
+                            learning=recovery_mask.learning if recovery_mask is not None else None)
+                    for tag, value in rollout.items():
+                        runner.writer.add_scalar(tag, value, values["it"])
+                    if env.terrain_objectives is not None:
+                        rms = torch.stack([rollout["MixedRollout/"+task+"/advantage_rms"] for task in env.task_schedule.tasks])
+                        median = rms.median().clamp_min(1e-8)
+                        for task,value in zip(env.task_schedule.tasks,rms):
+                            ratio = float(value/median)
+                            advantage_streak[task] = advantage_streak[task]+1 if ratio > 3. else 0
+                            runner.writer.add_scalar("Retention/"+task+"/advantage_ratio_to_median",ratio,values["it"])
+                            runner.writer.add_scalar("Retention/"+task+"/advantage_warning",int(advantage_streak[task] >= 500),values["it"])
+                            if advantage_streak[task] == 500:
+                                print("RETENTION WARNING "+json.dumps(dict(task=task,advantage_ratio=ratio,consecutive_updates=500)),flush=True)
+                    if env.jump_observer.sequence is not None:
+                        for tag, value in env.jump_observer.sequence.metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.oscillation is not None:
+                        for tag, value in env.oscillation.take_metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.body_ringing is not None:
+                        for tag, value in env.body_ringing.take_metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.cornering is not None:
+                        for tag, value in env.cornering.take_metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.terrain_objectives is not None:
+                        for tag,value in env.terrain_objectives.metrics().items():
+                            runner.writer.add_scalar(tag,value,values["it"])
+                    if env.terrain_objectives is not None and "balls" in cfg.port_mixed_spec:
+                        field = (env.ball_field.diagnostics(env.terrain.env_origins)
+                            if env.ball_field is not None else dict(count=0, simulated_bodies=0))
+                        receipt["ball_field_update_sample"] = field
+                        runner.writer.add_scalar("BallField/simulated_bodies",field["simulated_bodies"],values["it"])
+                        if field["simulated_bodies"]:
+                            receipt["ball_speed_update_sample_peak_m_s"] = max(
+                                receipt.get("ball_speed_update_sample_peak_m_s",0.),field["maximum_speed_m_s"])
+                            for key in ("maximum_speed_m_s","minimum_z_m","finite_native_states"):
+                                runner.writer.add_scalar("BallField/update_sample/"+key,field[key],values["it"])
                 # Keep timing in the same event stream as the original RSL
                 # collection/learning metrics; setup/checkpoint IO is separate.
                 iteration_time = values["collection_time"]+values["learn_time"]
+                max_iteration_time = max(max_iteration_time, iteration_time)
                 runner.writer.add_scalar("Perf/iteration_time_s",iteration_time,values["it"])
+                if recovery_mask is not None:
+                    runner.writer.add_scalar("StepUp/passive_excluded_rollout_samples",
+                        recovery_mask.metrics["script_or_blend_transitions"], values["it"])
                 runner.writer.add_scalar("Perf/physics_steps_per_update",24*cfg.decimation,values["it"])
+                runner.writer.add_scalar("Perf/feedback_steps_per_update",24*cfg.decimation//env.feedback_substeps,values["it"])
                 runner.writer.add_scalar("Port/constraint_gap_hard_limit_enabled",int(gap_limit is not None),values["it"])
                 if gap_limit is not None:
                     runner.writer.add_scalar("Port/constraint_gap_limit_m",gap_limit,values["it"])
@@ -286,7 +603,7 @@ def main():
                     body_angular_speed_running_peak_rad_s=float(env.port_body_angular_speed_peak),
                     peak_diagnostic=getattr(env,"port_peak_diagnostic",None),
                     last_collection_time_s=values["collection_time"],last_learning_time_s=values["learn_time"],
-                    last_iteration_time_s=iteration_time)
+                    last_iteration_time_s=iteration_time,max_iteration_time_s=max_iteration_time)
                 if completed==start_completed+1:
                     updated = runner.alg.policy.state_dict()
                     receipt["first_update_changed_policy_tensors"] = [k for k,v in initial.items()
@@ -298,8 +615,18 @@ def main():
                     raise ValueError("Nonfinite PPO losses")
                 check_constraint_gap(peak,gap_limit,"PPO")
                 if managed is not None:
+                    if args.iteration_time_limit_s is not None and iteration_time >= args.iteration_time_limit_s:
+                        receipt["iteration_time_limit_violation"] = dict(update=completed, seconds=iteration_time,
+                            limit_s=args.iteration_time_limit_s)
+                        managed.stop.reason = "ppo_iteration_time_limit"
                     managed.after_update(completed)
+                    retention_interval = getattr(cfg,"port_mixed_spec",{}).get("retention",{}).get("every_updates",0)
+                    retention_due = retention_interval and completed % retention_interval == 0
+                    if (completed % args.save_interval == 0 or retention_due) and completed < args.iterations:
+                        receipt["latest_review_checkpoint"] = str(managed.review_checkpoint())
+                        save(path,receipt)
                     active,paused = managed.control.elapsed()
+                    runner.writer.add_scalar("TrainControl/pause_count",managed.control.state["pause_count"],completed)
                     runner.writer.add_scalar("TrainControl/active_seconds",active,completed)
                     runner.writer.add_scalar("TrainControl/paused_seconds",paused,completed)
             runner.log = log_progress
@@ -312,8 +639,12 @@ def main():
             runner.save = save_progress
             if managed is None:
                 env.set_training_progress(iteration=0)
+            fresh = args.resume is None and args.continue_from is None
+            # The timed high-stance and forward inputs must start at episode zero.
+            random_episode_age = fresh and getattr(env, "step_up_observer", None) is None
+            receipt["initial_episode_age_randomized"] = random_episode_age
             runner.learn(num_learning_iterations=args.iterations-start_completed,
-                init_at_random_ep_len=args.resume is None)
+                init_at_random_ep_len=random_episode_age)
             final = runner.alg.policy.state_dict()
             changed = [k for k,v in initial.items() if not torch.equal(v,final[k].detach().cpu())]
             finite = all(torch.isfinite(v).all() for v in final.values())
@@ -322,7 +653,7 @@ def main():
             last = args.output/f"model_{runner.current_learning_iteration}.pt"
             receipt.update(status="training_complete",completed_updates=args.iterations,
                 latest_checkpoint=str(last),checkpoint_sha256=sha(last),
-                fresh_initial_optimizer_state_count=0 if args.resume is None else None,
+                fresh_initial_optimizer_state_count=0 if args.resume is None and args.continue_from is None else None,
                 final_optimizer_state_count=len(runner.alg.optimizer.state),
                 changed_policy_tensors=changed,policy_tensors_finite=bool(finite),
                 max_constraint_gap_m=float(env.port_constraint_gap_peak),
@@ -330,7 +661,7 @@ def main():
             if managed is not None:
                 endpoint_phase = "completed"
         else:
-            runner = OnPolicyRunner(wrapped,agent.to_dict(),log_dir=None,device=args.device)
+            runner = OnPolicyRunner(runner_env,agent_cfg,log_dir=None,device=args.device)
             runner.load(str(args.checkpoint),load_optimizer=False)
             actor = runner.get_inference_policy(device=args.device)
             # Cold command cases use the same source observation/reward path.
@@ -348,7 +679,8 @@ def main():
                 reset_count = 0
                 for step in range(args.steps):
                     with torch.inference_mode():
-                        observations,reward,done,extras = wrapped.step(actor(observations))
+                        actor_input = observations["policy"] if full_course else observations
+                        observations,reward,done,extras = wrapped.step(actor(actor_input))
                     reset_count += int(done.sum())
                     velocities.append(env.robot.data.root_lin_vel_b[:,0].clone())
                     angular.append(env.robot.data.root_ang_vel_b[:,2].clone())

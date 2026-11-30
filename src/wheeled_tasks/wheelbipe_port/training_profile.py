@@ -8,16 +8,173 @@ import math
 from pathlib import Path
 
 PROFILE_PATH = Path(__file__).resolve().parents[3]/"contracts/wheelbipe_foundation_repair_v1.json"
+STEP_UP_PROFILE = "foundation-jump-v15"
+FULL_CURRICULUM_PROFILE = "foundation-jump-v20"
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
-                 "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json")}
+                 "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
+                 "foundation-jump-v1": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v1.json"),
+                 "foundation-jump-v2": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v2.json"),
+                 "foundation-jump-v3": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v3.json"),
+                 "foundation-jump-v4": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v4.json"),
+                 "foundation-jump-v5": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v5.json"),
+                 "foundation-jump-v6": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v6.json"),
+                 "foundation-jump-v7": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v7.json"),
+                 "foundation-jump-v8": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v8.json"),
+                 "foundation-jump-v9": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v9.json"),
+                 "foundation-jump-v10": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v10.json"),
+                 "foundation-jump-v11": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v11.json"),
+                 "foundation-jump-v12": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v12.json"),
+                 "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json"),
+                 STEP_UP_PROFILE: PROFILE_PATH.with_name("wheelbipe_foundation_jump_v15.json"),
+                 FULL_CURRICULUM_PROFILE: PROFILE_PATH.with_name("wheelbipe_full_curriculum_v20.json")}
+SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE)
+POLICY_HZ = 50
+PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
 
 
-def specification(name="foundation-v1"):
-    return json.loads(PROFILE_PATHS[name].read_text())
+def physics_frequency(spec, requested=None):
+    """Select the native plant rate without changing the policy clock."""
+    model_hz = spec.get("native_physics_hz")
+    if model_hz is None and "real2sim" in spec:
+        model_hz = spec.get("physics_and_feedback_pd_hz", 200)
+    native_hz = (model_hz or 200) if requested is None else requested
+    if native_hz not in PHYSICS_CHOICES or (model_hz is not None and native_hz != model_hz):
+        raise ValueError(f"This profile requires --physics-hz {model_hz or PHYSICS_CHOICES}")
+    return native_hz
 
 
-def profile_sha256(name="foundation-v1"):
-    return hashlib.sha256(PROFILE_PATHS[name].read_bytes()).hexdigest()
+def apply_simulation_clock(cfg, native_hz):
+    cfg.sim.dt = 1./native_hz
+    cfg.decimation = cfg.sim.render_interval = native_hz//POLICY_HZ
+
+
+def solver_settings(spec, *, solver_type=None, position_iterations=None, velocity_iterations=None,
+                    default_position_iterations=12, default_velocity_iterations=6):
+    """Resolve explicit CLI choices over the frozen profile's solver defaults."""
+    defaults = spec.get("physics_solver", {})
+    kind = defaults.get("type", "tgs") if solver_type is None else solver_type
+    position = (defaults.get("position_iterations", default_position_iterations)
+                if position_iterations is None else position_iterations)
+    velocity = (defaults.get("velocity_iterations", default_velocity_iterations)
+                if velocity_iterations is None else velocity_iterations)
+    if (kind not in ("tgs", "pgs") or type(position) is not int or type(velocity) is not int
+            or not 1 <= position <= 255 or not 0 <= velocity <= 255):
+        raise ValueError("PhysX solver requires tgs/pgs, 1..255 position and 0..255 velocity iterations")
+    return dict(type=kind, position_iterations=position, velocity_iterations=velocity)
+
+
+def specification(name="foundation-v1", course_updates=None, *, step_up_fraction=None, step_up_noise_std=None):
+    if name != STEP_UP_PROFILE and (step_up_fraction is not None or step_up_noise_std is not None):
+        raise ValueError("Step-up sampling overrides require the V15 profile")
+    spec = json.loads(PROFILE_PATHS[name].read_text())
+    if name == STEP_UP_PROFILE:
+        overlay = spec
+        if (overlay["schema"] != "wheelbipe-foundation-jump-v15"
+                or overlay["base_profile"] != "foundation-jump-v12"):
+            raise ValueError("Step-up requires the V12 base contract")
+        spec = specification(overlay["base_profile"])
+        fraction = overlay["platform_fraction"] if step_up_fraction is None else step_up_fraction
+        if not 0. < fraction < 1.:
+            raise ValueError("The step-up fraction must be between 0 and 1")
+        if step_up_noise_std is not None:
+            if not 0. < step_up_noise_std <= 1.:
+                raise ValueError("Step-up exploration standard deviation must be in (0, 1]")
+            spec["ppo_overrides"]["init_noise_std"] = step_up_noise_std
+        spec.update(schema=overlay["schema"], status="step_up_unqualified",
+                    platform=overlay["platform"], base_profile=overlay["base_profile"])
+        spec["changes"] = [
+            "Add chassis-first ascent to the V12 plant and six-axis policy interface.",
+            f"Share the pool with all V12 tasks; dedicate {fraction:.1%} to staged 15–27 cm platforms.",
+            "Command the highest ordinary stance at reset. For full ascents, ramp the forward request after a stand period.",
+            "Practice recovery on the flat floor before adding deck recoveries and full ascents.",
+            "Place wheels rearward and allow a passive reset prelude before policy recovery. Keep ordinary forward and height commands on deck.",
+            "Complete the ascent window through contact and transient falls; reward independent geometric and support progress.",
+        ]
+        spec["tasks"].insert(spec["tasks"].index("slope"), "platform")
+        spec["task_fractions"] = {key: value*(1.-fraction) for key, value in spec["task_fractions"].items()}
+        spec["task_fractions"]["platform"] = fraction
+    if name == FULL_CURRICULUM_PROFILE:
+        overlay = spec
+        if overlay["schema"] != "wheelbipe-full-curriculum-v20" or overlay["base_profile"] != STEP_UP_PROFILE:
+            raise ValueError("V20 requires the complete staged step-up and ground-recovery course")
+        spec = specification(STEP_UP_PROFILE)
+        for key in ("balls", "caps", "performance_adjustments", "numerical_adjustments", "interpretation",
+                    "course_scaling_policy"):
+            spec.pop(key, None)
+        spec.update(overlay, status="rigid_full_curriculum")
+        if ("caps" in spec or "balls" in spec or len(spec["tasks"]) != 13 or "balls" in spec["tasks"]
+                or "balls" in spec["task_fractions"]
+                or any(name.startswith(("ball_", "balls_")) for name in spec["terrain_reward_weights"])):
+            raise ValueError("V20 requires 13 mixed tasks without ball-field allocation or rewards")
+    if course_updates is None:
+        return spec
+    if name not in SCALABLE or type(course_updates) is not int or course_updates <= 0:
+        raise ValueError("Course scaling requires a scalable mixed profile and a positive update budget")
+    original = spec["total_updates"]
+    scale = lambda update: round(update*course_updates/original)
+    for row in spec["phases"]:
+        row["start_update"] = scale(row["start_update"])
+    starts = [row["start_update"] for row in spec["phases"]]
+    if len(set(starts)) != len(starts) or max(starts) >= course_updates:
+        raise ValueError("Course budget is too short to retain every phase")
+    spec["special_mode_starts"] = {key:scale(value) for key,value in spec["special_mode_starts"].items()}
+    jump = spec["jump"]
+    jump["difficulty_full_update"] = scale(jump["difficulty_full_update"])
+    for key in ("start_update","full_update"):
+        jump["moving_jump"][key] = scale(jump["moving_jump"][key])
+    if "platform" in spec:
+        for key in ("start_update","full_update"):
+            spec["platform"]["unlock"][key] = scale(spec["platform"]["unlock"][key])
+        if "recovery_practice" in spec["platform"]:
+            practice = spec["platform"]["recovery_practice"]
+            practice["enable_update"] = scale(practice["enable_update"])
+            practice["deck_ramp_updates"] = list(map(scale, practice["deck_ramp_updates"]))
+    if "slope" in spec:
+        for name in ("slope", "step_down", "bump"):
+            for key in ("start_update", "full_update"):
+                spec[name]["unlock"][key] = scale(spec[name]["unlock"][key])
+        spec["slope"]["spin"]["rpm_ramp"] = list(map(scale, spec["slope"]["spin"]["rpm_ramp"]))
+        spec["slope"]["spin"]["late_update"] = scale(spec["slope"]["spin"]["late_update"])
+        for key in ("probability_ramp", "angle_limit_ramp"):
+            spec["slope"]["jump"][key] = list(map(scale, spec["slope"]["jump"][key]))
+        spec["step_down"]["speed_ramp"] = list(map(scale, spec["step_down"]["speed_ramp"]))
+        spec["balls"]["coverage_ramp"] = list(map(scale, spec["balls"]["coverage_ramp"]))
+        spec["retention"]["every_updates"] = max(1, scale(spec["retention"]["every_updates"]))
+    if (jump["difficulty_full_update"] <= 0
+            or jump["moving_jump"]["start_update"] >= jump["moving_jump"]["full_update"]):
+        raise ValueError("Course budget collapses the jump progression")
+    spec["total_updates"] = course_updates
+    spec["course_scaling"] = dict(source_total_updates=original,total_updates=course_updates,
+        method="linear update milestones; physical episode timing, task quotas and reward scales unchanged")
+    return spec
+
+
+def profile_sha256(name="foundation-v1", course_updates=None, *, step_up_fraction=None, step_up_noise_std=None):
+    if (course_updates is None and name not in (STEP_UP_PROFILE, FULL_CURRICULUM_PROFILE)
+            and step_up_fraction is None and step_up_noise_std is None):
+        return hashlib.sha256(PROFILE_PATHS[name].read_bytes()).hexdigest()
+    spec = specification(name, course_updates, step_up_fraction=step_up_fraction, step_up_noise_std=step_up_noise_std)
+    return hashlib.sha256(json.dumps(spec,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+
+
+def apply_control_overrides(cfg, *, kp=None, kd=None, overtravel=None, overtravel_scope=None,
+                            tuck_mode=None, tuck_gain=None, tuck_cap_nm=None):
+    """Keep training and independent evaluation on the same actuator contract."""
+    from .training_contract import leg_pd_gains, target_overtravel_rad
+    from .control import validate_tuck_compensation
+    cfg.port_leg_kp,cfg.port_leg_kd = leg_pd_gains(
+        cfg.port_leg_kp if kp is None else kp,cfg.port_leg_kd if kd is None else kd)
+    if overtravel is not None:
+        cfg.port_leg_target_overtravel_rad = target_overtravel_rad(overtravel)
+    if overtravel_scope is not None:
+        if overtravel_scope not in ("all","jump-request"):
+            raise ValueError("Virtual target overtravel scope must be all or jump-request")
+        cfg.port_leg_target_overtravel_scope = overtravel_scope
+    settings = deepcopy(cfg.port_tuck_spring_compensation)
+    for key,value in (("mode",tuck_mode),("gain",tuck_gain),("cap_nm",tuck_cap_nm)):
+        if value is not None:
+            settings[key] = value
+    cfg.port_tuck_spring_compensation = validate_tuck_compensation(settings)
 
 
 def phase_for_update(completed_updates, spec=None):
@@ -30,7 +187,8 @@ def phase_for_update(completed_updates, spec=None):
 
 def apply_phase(cfg, completed_updates, spec=None):
     if spec is None:
-        spec = specification(getattr(cfg,"port_training_profile","foundation-v1"))
+        spec = specification(getattr(cfg,"port_training_profile","foundation-v1"),
+                             getattr(cfg,"port_course_updates",None))
     phase = phase_for_update(completed_updates, spec)
     cfg.commands.ranges.lin_vel_x = (-phase["vx_max_m_s"], phase["vx_max_m_s"])
     cfg.commands.ranges.ang_vel_z = (-phase["yaw_max_rad_s"], phase["yaw_max_rad_s"])
@@ -42,19 +200,61 @@ def apply_phase(cfg, completed_updates, spec=None):
     return phase
 
 
-def configure_profile(cfg, name):
+def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, step_up_noise_std=None):
     if name not in ("legacy", *PROFILE_PATHS):
         raise ValueError("Unknown Wheelbipe training profile: "+name)
     cfg.port_training_profile = name
+    cfg.port_course_updates = course_updates
+    from .control import DEFAULT_TUCK_COMPENSATION
+    cfg.port_leg_target_overtravel_rad = 0.
+    cfg.port_leg_target_overtravel_scope = "all"
+    cfg.port_tuck_spring_compensation = deepcopy(DEFAULT_TUCK_COMPENSATION)
     cfg.port_gas_feedforward = True
     cfg.port_reward_motor_only = False
     cfg.port_review_updates = ()
     cfg.port_behavior_auto_exit_enabled = False
+    cfg.port_real2sim = None
+    cfg.port_ppo_overrides = {}
+    cfg.port_motion = None
     if name == "legacy":
+        if course_updates is not None:
+            raise ValueError("Legacy training does not support course scaling")
+        if step_up_fraction is not None or step_up_noise_std is not None:
+            raise ValueError("Step-up sampling overrides require the V15 profile")
         return
-    spec = specification(name)
-    cfg.port_profile_sha256 = profile_sha256(name)
+    step_up = dict(step_up_fraction=step_up_fraction, step_up_noise_std=step_up_noise_std)
+    spec = specification(name,course_updates,**step_up)
+    cfg.port_profile_sha256 = profile_sha256(name,course_updates,**step_up)
+    if "real2sim" in spec:
+        from .real2sim import load
+        cfg.port_real2sim = load(spec["real2sim"])
+    if name in ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE):
+        from .real2sim import V11_SCHEMA
+        calibration = cfg.port_real2sim or {}
+        if (calibration.get("schema") != V11_SCHEMA
+                or spec.get("native_physics_hz") != calibration["leg_transmission"]["native_physics_hz"]
+                or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
+            raise ValueError(f"{name} requires the complete V11 real2sim calibration contract")
+    elif name == FULL_CURRICULUM_PROFILE:
+        from .real2sim import V20_RIGID_SCHEMA
+        calibration = cfg.port_real2sim or {}
+        if (calibration.get("schema") != V20_RIGID_SCHEMA
+                or spec["native_physics_hz"] != spec["feedback_pd_hz"]
+                or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
+            raise ValueError("V20 requires the rigid identified drivetrain at its 200 Hz feedback clock")
+    cfg.port_ppo_overrides = dict(spec.get("ppo_overrides", {}))
+    if set(cfg.port_ppo_overrides) - {"init_noise_std"}:
+        raise ValueError("Only the declared PPO init_noise_std override is supported")
     cfg.port_gas_feedforward = spec["gas_cancellation_feedforward"]
+    if "control" in spec:
+        from .control import validate_tuck_compensation
+        control = spec["control"]
+        cfg.port_leg_kp = control["leg_kp_nm_per_rad"]
+        cfg.port_leg_kd = control["leg_kd_nm_s_per_rad"]
+        cfg.port_leg_target_overtravel_rad = control["virtual_pair_overtravel_rad"]
+        cfg.port_leg_target_overtravel_scope = control["virtual_pair_overtravel_scope"]
+        cfg.port_tuck_spring_compensation = deepcopy(validate_tuck_compensation(
+            control["tuck_spring_compensation"]))
     cfg.port_reward_motor_only = True
     # User 2026-11-03: behavior diagnostics must never interrupt PPO. Historical
     # v1 review metadata remains immutable but no longer schedules learner exits.
@@ -67,12 +267,31 @@ def configure_profile(cfg, name):
     # yaw sampling is narrow. Train explicit yaw commands in every new phase.
     cfg.commands.heading_command = False
     cfg.commands.rel_heading_envs = 0.
-    for name, mode in cfg.commands.special_modes.items():
-        mode.iteration_start = spec["special_mode_starts"].get(name, spec["total_updates"])
+    for mode_name, mode in cfg.commands.special_modes.items():
+        mode.iteration_start = spec["special_mode_starts"].get(mode_name, spec["total_updates"])
     cfg.use_leg_random_start = True
     cfg.events.reset_base.params["pose_range"] = {}
     cfg.events.reset_base.params["velocity_range"] = {}
     apply_phase(cfg, 0, spec)
+    if name.startswith("foundation-jump-"):
+        from .mixed_curriculum import reward_names, validate
+        validate(spec)
+        cfg.port_mixed_spec = spec
+        cfg.rewards.update({key: 1. for key in reward_names(spec)})
+        cfg.rewards.update(spec.get("terrain_reward_weights", {}))
+        cfg.rewards.update(spec.get("oscillation", {}).get("reward_weights", {}))
+        cfg.rewards.update(spec.get("cornering", {}).get("reward_weights", {}))
+        if "motion" in spec:
+            from .motion import observation_contract
+            cfg.port_motion = deepcopy(spec["motion"])
+            cfg.rewards.update(spec["motion_reward_weights"])
+            cfg.observation_space = observation_contract(spec)["actor_dim"]
+            # The source's auxiliary policy_hist remains one frame. The
+            # adapter owns the tick-aware history returned as policy below.
+            cfg.use_frame_stack = False
+        if "balls" in spec and hasattr(cfg, "sim"):
+            for key, value in spec["balls"]["physx_buffers"].items():
+                setattr(cfg.sim.physx, key, value)
 
 
 def electrical_reward_terms(motor, velocity, previous, before_previous):

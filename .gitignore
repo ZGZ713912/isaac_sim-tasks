@@ -46,6 +46,7 @@ events.out.tfevents.*
 *.markdown
 !**/README.md
 !/AGENTS.md
+!/CLAUDE.md
 !/assets/urdf_v40/evidence/V40_TRAINING_DESIGN.md
 !/docs/**/*.md
 !/docs/**/*.mdx

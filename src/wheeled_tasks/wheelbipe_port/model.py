@@ -45,9 +45,18 @@ def authenticate_source():
     manifest = json.loads((VENDOR / "provenance.json").read_text())
     if manifest["source_commit"] != SOURCE_COMMIT:
         raise ValueError("Unexpected Wheelbipe source revision")
+    locations = manifest.get("documentation_locations", {})
+    if not set(locations).issubset(manifest["files_sha256"]):
+        raise ValueError("Relocated documentation is absent from the original source manifest")
     for relative, expected in manifest["files_sha256"].items():
-        path = (VENDOR / relative).resolve()
-        if not path.is_relative_to(VENDOR) or digest(path) != expected:
+        if relative in locations:
+            path = (ROOT / locations[relative]).resolve()
+            within = (Path(relative).suffix == ".md"
+                      and path.is_relative_to(ROOT / "docs/third_party/wheelbipe"))
+        else:
+            path = (VENDOR / relative).resolve()
+            within = path.is_relative_to(VENDOR)
+        if not within or not path.is_file() or digest(path) != expected:
             raise ValueError("Wheelbipe source changed: " + relative)
     return manifest
 
@@ -102,14 +111,27 @@ class ResetLookup:
 
 class PairedTargets:
     """Nearest shared winding with this asset's authenticated 40..110 branch."""
-    def __init__(self, gas_model, device):
+    def __init__(self, gas_model, device, overtravel_rad=0.):
+        import math
         import torch
+        if not math.isfinite(overtravel_rad) or not 0. <= overtravel_rad <= .35:
+            raise ValueError("Virtual pair-target overtravel must be within 0..0.35 rad")
         self.torch = torch
-        self.bounds = torch.tensor([[gas_model["sides"][side]["delta_rad"][i] for i in (0,-1)]
+        self.mechanical_bounds = torch.tensor([[gas_model["sides"][side]["delta_rad"][i] for i in (0,-1)]
             for side in ("left","right")],device=device,dtype=torch.float64)
+        # Only the equilibrium target changes. Native stops and actual-angle
+        # outward-torque protection remain bound to the mechanical geometry.
+        self.bounds = self.mechanical_bounds + self.mechanical_bounds.new_tensor([-overtravel_rad,overtravel_rad])
         self.sign = torch.tensor([1.,-1.],device=device,dtype=torch.float64)
 
-    def projection_cost(self, desired):
+    def _selected_bounds(self, desired, extended_mask):
+        if extended_mask is None:
+            return self.bounds
+        if extended_mask.shape != desired.shape[:-1] or extended_mask.dtype != self.torch.bool:
+            raise ValueError("Virtual target eligibility must be one boolean per environment")
+        return self.torch.where(extended_mask[...,None,None],self.bounds,self.mechanical_bounds)
+
+    def projection_cost(self, desired, *, extended_mask=None):
         """Squared discarded target distance in rad², per environment.
 
         Both axes share half of the relative-angle correction. Common rotation
@@ -119,17 +141,19 @@ class PairedTargets:
         """
         wanted = desired.double().unflatten(-1,(2,2))
         delta = self.sign*(wanted[...,1]-wanted[...,0])
-        discarded = delta-delta.clamp(self.bounds[:,0],self.bounds[:,1])
+        bounds = self._selected_bounds(desired,extended_mask)
+        discarded = delta-delta.clamp(bounds[...,0],bounds[...,1])
         return (.5*discarded.square().sum(-1)).to(desired.dtype)
 
-    def __call__(self, desired, current):
+    def __call__(self, desired, current, *, extended_mask=None):
         torch = self.torch
         if desired.shape!=current.shape or desired.shape[-1]!=4:
             raise ValueError("Paired targets require matching four-joint tensors")
         wanted = desired.double().unflatten(-1,(2,2))
         measured = current.double().unflatten(-1,(2,2))
         mean = wanted.mean(-1)
-        delta = (self.sign*(wanted[...,1]-wanted[...,0])).clamp(self.bounds[:,0],self.bounds[:,1])
+        bounds = self._selected_bounds(desired,extended_mask)
+        delta = (self.sign*(wanted[...,1]-wanted[...,0])).clamp(bounds[...,0],bounds[...,1])
         turns = torch.floor((measured.mean(-1)-mean)/(2.*torch.pi)+.5)
         hip = mean-self.sign*delta*.5+turns*(2.*torch.pi)
         auxiliary = mean+self.sign*delta*.5+turns*(2.*torch.pi)
@@ -147,6 +171,8 @@ class CollisionSupport:
             raise ValueError("Collision support belongs to a different CAD model")
         tensor = lambda value:torch.tensor(value,device=device,dtype=torch.float32)
         self.bounds = {b["name"]:(tensor(b["lower_m"]),tensor(b["upper_m"])) for b in bounds["bodies"]}
+        self._collision_shapes = {body["name"]:body["collisions"] for body in spec["bodies"]}
+        self._exact_vertices = {}
         self.eye = torch.eye(3,device=device)
         self.joints = []
         seen = {"base_link"}
@@ -168,7 +194,8 @@ class CollisionSupport:
             if not progressed:
                 raise ValueError("CAD joint graph is not a rooted tree")
 
-    def minimum_z(self,positions,root_quaternion_wxyz):
+    def body_frames(self, positions):
+        """Return body rotations and origins in the chassis frame."""
         torch = self.torch
         count = len(positions)
         rotations = {"base_link":self.eye.expand(count,3,3)}
@@ -183,12 +210,36 @@ class CollisionSupport:
                 motion = angle.cos()*self.eye+(1.-angle.cos())*outer+angle.sin()*skew
                 rotation = rotation@motion
             rotations[child],translations[child] = rotation,translation
+        return rotations, translations
+
+    def minimum_z(self,positions,root_quaternion_wxyz,*,body_names=None,exact=False):
+        torch = self.torch
+        rotations, translations = self.body_frames(positions)
         w,x,y,z = root_quaternion_wxyz.unbind(-1)
         vertical = torch.stack((2.*(x*z-w*y),2.*(y*z+w*x),1.-2.*(x*x+y*y)),-1)
         minima = []
         for name,(lower,upper) in self.bounds.items():
+            if body_names is not None and name not in body_names:
+                continue
             direction = (rotations[name].transpose(-2,-1)@vertical[:,:,None]).squeeze(-1)
+            if exact:
+                if name not in self._exact_vertices:
+                    vertices = []
+                    for shape in self._collision_shapes[name]:
+                        if shape["type"] != "mesh":
+                            raise ValueError("Exact collision support requires mesh vertices")
+                        points = torch.tensor([[float(v) for v in line.split()[1:4]]
+                            for line in (BUNDLE/shape["file"]).read_text().splitlines() if line.startswith("v ")],
+                            device=positions.device,dtype=positions.dtype)
+                        origin = positions.new_tensor(shape["origin"])
+                        vertices.append(points@origin[:3,:3].T+origin[:3,3])
+                    self._exact_vertices[name] = torch.cat(vertices)
+                minima.append((translations[name]*vertical).sum(-1)
+                    +(direction@self._exact_vertices[name].T).amin(-1))
+                continue
             center,half = (upper+lower)/2.,(upper-lower)/2.
             minima.append((translations[name]*vertical).sum(-1)+(direction*center).sum(-1)
                 -(direction.abs()*half).sum(-1))
+        if not minima:
+            raise ValueError("Collision support body selection is empty")
         return torch.stack(minima,-1).min(-1).values

@@ -13,12 +13,42 @@ sys.path.insert(0,str(ROOT/"src"))
 from wheeled_tasks.wheelbipe_port.training_contract import check_constraint_gap
 
 
+def generic_path(path, roots=()):
+    resolved = Path(path).resolve()
+    for name, base in [("isaac_wheeled_rl_train", ROOT), *roots]:
+        if resolved.is_relative_to(base):
+            return name + ":" + resolved.relative_to(base).as_posix()
+    raise ValueError("Path has no repository mapping; provide --path-root NAME=DIR")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint",type=Path,required=True)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--allow-pilot",action="store_true",help="Permit diagnostic exports before the full budget")
+    parser.add_argument("--rmcs-contract", type=Path)
+    parser.add_argument("--gas-model", type=Path)
+    parser.add_argument("--path-root", action="append", default=[], metavar="NAME=DIR")
     args = parser.parse_args()
+    if bool(args.rmcs_contract) != bool(args.gas_model):
+        parser.error("--rmcs-contract and --gas-model must be supplied together")
+    roots = []
+    for mapping in args.path_root:
+        name, separator, directory = mapping.partition("=")
+        if not separator or not name or any(c in name for c in ":/\\"):
+            parser.error("--path-root requires NAME=DIR with a repository name")
+        roots.append((name, Path(directory).resolve()))
+
+    path_name = lambda path: generic_path(path, roots)
+
+    def generic_values(value):
+        if isinstance(value, dict):
+            return {k: generic_values(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [generic_values(v) for v in value]
+        if isinstance(value, str) and Path(value).is_absolute():
+            return path_name(value)
+        return value
     import numpy as np
     import torch
     import onnx
@@ -36,56 +66,98 @@ def main():
         raise ValueError("Checkpoint differs from the completed training receipt")
     data = torch.load(source,map_location="cpu",weights_only=False)
     state = data["model_state_dict"]
-    # Same ELU actor from the original ordinary V14 PPO configuration. Infer
-    # dimensions from the authenticated state, then check the source topology.
-    layers = []
-    selected = sorted((int(k.split('.')[1]),k,v) for k,v in state.items() if k.startswith("actor.") and k.endswith(".weight"))
-    if [(v.shape[1],v.shape[0]) for _,_,v in selected]!=[(35,256),(256,128),(128,64),(64,6)]:
-        raise ValueError("Checkpoint is not the original V14 ELU 35→256→128→64→6 actor")
-    for i,(_,key,weight) in enumerate(selected):
-        layer = torch.nn.Linear(weight.shape[1],weight.shape[0])
-        layer.weight.data.copy_(weight)
-        layer.bias.data.copy_(state[key.removesuffix("weight")+"bias"])
-        layers.append(layer)
-        if i<len(selected)-1:
-            layers.append(torch.nn.ELU())
-    actor = torch.nn.Sequential(*layers).eval()
+    from wheeled_tasks.wheelbipe_port.motion import observation_contract,actor_from_state_dict
+    from wheeled_tasks.wheelbipe_port.training_profile import specification
+    profile = receipt.get("arguments",{}).get("training_profile","legacy")
+    observation_abi = observation_contract(None if profile == "legacy" else specification(profile))
+    if receipt["native"]["actor_dim"] != observation_abi["actor_dim"]:
+        raise ValueError("Receipt actor dimension differs from its observation history contract")
+    actor_dim = observation_abi["actor_dim"]
+    actor = actor_from_state_dict(state,actor_dim)
     # Source empirical normalization is disabled. Refuse a different policy
     # instead of silently dropping an inferred preprocessing layer.
     normalization = {k:v for k,v in state.items() if "obs_normalizer" in k}
     if normalization:
         raise ValueError("This source actor unexpectedly contains observation normalization")
+    checkpoint_path = path_name(source)
+    rmcs_contract = json.loads(args.rmcs_contract.read_text()) if args.rmcs_contract else None
+    header = None
+    if rmcs_contract is not None:
+        from generate_jump_policy_header import generate
+        header = generate(rmcs_contract, args.gas_model.read_bytes())
+        path_name(args.rmcs_contract)
+        path_name(args.gas_model)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True,exist_ok=False)
     target = args.output/"policy.onnx"
-    torch.onnx.export(actor,torch.zeros(1,35),str(target),input_names=["obs"],output_names=["actions"],
+    torch.onnx.export(actor,torch.zeros(1,actor_dim),str(target),input_names=["obs"],output_names=["actions"],
         dynamic_axes={"obs":{0:"batch"},"actions":{0:"batch"}},opset_version=17,dynamo=False)
     onnx.checker.check_model(str(target))
     session = ort.InferenceSession(str(target),providers=["CPUExecutionProvider"])
     rng = np.random.default_rng(107)
-    sample = rng.uniform(-5.,5.,size=(1024,35)).astype(np.float32)
+    sample = rng.uniform(-5.,5.,size=(1024,actor_dim)).astype(np.float32)
     with torch.inference_mode():
         expected = actor(torch.from_numpy(sample)).numpy()
     actual = session.run(None,{"obs":sample})[0]
     error = float(np.max(np.abs(actual-expected)))
     if not np.allclose(actual,expected,rtol=1e-5,atol=1e-5):
         raise ValueError(f"ONNX actor parity failed: {error}")
-    contract = dict(schema="wheelbipe-v202-onnx-contract-v1",checkpoint=str(source),
+    metadata = {}
+    header_sha = None
+    if rmcs_contract is not None:
+        model = onnx.load(str(target))
+        graph = model.graph.SerializeToString()
+        metadata = {entry.key: entry.value for entry in model.metadata_props}
+        policy_hz = rmcs_contract["policy_hz"]
+        if int(policy_hz) != policy_hz or policy_hz <= 0:
+            raise ValueError("RMCS policy_hz must be a positive integer")
+        metadata.update({
+            "wheelbipe_deployment_contract_sha256": rmcs_contract["deployment_contract_sha256"],
+            "rmcs_observation_contract_sha256": rmcs_contract["observation_contract_sha256"],
+            "leg_target_model_spec_sha256": rmcs_contract["model_spec_sha256"],
+            "rmcs_observation_version": rmcs_contract["observation_version"],
+            "rmcs_obs_normalization": "none",
+            "policy_hz": str(int(policy_hz)),
+            "pilot": "true" if args.allow_pilot else "false",
+            "rmcs_checkpoint_sha256": hashlib.sha256(content).hexdigest(),
+        })
+        onnx.helper.set_model_props(model, metadata)
+        onnx.checker.check_model(model)
+        onnx.save(model, str(target))
+        if onnx.load(str(target)).graph.SerializeToString() != graph:
+            raise ValueError("Writing metadata changed the ONNX graph")
+        restamped = ort.InferenceSession(str(target), providers=["CPUExecutionProvider"])
+        final = restamped.run(None, {"obs": sample})[0]
+        if actual.tobytes() != final.tobytes():
+            raise ValueError("Writing metadata changed inference values")
+        header_path = args.output / "jump_policy.hpp"
+        header_path.write_text(header)
+        header_sha = hashlib.sha256(header_path.read_bytes()).hexdigest()
+    contract = dict(schema="wheelbipe-v202-onnx-contract-v1",checkpoint=checkpoint_path,
         checkpoint_sha256=hashlib.sha256(content).hexdigest(),
         onnx_sha256=hashlib.sha256(target.read_bytes()).hexdigest(),completed_updates=receipt["completed_updates"],
         source_snapshot_sha256=receipt["source_snapshot_sha256"],
         asset_manifest_sha256=receipt["asset_manifest_sha256"],
         native=receipt["native"],actor="deterministic Gaussian mean; no teacher or previous policy",
-        obs_dim=35,action_dim=6,opset=17,parity_samples=len(sample),max_absolute_error=error,
+        obs_dim=actor_dim,observation_contract=observation_abi,action_dim=6,opset=17,parity_samples=len(sample),max_absolute_error=error,
         constraint_gap_limit_m=gap_limit,training_constraint_gap_peak_m=receipt["max_constraint_gap_m"],
         constraint_gap_hard_limit_enabled=gap_limit is not None,
         diagnostic_sampling_scope=receipt.get("diagnostic_sampling_scope","all physics steps; historical receipt"),
         behavior_qualified=False,hardware_mapping_verified=False,
-        observation_order="source V14 command(3), height(1), gyro(3), gravity(3), leg-relative-position(4), muted-wheel-position(2), joint-velocity(6), previous-action(6), control-mode(7)",
-        preprocessing="original V14 clip/scale and v2 sensor model; see params/env.yaml", 
+        observation_order="each 35D frame: source V14 command(3), height(1), gyro(3), gravity(3), leg-relative-position(4), muted-wheel-position(2), joint-velocity(6), previous-action(6), control-mode(7); flatten frames newest first",
+        preprocessing="original V14 clip/scale and v2 sensor model, then observation_contract history; repeat first frame on reset and append once per 20ms policy tick; see params/env.yaml",
         postprocessing="leg defaults + 0.5*action; wheels 10*action rad/s; v202 PD, physical spring, limits and measured wheel response required; cancellation FF is selected by native.gas_cancellation_feedforward",
         gas_cancellation_feedforward=receipt["native"].get("gas_cancellation_feedforward",True),
         deployment_requires_matching_low_level_control=True)
+    if rmcs_contract is not None:
+        contract.update(
+            rmcs_contract=dict(path=path_name(args.rmcs_contract),
+                sha256=hashlib.sha256(args.rmcs_contract.read_bytes()).hexdigest()),
+            gas_model=dict(path=path_name(args.gas_model),
+                sha256=hashlib.sha256(args.gas_model.read_bytes()).hexdigest()),
+            header_sha256=header_sha, metadata=metadata, metadata_graph_unchanged=True,
+            metadata_bitwise_parity_samples=len(sample), pilot=bool(args.allow_pilot))
+    contract = generic_values(contract)
     # The textual order above is checked against dimensions rather than being
     # used as executable preprocessing; exact per-field scales remain in YAML.
     (args.output/"contract.json").write_text(json.dumps(contract,indent=2)+"\n")

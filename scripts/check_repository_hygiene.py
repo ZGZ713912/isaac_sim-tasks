@@ -5,24 +5,18 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 
 LOCAL_ROOTS = {".codex", ".opencode", ".tools", "report", "reports", "results", "models", "runs", "logs"}
 MARKDOWN_SUFFIXES = {".md", ".mdx", ".markdown"}
 NOTICES = {"LICENSE.md", "NOTICE.md", "THIRD_PARTY_NOTICES.md"}
-# These upstream documents are authenticated by wheelbipe/provenance.json.
-# Keep their original paths and bytes alongside the imported source.
-AUTHENTICATED_SOURCE_DOCUMENTS = {
-    "third_party/wheelbipe/src/agent_tasks/direct/wheelbipe/ENV_LAYERS.md",
-    "third_party/wheelbipe/src/agent_tasks/direct/wheelbipe/README.md",
-    "third_party/wheelbipe/src/agent_tasks/direct/wheelbipe/TASK_TEMPLATE.md",
-}
 RUN_DOCUMENT = re.compile(
     r"(?:^|_)(?:REPORT|REVIEW|AUDIT|STATUS|RECEIPT|RESULT|DRAFT|CANDIDATE|PILOT|LAUNCH|RUNNING)(?:_|$)",
     re.IGNORECASE,
 )
 GENERATED_SUFFIXES = {".pt", ".pth", ".ckpt", ".onnx", ".safetensors", ".log", ".bundle", ".patch", ".zip", ".tar", ".tgz"}
+CONVENTION_FILES = ("AGENTS.md", "CLAUDE.md")
 
 
 def violation(filename: str) -> str | None:
@@ -34,7 +28,7 @@ def violation(filename: str) -> str | None:
     if path.suffix.lower() in GENERATED_SUFFIXES or filename.endswith(".tar.gz"):
         return "generated checkpoints, logs and archives must stay local"
     if path.suffix.lower() in MARKDOWN_SUFFIXES:
-        if filename in {"AGENTS.md", "README.md"} or path.name in NOTICES or filename in AUTHENTICATED_SOURCE_DOCUMENTS:
+        if filename in {"AGENTS.md", "CLAUDE.md", "README.md"} or path.name in NOTICES:
             return None
         if path.name == "README.md" and path.parts[0] in {"assets", "model", "tools"}:
             return None
@@ -52,16 +46,43 @@ def violation(filename: str) -> str | None:
     return None
 
 
+def convention_mirror_violation(root: Path) -> str | None:
+    """AGENTS.md and CLAUDE.md must be byte-identical and both tracked."""
+    contents = {}
+    for name in CONVENTION_FILES:
+        path = root / name
+        if not path.is_file():
+            return f"{name} is missing; AGENTS.md and CLAUDE.md must both exist"
+        contents[name] = path.read_bytes()
+    if not contents["AGENTS.md"].strip():
+        return "AGENTS.md is empty"
+    if contents["AGENTS.md"] != contents["CLAUDE.md"]:
+        return "CLAUDE.md is not byte-identical to AGENTS.md; copy AGENTS.md to CLAUDE.md"
+    staged = {}
+    for name in CONVENTION_FILES:
+        result = subprocess.run(["git", "cat-file", "blob", f":{name}"], cwd=root, capture_output=True)
+        if result.returncode != 0:
+            return f"{name} is not tracked; stage it with git add {name}"
+        staged[name] = result.stdout
+    if staged["AGENTS.md"] != staged["CLAUDE.md"]:
+        return "staged AGENTS.md and CLAUDE.md differ; stage both after syncing"
+    return None
+
+
 def main() -> int:
     if len(sys.argv) != 1:
         print("usage: python scripts/check_repository_hygiene.py", file=sys.stderr)
         return 2
-    names = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+    root = Path(__file__).resolve().parents[1]
+    names = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode().split("\0")
     failures = [(name, violation(name)) for name in names if name]
     failures = [(name, reason) for name, reason in failures if reason]
+    mirror = convention_mirror_violation(root)
     for name, reason in failures:
         print(f"{name}: {reason}", file=sys.stderr)
-    if failures:
+    if mirror:
+        print(f"conventions: {mirror}", file=sys.stderr)
+    if failures or mirror:
         print("Keep AI reports in .codex/report/ or .opencode/report/ and unstage them.", file=sys.stderr)
         return 1
     print("Repository hygiene: no local AI output is tracked.")

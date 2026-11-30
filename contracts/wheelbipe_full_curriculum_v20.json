@@ -1,0 +1,27 @@
+{
+  "schema": "wheelbipe-full-curriculum-v20",
+  "base_profile": "foundation-jump-v15",
+  "total_updates": 20000,
+  "native_physics_hz": 200,
+  "feedback_pd_hz": 200,
+  "policy_hz": 50,
+  "real2sim": "contracts/wheelbipe_real2sim_v20.json",
+  "physics_solver": {
+    "type": "tgs",
+    "position_iterations": 64,
+    "velocity_iterations": 0
+  },
+  "ppo_workload": {
+    "num_steps_per_env": 24,
+    "num_learning_epochs": 5,
+    "num_mini_batches": 4,
+    "actor_hidden_dims": [256, 128, 64],
+    "critic_hidden_dims": [256, 128, 64]
+  },
+  "initialization": "Fresh actor, critic and empty Adam; cold resume only within the same frozen session and budget.",
+  "changes": [
+    "Keep the complete mixed curriculum, including the V16 phased floor and deck recovery and 15–27 cm chassis-first ascent.",
+    "Use native PPO and rigid 1:1 leg drive with full per-axis native armature. Use the identified DM feedback, wheel response and physical gas spring.",
+    "Run the 13 fixed task lanes with no ball field, lane, schedule, or reward. Preserve the inherited joint and wheel torque limits."
+  ]
+}

@@ -6,6 +6,7 @@ import json
 
 from .model import ACTIVE, BUNDLE, JOINT_ALIASES, ROOT
 from .training_contract import DEFAULT_LEG_ARMATURE_KG_M2
+from .control import DEFAULT_TUCK_COMPENSATION
 from isaaclab.assets import ArticulationCfg
 from isaaclab.actuators import IdealPDActuatorCfg
 import isaaclab.sim as sim
@@ -15,6 +16,16 @@ from agent_tasks.direct.wheelbipe.wheelbipe_V14.env_cfg import (
 )
 
 
+def wheel_actuator_properties(response):
+    native = response.native_parameters()
+    return {
+        "armature": {JOINT_ALIASES[name]: value for name, value in native["armature"].items()},
+        "friction": {JOINT_ALIASES[name]: value for name, value in native["frictionloss"].items()},
+        "dynamic_friction": {JOINT_ALIASES[name]: value for name, value in native["dynamic_friction"].items()},
+        "viscous_friction": 0.,
+    }
+
+
 def configure(cfg):
     from wheeled_tasks.chassis.full_robot_v202 import FullRobotV202
     asset = FullRobotV202()
@@ -22,7 +33,6 @@ def configure(cfg):
     # vehicle probe, independently of the training curriculum.
     _, response = asset.components(1, "cpu")
     friction = asset.leg_friction(1, "cpu")
-    native = response.native_parameters()
     aliases = lambda names: [JOINT_ALIASES[n] for n in names]
     legs = [ACTIVE[i] for i in (0,1,3,4)]
     wheels = [ACTIVE[i] for i in (2,5)]
@@ -45,11 +55,7 @@ def configure(cfg):
             joint_vel={".*":0.}),
         actuators={
             "legs_act":actuator(legs,friction.native_effort_limit,armature=DEFAULT_LEG_ARMATURE_KG_M2),
-            "wheel":actuator(wheels,response.native_effort_limit,
-                armature={JOINT_ALIASES[n]:native["armature"][n] for n in wheels},
-                friction={JOINT_ALIASES[n]:native["frictionloss"][n] for n in wheels},
-                dynamic_friction={JOINT_ALIASES[n]:native["dynamic_friction"][n] for n in wheels},
-                viscous_friction=0.),
+            "wheel":actuator(wheels, response.native_effort_limit, **wheel_actuator_properties(response)),
             "legs_inact":actuator(passive,100.,damping=.002,armature=0.,friction=0.,dynamic_friction=0.),
             "spring":actuator(springs,1500.,damping=.002,armature=0.,friction=0.,dynamic_friction=0.),
         },soft_joint_pos_limit_factor=1.)
@@ -68,6 +74,9 @@ def configure(cfg):
     cfg.spring_settings = dict(mode="measured",constant_force=0.,random_force=None,damping=False)
     cfg.leg_action_scale = .5  # preserve the Wheelbipe action parameterization
     cfg.port_leg_kp,cfg.port_leg_kd = 160.,2.5
+    cfg.port_leg_target_overtravel_rad = 0.
+    cfg.port_leg_target_overtravel_scope = "all"
+    cfg.port_tuck_spring_compensation = deepcopy(DEFAULT_TUCK_COMPENSATION)
     # Our CAD branch requires a projection absent from the source actuator.
     # Charge discarded targets so a policy cannot hide large outward requests
     # behind zero applied torque at the shortest-leg stop.
@@ -106,6 +115,7 @@ def configure(cfg):
             scanner.prim_path = f"/World/envs/env_.*/Robot/{body}"
     if getattr(cfg,"height_scanner",None) is not None:
         cfg.height_scanner.prim_path = "/World/envs/env_.*/Robot/base_link"
+    cfg.port_real2sim = None  # historical plant unless a profile declares the measured one
     cfg.port_randomization_profile = "requested"
     cfg.port_randomization_strength = 1.
     cfg.port_randomization_contract = json.loads((ROOT/"contracts/wheel_leg_randomization_study_v2.json").read_text())
