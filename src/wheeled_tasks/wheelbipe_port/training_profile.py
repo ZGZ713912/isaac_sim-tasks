@@ -9,6 +9,7 @@ from pathlib import Path
 
 PROFILE_PATH = Path(__file__).resolve().parents[3]/"contracts/wheelbipe_foundation_repair_v1.json"
 STEP_UP_PROFILE = "foundation-jump-v15"
+FULL_CURRICULUM_PROFILE = "foundation-jump-v20"
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
                  "foundation-jump-v1": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v1.json"),
@@ -24,7 +25,8 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v11": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v11.json"),
                  "foundation-jump-v12": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v12.json"),
                  "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json"),
-                 STEP_UP_PROFILE: PROFILE_PATH.with_name("wheelbipe_foundation_jump_v15.json")}
+                 STEP_UP_PROFILE: PROFILE_PATH.with_name("wheelbipe_foundation_jump_v15.json"),
+                 FULL_CURRICULUM_PROFILE: PROFILE_PATH.with_name("wheelbipe_full_curriculum_v20.json")}
 SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE)
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
@@ -91,6 +93,19 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         spec["tasks"].insert(spec["tasks"].index("slope"), "platform")
         spec["task_fractions"] = {key: value*(1.-fraction) for key, value in spec["task_fractions"].items()}
         spec["task_fractions"]["platform"] = fraction
+    if name == FULL_CURRICULUM_PROFILE:
+        overlay = spec
+        if overlay["schema"] != "wheelbipe-full-curriculum-v20" or overlay["base_profile"] != STEP_UP_PROFILE:
+            raise ValueError("V20 requires the complete staged step-up and ground-recovery course")
+        spec = specification(STEP_UP_PROFILE)
+        for key in ("balls", "caps", "performance_adjustments", "numerical_adjustments", "interpretation",
+                    "course_scaling_policy"):
+            spec.pop(key, None)
+        spec.update(overlay, status="rigid_full_curriculum")
+        if ("caps" in spec or "balls" in spec or len(spec["tasks"]) != 13 or "balls" in spec["tasks"]
+                or "balls" in spec["task_fractions"]
+                or any(name.startswith(("ball_", "balls_")) for name in spec["terrain_reward_weights"])):
+            raise ValueError("V20 requires 13 mixed tasks without ball-field allocation or rewards")
     if course_updates is None:
         return spec
     if name not in SCALABLE or type(course_updates) is not int or course_updates <= 0:
@@ -135,7 +150,8 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
 
 
 def profile_sha256(name="foundation-v1", course_updates=None, *, step_up_fraction=None, step_up_noise_std=None):
-    if course_updates is None and name != STEP_UP_PROFILE and step_up_fraction is None and step_up_noise_std is None:
+    if (course_updates is None and name not in (STEP_UP_PROFILE, FULL_CURRICULUM_PROFILE)
+            and step_up_fraction is None and step_up_noise_std is None):
         return hashlib.sha256(PROFILE_PATHS[name].read_bytes()).hexdigest()
     spec = specification(name, course_updates, step_up_fraction=step_up_fraction, step_up_noise_std=step_up_noise_std)
     return hashlib.sha256(json.dumps(spec,sort_keys=True,separators=(",",":")).encode()).hexdigest()
@@ -219,6 +235,13 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
                 or spec.get("native_physics_hz") != calibration["leg_transmission"]["native_physics_hz"]
                 or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
             raise ValueError(f"{name} requires the complete V11 real2sim calibration contract")
+    elif name == FULL_CURRICULUM_PROFILE:
+        from .real2sim import V20_RIGID_SCHEMA
+        calibration = cfg.port_real2sim or {}
+        if (calibration.get("schema") != V20_RIGID_SCHEMA
+                or spec["native_physics_hz"] != spec["feedback_pd_hz"]
+                or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
+            raise ValueError("V20 requires the rigid identified drivetrain at its 200 Hz feedback clock")
     cfg.port_ppo_overrides = dict(spec.get("ppo_overrides", {}))
     if set(cfg.port_ppo_overrides) - {"init_noise_std"}:
         raise ValueError("Only the declared PPO init_noise_std override is supported")

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[3]
 CONTRACT = "contracts/wheelbipe_real2sim_v3_20261110.json"
 V11_RIGID_SCHEMA = "wheelbipe-real2sim-v11-v1"
 V11_SCHEMA = "wheelbipe-real2sim-v11-v2"
+V20_RIGID_SCHEMA = "wheelbipe-real2sim-v20-v1"
 MAX_FEEDBACK_TICKS = 2.
 
 
@@ -24,7 +25,7 @@ def load(path=CONTRACT, root=ROOT):
     spec = json.loads((root/path).read_text())
     spec["contract_path"] = str(path)
     spec["contract_file_sha256"] = digest(root/path)
-    if spec.get("schema") in (V11_RIGID_SCHEMA, V11_SCHEMA):
+    if spec.get("schema") in (V11_RIGID_SCHEMA, V11_SCHEMA, V20_RIGID_SCHEMA):
         return _load_v11(spec, root)
     if spec.get("schema") != "wheelbipe-real2sim-v3":
         raise ValueError("Unsupported real2sim contract")
@@ -90,6 +91,8 @@ def _load_v11(spec, root):
                 or min(transmission["damping_nm_s_rad"], transmission["backlash_total_deg"]) < 0.):
             raise ValueError("V11 requires a valid series-elastic leg transmission at 400 Hz")
         result["leg_transmission"] = transmission
+    elif spec["schema"] == V20_RIGID_SCHEMA and "leg_transmission" in spec:
+        raise ValueError("V20 requires a rigid leg drive with native armature")
     return result
 
 

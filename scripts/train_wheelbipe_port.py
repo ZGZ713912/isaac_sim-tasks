@@ -32,7 +32,8 @@ def sha(path):
 
 def main():
     from wheeled_tasks.wheelbipe_port.training_profile import (
-        PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS, apply_simulation_clock, physics_frequency, solver_settings, specification,
+        FULL_CURRICULUM_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS, STEP_UP_PROFILE,
+        apply_simulation_clock, physics_frequency, solver_settings, specification,
     )
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -106,6 +107,8 @@ def main():
     parser.add_argument("--motion-update-offset",type=int,default=0,
         help="Retain the old motion course while the new jump course starts at update zero")
     args = parser.parse_args()
+    full_course = args.training_profile == FULL_CURRICULUM_PROFILE
+    step_up_course = args.training_profile in (STEP_UP_PROFILE, FULL_CURRICULUM_PROFILE)
     from wheeled_tasks.wheelbipe_port.training_contract import (
         constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,CONSTRAINT_DIAGNOSTIC_SCOPE,
         projection_penalty,
@@ -165,6 +168,8 @@ def main():
         parser.error(str(error))
     if args.num_envs<1 or args.iterations<1 or args.steps<1 or not 0.<=args.randomization_strength<=1.:
         parser.error("Invalid positive budget or randomization strength")
+    if full_course and args.mode == "train" and args.iterations != profile["total_updates"]:
+        parser.error("V20 training requires the fixed 20000-update budget")
     if not 1<=args.solver_position_iterations<=255 or not 0<=args.solver_velocity_iterations<=255:
         parser.error("PhysX solver iterations must be within 1..255 positions / 0..255 velocities")
     if (args.mode=="evaluate") != (args.checkpoint is not None):
@@ -213,8 +218,11 @@ def main():
         from wheeled_tasks.wheelbipe_port.model import expose_source, BUNDLE, TABLE, ACTIVE, BODY_ALIASES, JOINT_ALIASES
         expose_source()
         versions = {n:importlib.metadata.version(n) for n in ("isaacsim","isaaclab","torch","rsl-rl-lib")}
-        if versions["rsl-rl-lib"]!="3.0.1" or not versions["isaacsim"].startswith("5.1."):
-            raise ValueError(f"This source-faithful experiment requires Sim5.1/RSL-RL3.0.1: {versions}")
+        rsl_version = "2.3.3" if full_course else "3.0.1"
+        if versions["rsl-rl-lib"] != rsl_version or not versions["isaacsim"].startswith("5.1."):
+            raise ValueError(f"This experiment requires Isaac Sim 5.1 and RSL-RL {rsl_version}: {versions}")
+        if full_course and versions["torch"] != "2.7.0+cu128":
+            raise ValueError(f"V20 requires Torch 2.7.0+cu128: {versions}")
         receipt.update(versions=versions,source_snapshot_sha256=sha(ROOT/"third_party/wheelbipe/provenance.json"),
             asset_manifest_sha256=sha(BUNDLE/"manifest.json"),reset_lookup_sha256=sha(TABLE),
             collision_support_sha256=sha(TABLE.parent/"collision_support.json"))
@@ -252,7 +260,7 @@ def main():
         cfg.port_randomization_profile = args.randomization_profile
         cfg.port_randomization_strength = args.randomization_strength
         cfg.port_record_peaks = (args.mode in ("preflight","train")
-                                 or (args.mode == "benchmark" and args.training_profile == "foundation-jump-v15"))
+                                 or (args.mode == "benchmark" and step_up_course))
         cfg.port_leg_target_projection_penalty = args.leg_target_projection_penalty
         cfg.rewards["port_leg_target_projection"] = -args.leg_target_projection_penalty
         from wheeled_tasks.wheelbipe_port.training_profile import configure_profile,apply_phase
@@ -278,15 +286,15 @@ def main():
         if args.preflight_course_update is not None:
             cfg.port_start_completed_updates = args.preflight_course_update
         if args.mode == "benchmark":
-            short_v15 = args.training_profile == "foundation-jump-v15" and args.iterations <= 50
-            if ((args.iterations != 50 and not short_v15)
+            short_step_up = step_up_course and args.iterations <= 50
+            if ((args.iterations != 50 and not short_step_up)
                     or args.resume is not None or args.managed_control_dir is not None):
-                raise ValueError("Diagnostic benchmarks require 50 fresh updates (up to 50 for V15)")
+                raise ValueError("Diagnostic benchmarks require 50 fresh updates (up to 50 for V15 and V20)")
             cfg.port_start_completed_updates = args.benchmark_course_update
             cfg.port_skip_balls_diagnostic = args.benchmark_without_balls
             cfg.port_benchmark_full_ball_coverage = True
         if args.training_profile in ("foundation-v1","foundation-v2","foundation-jump-v1",
-                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13","foundation-jump-v15"):
+                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13",STEP_UP_PROFILE,FULL_CURRICULUM_PROFILE):
             apply_phase(cfg,cfg.port_start_completed_updates+args.motion_update_offset)
         if args.gas_feedforward is not None:
             cfg.port_gas_feedforward = args.gas_feedforward
@@ -300,6 +308,8 @@ def main():
             env = WheelbipeMixedEnv(cfg)
         else:
             env = WheelbipePortEnv(cfg)
+        if full_course and (env.leg_transmission is not None or env.ball_field is not None or caps is not None):
+            raise ValueError("V20 requires rigid native legs, a ball-free scene and native PPO")
         wrapped = RslRlVecEnvWrapper(env)
         observations = wrapped.get_observations()
         dimensions = {name:list(value.shape) for name,value in observations.items()}
@@ -366,6 +376,14 @@ def main():
             raise ValueError("A loop was inserted into the reduced-coordinate tree")
         if env.robot.num_joints!=18 or env.robot.num_bodies!=21:
             raise ValueError("Full v2.0.2 topology differs")
+        if full_course:
+            from wheeled_tasks.wheelbipe_port.mixed_curriculum import quota_counts
+            native["allocated_envs"] = {name: int(env.task_schedule.mask(name).sum())
+                                        for name in env.task_schedule.tasks}
+            if native["allocated_envs"] != quota_counts(args.num_envs, profile):
+                raise ValueError("Native V20 task allocation differs from its curriculum")
+            native["leg_drive"] = "rigid_1to1"
+            native["ppo"] = f"RSL-RL {rsl_version} OnPolicyRunner"
         if caps is not None:
             native["caps"] = caps
         if study is not None:
@@ -377,8 +395,23 @@ def main():
         agent.save_interval,agent.max_iterations = args.save_interval,args.iterations
         for key,value in cfg.port_ppo_overrides.items():
             setattr(agent.policy,key,value)
+        agent_cfg = agent.to_dict()
+        runner_env = wrapped
+        if full_course:
+            from wheeled_tasks.wheelbipe_port.rsl_compat import WheelbipeRsl233Env
+            policy, algorithm = agent_cfg["policy"], agent_cfg["algorithm"]
+            workload = dict(num_steps_per_env=agent_cfg["num_steps_per_env"],
+                num_learning_epochs=algorithm["num_learning_epochs"], num_mini_batches=algorithm["num_mini_batches"],
+                actor_hidden_dims=policy["actor_hidden_dims"], critic_hidden_dims=policy["critic_hidden_dims"])
+            if workload != profile["ppo_workload"] or agent_cfg["empirical_normalization"]:
+                raise ValueError("V20 requires the frozen PPO workload and unnormalized observations")
+            for key in ("actor_obs_normalization", "critic_obs_normalization", "state_dependent_std"):
+                if policy.pop(key, None) is True:
+                    raise ValueError(f"V20 does not use {key}")
+            agent_cfg.pop("obs_groups", None)
+            runner_env = WheelbipeRsl233Env(wrapped)
         dump_yaml(str(args.output/"params/env.yaml"),cfg)
-        dump_yaml(str(args.output/"params/agent.yaml"),agent)
+        dump_yaml(str(args.output/"params/agent.yaml"),agent_cfg if full_course else agent)
         if args.training_profile.startswith("foundation-jump-"):
             save(args.output/"params/course.json",cfg.port_mixed_spec)
             receipt["effective_course_sha256"] = cfg.port_profile_sha256
@@ -462,17 +495,21 @@ def main():
             env.port_sequence_metrics_in_runner = True
             if caps is not None and (caps["spatial_weight"] or caps["temporal_weight"]):
                 from wheeled_tasks.wheelbipe_port.smoothness_ppo import ActionSmoothnessRunner
-                runner = ActionSmoothnessRunner(wrapped, agent.to_dict(), plant=env, settings=caps,
+                runner = ActionSmoothnessRunner(runner_env, agent_cfg, plant=env, settings=caps,
                     log_dir=str(args.output), device=args.device)
             else:
-                runner = OnPolicyRunner(wrapped,agent.to_dict(),log_dir=str(args.output),device=args.device)
+                runner = OnPolicyRunner(runner_env,agent_cfg,log_dir=str(args.output),device=args.device)
             recovery_mask = None
             if getattr(env, "step_up_observer", None) is not None:
                 from wheeled_algo.recovery_rollout import attach_recovery_rollout_mask
                 recovery_mask = attach_recovery_rollout_mask(runner.alg, num_envs=env.num_envs, wheelbipe=True)
             if runner.alg.optimizer.state and args.resume is None:
                 raise ValueError("A fresh experiment must start with empty Adam")
-            runner._prepare_logging_writer()
+            if full_course:
+                # 2.3.3 creates the writer in learn(); the initial save needs the logger identity first.
+                runner.logger_type = agent_cfg.get("logger", "tensorboard").lower()
+            else:
+                runner._prepare_logging_writer()
             advantage_streak = {task:0 for task in getattr(getattr(env,"task_schedule",None),"tasks",())}
             if managed is not None:
                 managed.attach(runner,env,args.resume,args.continue_from,args.init_actor_from)
@@ -530,6 +567,7 @@ def main():
                     if env.terrain_objectives is not None:
                         for tag,value in env.terrain_objectives.metrics().items():
                             runner.writer.add_scalar(tag,value,values["it"])
+                    if env.terrain_objectives is not None and "balls" in cfg.port_mixed_spec:
                         field = (env.ball_field.diagnostics(env.terrain.env_origins)
                             if env.ball_field is not None else dict(count=0, simulated_bodies=0))
                         receipt["ball_field_update_sample"] = field
@@ -621,7 +659,7 @@ def main():
             if managed is not None:
                 endpoint_phase = "completed"
         else:
-            runner = OnPolicyRunner(wrapped,agent.to_dict(),log_dir=None,device=args.device)
+            runner = OnPolicyRunner(runner_env,agent_cfg,log_dir=None,device=args.device)
             runner.load(str(args.checkpoint),load_optimizer=False)
             actor = runner.get_inference_policy(device=args.device)
             # Cold command cases use the same source observation/reward path.
@@ -639,7 +677,8 @@ def main():
                 reset_count = 0
                 for step in range(args.steps):
                     with torch.inference_mode():
-                        observations,reward,done,extras = wrapped.step(actor(observations))
+                        actor_input = observations["policy"] if full_course else observations
+                        observations,reward,done,extras = wrapped.step(actor(actor_input))
                     reset_count += int(done.sum())
                     velocities.append(env.robot.data.root_lin_vel_b[:,0].clone())
                     angular.append(env.robot.data.root_ang_vel_b[:,2].clone())

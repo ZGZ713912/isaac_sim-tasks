@@ -5,8 +5,7 @@
 
 轮腿机器人强化学习训练、闭链机构建模与仿真验证。
 
-WheelBipe 新版本入口：[V10 前后速度跟踪与驻停](docs/WHEELBIPE_MOTION_TRACKING.md)。
-`foundation-jump-v10` 基于 [V9 地形课程](docs/WHEELBIPE_SLOPE_STEP_DOWN.md)，使用 175D 传感器历史 actor、78D critic 和 6D 动作；正式训练与行为验收分开进行。
+WheelBipe 完整混合训练使用 `foundation-jump-v20`。课程固定 20,000 次 PPO 更新，使用 175D 传感器历史 actor、78D critic 和 6D 动作。启动与评测见 [V20 轮腿完整课程](docs/WHEELBIPE_FULL_CURRICULUM_V20.md)。
 
 ## 连杆与气簧建模工具
 

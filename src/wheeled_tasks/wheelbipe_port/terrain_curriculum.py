@@ -5,7 +5,8 @@ import math
 
 import torch
 
-TERRAIN_TASKS = ("slope", "step_down", "bump", "balls")
+GROUND_TASKS = ("slope", "step_down", "bump")
+TERRAIN_TASKS = (*GROUND_TASKS, "balls")
 STAND, SPIN, DRIVE, JUMP = 1, 2, 3, 4
 
 
@@ -29,7 +30,10 @@ def validate_terrain(spec):
         if isinstance(value, (list, tuple)):
             return all(finite(v) for v in value)
         return not isinstance(value, (int, float)) or math.isfinite(value)
-    for key in (*TERRAIN_TASKS, "level", "position_hold", "terrain_reward_weights"):
+    required = (*GROUND_TASKS, "level", "position_hold", "terrain_reward_weights")
+    if "balls" in spec or "balls" in spec.get("tasks", ()):
+        required += ("balls",)
+    for key in required:
         if key not in spec or not finite(spec[key]):
             raise ValueError("Invalid or missing V9 terrain block: "+key)
     for name, unit, ceiling in (("slope", "angle_deg", 12.), ("step_down", "height_m", .25),
@@ -56,18 +60,19 @@ def validate_terrain(spec):
             raise ValueError("Invalid step-down support and recovery settings")
     elif any(key in weights for key in STEP_DOWN_SUPPORT_TERMS):
         raise ValueError("Step-down support weights require support and recovery settings")
-    for name in ("slope", "balls"):
+    for name in ("slope", "balls") if "balls" in spec else ("slope",):
         f = spec[name]["mode_fractions"]
         if any(v < 0. for v in f.values()) or abs(sum(f.values())-1.) > 1e-9:
             raise ValueError("Invalid V9 mode fractions")
-    b = spec["balls"]
-    if (not 0 < b["diameter_m"] <= .02 or not 0 < b["mass_kg"] <= .01
-            or not 0 < b["coverage_start"] <= b["coverage_final"] <= .30
-            or b["patch_side_m"] <= 0 or b["layouts"] < 1
-            or not 0 <= b["coverage_review_probability"] <= 1):
-        raise ValueError("Invalid V9 ball field")
-    if not .001 <= b.get("reset_clearance_m",.001) <= .02:
-        raise ValueError("V9 ball reset collision clearance must be 1..20 mm")
+    if "balls" in spec:
+        b = spec["balls"]
+        if (not 0 < b["diameter_m"] <= .02 or not 0 < b["mass_kg"] <= .01
+                or not 0 < b["coverage_start"] <= b["coverage_final"] <= .30
+                or b["patch_side_m"] <= 0 or b["layouts"] < 1
+                or not 0 <= b["coverage_review_probability"] <= 1):
+            raise ValueError("Invalid V9 ball field")
+        if not .001 <= b.get("reset_clearance_m",.001) <= .02:
+            raise ValueError("V9 ball reset collision clearance must be 1..20 mm")
     from .training_profile import solver_settings
     solver_settings(spec)
     jump = spec["slope"]["jump"]
@@ -117,16 +122,20 @@ class TerrainSchedule:
 
     def limits(self, update=None):
         u = self.s.update if update is None else update
-        p, b = self.spec["slope"], self.spec["balls"]
+        p = self.spec["slope"]
         j = p["jump"]
+        coverage = 0.
+        if "balls" in self.ids:
+            b = self.spec["balls"]
+            if u >= b["coverage_ramp"][0]:
+                coverage = ramp(u, b["coverage_ramp"], b["coverage_start"], b["coverage_final"])
         return dict(slope=unlocked_limit(u, p, "angle_deg"),
             step_down=unlocked_limit(u, self.spec["step_down"], "height_m"),
             bump=unlocked_limit(u, self.spec["bump"], "height_m"),
             spin_rpm=ramp(u, p["spin"]["rpm_ramp"], p["spin"]["rpm_start"], p["spin"]["rpm_final"]),
             jump_probability=ramp(u, j["probability_ramp"], 0., j["probability_final"]),
             jump_angle=ramp(u, j["angle_limit_ramp"], j["angle_limit_start_deg"], j["angle_limit_final_deg"]),
-            coverage=ramp(u, b["coverage_ramp"], b["coverage_start"], b["coverage_final"])
-                if "balls" in self.ids and u >= b["coverage_ramp"][0] else 0.)
+            coverage=coverage)
 
     def uniform(self, ids, bounds):
         return bounds[0]+(bounds[1]-bounds[0])*self.s.random(len(ids))
