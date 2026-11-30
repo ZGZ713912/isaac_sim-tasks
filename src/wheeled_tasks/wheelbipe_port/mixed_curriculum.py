@@ -33,6 +33,8 @@ def tasks_for(spec):
 
 def reward_names(spec):
     sequence = ("jump_release_energy", "jump_clearance") if spec["jump"].get("reward_version", 1) >= 5 else ()
+    if "supported_push_tracking" in spec["jump"]:
+        sequence += ("jump_push_tracking",)
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
     cornering = tuple(spec.get("cornering", {}).get("reward_weights", {}))
     platform = PLATFORM_REWARD_NAMES if "platform" in tasks_for(spec) else ()
@@ -963,6 +965,8 @@ class JumpObserver:
                 terms["jump_push_velocity"] = sequence.values["interval_push_payment"]/policy_dt
                 terms["jump_release_energy"] = sequence.values["interval_release_bonus"]/policy_dt
                 terms["jump_clearance"] = sequence.values["interval_clearance_payment"]/policy_dt
+                if sequence.push_tracking is not None:
+                    terms["jump_push_tracking"] = sequence.values["interval_push_tracking"]/policy_dt
                 terms["jump_impact"] = -j["dense_scale"]*((sequence.values["interval_landing_force"]/
                     self.weight-j["impact_soft_bodyweights"]).clamp_min(0.)/j["impact_scale_bodyweights"]).clamp_max(5.)
             return terms

@@ -22,6 +22,13 @@ def deadband_square(angle, deadband, scale, clamp):
     return ((angle.abs()-deadband).clamp_min(0.)/scale).square().clamp_max(clamp)
 
 
+def level_costs(roll, pitch, settings, valid):
+    return dict(level_roll=valid*deadband_square(
+                    roll, settings["roll_deadband_deg"], settings["roll_scale_deg"], settings["clamp"]),
+                level_pitch=valid*deadband_square(
+                    pitch, settings["pitch_deadband_deg"], settings["pitch_scale_deg"], settings["clamp"]))
+
+
 def slope_geometry(angle, yaw, cfg):
     """Top normal, scalar-first quaternion and centre, in the terrain frame."""
     st, ct, sy, cy = angle.sin(), angle.cos(), yaw.sin(), yaw.cos()
@@ -481,9 +488,8 @@ class TerrainObjectives:
             & (age < self.air_land_time+c["airborne_grace_after_landing_s"]))
         r,p = self.roll,self.pitch
         slope = s.mask("slope") & t.active & ~self.slope_interval_window
-        terms = dict(level_roll=valid*deadband_square(r,c["roll_deadband_deg"],c["roll_scale_deg"],c["clamp"]),
-            level_pitch=valid*deadband_square(p,c["pitch_deadband_deg"],c["pitch_scale_deg"],c["clamp"]),
-            slope_level=slope*(deadband_square(r,1.5,2.,25.)+.5*deadband_square(p,1.5,2.,25.)),
+        terms = level_costs(r, p, c, valid)
+        terms.update(slope_level=slope*(deadband_square(r,1.5,2.,25.)+.5*deadband_square(p,1.5,2.,25.)),
             slope_jump_level=self.slope_interval_window*(deadband_square(r,3.,3.,25.)+deadband_square(p,3.,3.,25.)),
             slope_events=self.slope_event/policy_dt)
         terms.update(self.hold.reward_terms())

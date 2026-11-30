@@ -32,7 +32,8 @@ def sha(path):
 
 def main():
     from wheeled_tasks.wheelbipe_port.training_profile import (
-        FULL_CURRICULUM_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS, STEP_UP_PROFILE,
+        FULL_CURRICULUM_PROFILE, MOTION_JUMP_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS,
+        RIGID_PROFILES, STEP_UP_PROFILE,
         apply_simulation_clock, physics_frequency, solver_settings, specification,
     )
 
@@ -107,7 +108,7 @@ def main():
     parser.add_argument("--motion-update-offset",type=int,default=0,
         help="Retain the old motion course while the new jump course starts at update zero")
     args = parser.parse_args()
-    full_course = args.training_profile == FULL_CURRICULUM_PROFILE
+    rigid_course = args.training_profile in RIGID_PROFILES
     step_up_course = args.training_profile in (STEP_UP_PROFILE, FULL_CURRICULUM_PROFILE)
     from wheeled_tasks.wheelbipe_port.training_contract import (
         constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,CONSTRAINT_DIAGNOSTIC_SCOPE,
@@ -168,8 +169,10 @@ def main():
         parser.error(str(error))
     if args.num_envs<1 or args.iterations<1 or args.steps<1 or not 0.<=args.randomization_strength<=1.:
         parser.error("Invalid positive budget or randomization strength")
-    if full_course and args.mode == "train" and args.iterations != profile["total_updates"]:
-        parser.error("V20 training requires the fixed 20000-update budget")
+    if rigid_course and args.mode == "train" and args.iterations != profile["total_updates"]:
+        parser.error(f"{args.training_profile} training requires the fixed 20000-update budget")
+    if args.training_profile == MOTION_JUMP_PROFILE and args.task != "flat":
+        parser.error("The V23 motion and jump course uses the flat scene")
     if not 1<=args.solver_position_iterations<=255 or not 0<=args.solver_velocity_iterations<=255:
         parser.error("PhysX solver iterations must be within 1..255 positions / 0..255 velocities")
     if (args.mode=="evaluate") != (args.checkpoint is not None):
@@ -218,11 +221,11 @@ def main():
         from wheeled_tasks.wheelbipe_port.model import expose_source, BUNDLE, TABLE, ACTIVE, BODY_ALIASES, JOINT_ALIASES
         expose_source()
         versions = {n:importlib.metadata.version(n) for n in ("isaacsim","isaaclab","torch","rsl-rl-lib")}
-        rsl_version = "2.3.3" if full_course else "3.0.1"
+        rsl_version = "2.3.3" if rigid_course else "3.0.1"
         if versions["rsl-rl-lib"] != rsl_version or not versions["isaacsim"].startswith("5.1."):
             raise ValueError(f"This experiment requires Isaac Sim 5.1 and RSL-RL {rsl_version}: {versions}")
-        if full_course and versions["torch"] != "2.7.0+cu128":
-            raise ValueError(f"V20 requires Torch 2.7.0+cu128: {versions}")
+        if rigid_course and versions["torch"] != "2.7.0+cu128":
+            raise ValueError(f"{args.training_profile} requires Torch 2.7.0+cu128: {versions}")
         receipt.update(versions=versions,source_snapshot_sha256=sha(ROOT/"third_party/wheelbipe/provenance.json"),
             asset_manifest_sha256=sha(BUNDLE/"manifest.json"),reset_lookup_sha256=sha(TABLE),
             collision_support_sha256=sha(TABLE.parent/"collision_support.json"))
@@ -260,7 +263,7 @@ def main():
         cfg.port_randomization_profile = args.randomization_profile
         cfg.port_randomization_strength = args.randomization_strength
         cfg.port_record_peaks = (args.mode in ("preflight","train")
-                                 or (args.mode == "benchmark" and step_up_course))
+                                 or (args.mode == "benchmark" and (step_up_course or rigid_course)))
         cfg.port_leg_target_projection_penalty = args.leg_target_projection_penalty
         cfg.rewards["port_leg_target_projection"] = -args.leg_target_projection_penalty
         from wheeled_tasks.wheelbipe_port.training_profile import configure_profile,apply_phase
@@ -286,15 +289,15 @@ def main():
         if args.preflight_course_update is not None:
             cfg.port_start_completed_updates = args.preflight_course_update
         if args.mode == "benchmark":
-            short_step_up = step_up_course and args.iterations <= 50
-            if ((args.iterations != 50 and not short_step_up)
+            short_benchmark = (step_up_course or rigid_course) and args.iterations <= 50
+            if ((args.iterations != 50 and not short_benchmark)
                     or args.resume is not None or args.managed_control_dir is not None):
-                raise ValueError("Diagnostic benchmarks require 50 fresh updates (up to 50 for V15 and V20)")
+                raise ValueError("Diagnostic benchmarks require 50 fresh updates (up to 50 with step-up or rigid profiles)")
             cfg.port_start_completed_updates = args.benchmark_course_update
             cfg.port_skip_balls_diagnostic = args.benchmark_without_balls
             cfg.port_benchmark_full_ball_coverage = True
         if args.training_profile in ("foundation-v1","foundation-v2","foundation-jump-v1",
-                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13",STEP_UP_PROFILE,FULL_CURRICULUM_PROFILE):
+                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13",STEP_UP_PROFILE,*RIGID_PROFILES):
             apply_phase(cfg,cfg.port_start_completed_updates+args.motion_update_offset)
         if args.gas_feedforward is not None:
             cfg.port_gas_feedforward = args.gas_feedforward
@@ -308,8 +311,8 @@ def main():
             env = WheelbipeMixedEnv(cfg)
         else:
             env = WheelbipePortEnv(cfg)
-        if full_course and (env.leg_transmission is not None or env.ball_field is not None or caps is not None):
-            raise ValueError("V20 requires rigid native legs, a ball-free scene and native PPO")
+        if rigid_course and (env.leg_transmission is not None or env.ball_field is not None or caps is not None):
+            raise ValueError("The rigid profiles require native legs, a ball-free scene and native PPO")
         wrapped = RslRlVecEnvWrapper(env)
         observations = wrapped.get_observations()
         dimensions = {name:list(value.shape) for name,value in observations.items()}
@@ -376,12 +379,12 @@ def main():
             raise ValueError("A loop was inserted into the reduced-coordinate tree")
         if env.robot.num_joints!=18 or env.robot.num_bodies!=21:
             raise ValueError("Full v2.0.2 topology differs")
-        if full_course:
+        if rigid_course:
             from wheeled_tasks.wheelbipe_port.mixed_curriculum import quota_counts
             native["allocated_envs"] = {name: int(env.task_schedule.mask(name).sum())
                                         for name in env.task_schedule.tasks}
             if native["allocated_envs"] != quota_counts(args.num_envs, profile):
-                raise ValueError("Native V20 task allocation differs from its curriculum")
+                raise ValueError("Native task allocation differs from its curriculum")
             native["leg_drive"] = "rigid_1to1"
             native["ppo"] = f"RSL-RL {rsl_version} OnPolicyRunner"
         if caps is not None:
@@ -397,21 +400,21 @@ def main():
             setattr(agent.policy,key,value)
         agent_cfg = agent.to_dict()
         runner_env = wrapped
-        if full_course:
+        if rigid_course:
             from wheeled_tasks.wheelbipe_port.rsl_compat import WheelbipeRsl233Env
             policy, algorithm = agent_cfg["policy"], agent_cfg["algorithm"]
             workload = dict(num_steps_per_env=agent_cfg["num_steps_per_env"],
                 num_learning_epochs=algorithm["num_learning_epochs"], num_mini_batches=algorithm["num_mini_batches"],
                 actor_hidden_dims=policy["actor_hidden_dims"], critic_hidden_dims=policy["critic_hidden_dims"])
             if workload != profile["ppo_workload"] or agent_cfg["empirical_normalization"]:
-                raise ValueError("V20 requires the frozen PPO workload and unnormalized observations")
+                raise ValueError("The rigid profiles require the frozen PPO workload and unnormalized observations")
             for key in ("actor_obs_normalization", "critic_obs_normalization", "state_dependent_std"):
                 if policy.pop(key, None) is True:
-                    raise ValueError(f"V20 does not use {key}")
+                    raise ValueError(f"The rigid profiles do not use {key}")
             agent_cfg.pop("obs_groups", None)
             runner_env = WheelbipeRsl233Env(wrapped)
         dump_yaml(str(args.output/"params/env.yaml"),cfg)
-        dump_yaml(str(args.output/"params/agent.yaml"),agent_cfg if full_course else agent)
+        dump_yaml(str(args.output/"params/agent.yaml"),agent_cfg if rigid_course else agent)
         if args.training_profile.startswith("foundation-jump-"):
             save(args.output/"params/course.json",cfg.port_mixed_spec)
             receipt["effective_course_sha256"] = cfg.port_profile_sha256
@@ -505,7 +508,7 @@ def main():
                 recovery_mask = attach_recovery_rollout_mask(runner.alg, num_envs=env.num_envs, wheelbipe=True)
             if runner.alg.optimizer.state and args.resume is None:
                 raise ValueError("A fresh experiment must start with empty Adam")
-            if full_course:
+            if rigid_course:
                 # 2.3.3 creates the writer in learn(); the initial save needs the logger identity first.
                 runner.logger_type = agent_cfg.get("logger", "tensorboard").lower()
                 # Frozen runs already have a deployment manifest. A venv can live in a different checkout.
@@ -679,7 +682,7 @@ def main():
                 reset_count = 0
                 for step in range(args.steps):
                     with torch.inference_mode():
-                        actor_input = observations["policy"] if full_course else observations
+                        actor_input = observations["policy"] if rigid_course else observations
                         observations,reward,done,extras = wrapped.step(actor(actor_input))
                     reset_count += int(done.sum())
                     velocities.append(env.robot.data.root_lin_vel_b[:,0].clone())
