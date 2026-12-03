@@ -1,0 +1,86 @@
+[
+  {
+    "name": "rigid_v11",
+    "rotor_fraction": 0.0,
+    "stiffness_nm_rad": 0.0,
+    "damping_nm_s_rad": 0.0,
+    "backlash_total_deg": 0.0
+  },
+  {
+    "name": "gap_0deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 0.0
+  },
+  {
+    "name": "gap_0.1deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 0.1
+  },
+  {
+    "name": "gap_0.25deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 0.25
+  },
+  {
+    "name": "gap_0.5deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 0.5
+  },
+  {
+    "name": "gap_0.75deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 0.75
+  },
+  {
+    "name": "gap_1deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 1.0
+  },
+  {
+    "name": "gap_1.5deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 1.5
+  },
+  {
+    "name": "gap_2deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 2.0
+  },
+  {
+    "name": "gap_3deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 3.0
+  },
+  {
+    "name": "gap_4deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 4.0
+  },
+  {
+    "name": "gap_6deg",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65,
+    "backlash_total_deg": 6.0
+  }
+]

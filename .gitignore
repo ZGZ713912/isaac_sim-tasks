@@ -46,6 +46,7 @@ events.out.tfevents.*
 *.markdown
 !**/README.md
 !/AGENTS.md
+!/CLAUDE.md
 !/assets/urdf_v40/evidence/V40_TRAINING_DESIGN.md
 !/docs/**/*.md
 !/docs/**/*.mdx
@@ -53,6 +54,10 @@ events.out.tfevents.*
 !**/LICENSE.md
 !**/NOTICE.md
 !**/THIRD_PARTY_NOTICES.md
+
+# Original upstream documentation required by the Wheelbipe source manifest.
+!/third_party/wheelbipe/src/agent_tasks/direct/wheelbipe/ENV_LAYERS.md
+!/third_party/wheelbipe/src/agent_tasks/direct/wheelbipe/TASK_TEMPLATE.md
 
 # docs/ contains maintained documentation, not generated run evidence.
 /docs/evidence/
