@@ -1,0 +1,56 @@
+[
+  {
+    "name": "rigid_v11",
+    "rotor_fraction": 0.0,
+    "stiffness_nm_rad": 0.0,
+    "damping_nm_s_rad": 0.0
+  },
+  {
+    "name": "series_elastic_candidate",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 1050.0,
+    "damping_nm_s_rad": 0.525
+  },
+  {
+    "name": "rotor1_k825_d0.25",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 825.0,
+    "damping_nm_s_rad": 0.25
+  },
+  {
+    "name": "rotor1_k900_d0.525",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 900.0,
+    "damping_nm_s_rad": 0.525
+  },
+  {
+    "name": "rotor1_k900_d0.65",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 900.0,
+    "damping_nm_s_rad": 0.65
+  },
+  {
+    "name": "rotor1_k950_d0.525",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.525
+  },
+  {
+    "name": "rotor1_k950_d0.65",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 950.0,
+    "damping_nm_s_rad": 0.65
+  },
+  {
+    "name": "rotor1_k1000_d0.4",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 1000.0,
+    "damping_nm_s_rad": 0.4
+  },
+  {
+    "name": "rotor1_k1000_d0.525",
+    "rotor_fraction": 1.0,
+    "stiffness_nm_rad": 1000.0,
+    "damping_nm_s_rad": 0.525
+  }
+]

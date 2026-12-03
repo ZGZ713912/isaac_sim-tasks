@@ -16,18 +16,25 @@ import torch
 class RecoveryRolloutMask:
     """An adapter for the project's pinned, feed-forward RSL-RL PPO storage."""
 
-    def __init__(self, algorithm, *, num_envs: int):
+    def __init__(self, algorithm, *, num_envs: int, wheelbipe: bool = False):
         from rsl_rl.algorithms import PPO
         from rsl_rl.storage import RolloutStorage
 
-        if version("rsl-rl-lib") != "5.5.1" or type(algorithm) is not PPO:
-            raise TypeError("Recovery masking requires native RSL-RL 5.5.1 PPO")
+        expected = ("2.3.3", "3.0.1") if wheelbipe else ("5.5.1",)
+        rsl_version = version("rsl-rl-lib")
+        if rsl_version not in expected or type(algorithm) is not PPO:
+            raise TypeError(f"Recovery masking requires native RSL-RL {expected} PPO")
+        self.split_observations = rsl_version == "2.3.3"
         storage = algorithm.storage
         if type(storage) is not RolloutStorage or storage.training_type != "rl":
             raise TypeError("Recovery masking requires native RL RolloutStorage")
-        if (algorithm.actor.is_recurrent or algorithm.critic.is_recurrent
-                or algorithm.rnd or algorithm.symmetry or algorithm.is_multi_gpu):
+        recurrent = (algorithm.policy.is_recurrent if wheelbipe
+                     else algorithm.actor.is_recurrent or algorithm.critic.is_recurrent)
+        if recurrent or algorithm.rnd or algorithm.symmetry or algorithm.is_multi_gpu:
             raise ValueError("Recovery masking supports single-device feed-forward PPO only")
+        if wheelbipe and (getattr(algorithm.policy, "actor_obs_normalization", False)
+                          or getattr(algorithm.policy, "critic_obs_normalization", False)):
+            raise ValueError("Wheelbipe passive samples require the existing unnormalized actor and critic")
         if num_envs != storage.num_envs or num_envs < 1 or storage.step != 0:
             raise ValueError("Attach recovery masking to empty storage with fixed num_envs")
         if algorithm.num_mini_batches < 1 or algorithm.num_learning_epochs < 1:
@@ -36,6 +43,7 @@ class RecoveryRolloutMask:
             raise ValueError("Recovery masking is already attached")
 
         self.algorithm, self.storage = algorithm, storage
+        self.wheelbipe = wheelbipe
         self.shape = (storage.num_transitions_per_env, num_envs)
         self._validate_storage()
         self.learning = torch.zeros(self.shape, dtype=torch.bool, device=storage.device)
@@ -54,7 +62,10 @@ class RecoveryRolloutMask:
         st = self.storage
         if self.algorithm.storage is not st or (st.num_transitions_per_env, st.num_envs) != self.shape:
             raise ValueError("Recovery rollout storage identity or fixed dimensions changed")
-        if tuple(st.observations.batch_size) != self.shape or tuple(st.actions.shape[:2]) != self.shape:
+        obs_shape = st.observations.shape[:2] if self.split_observations else st.observations.batch_size
+        if (tuple(obs_shape) != self.shape or tuple(st.actions.shape[:2]) != self.shape
+                or (self.split_observations and (st.privileged_observations is None
+                    or tuple(st.privileged_observations.shape[:2]) != self.shape))):
             raise ValueError("Unsupported recovery rollout observation/action shape")
         for name in ("rewards", "values", "dones", "returns", "advantages", "actions_log_prob"):
             if tuple(getattr(st, name).shape) != (*self.shape, 1):
@@ -68,8 +79,9 @@ class RecoveryRolloutMask:
             raise ValueError(f"Recovery rollout {key} must have fixed shape [num_envs] on storage device")
         return mask
 
-    def process_env_step(self, obs, rewards, dones, extras):
+    def process_env_step(self, *args):
         self._validate_storage()
+        extras = args[-1]
         # Validate before native PPO mutates the transition or storage cursor.
         learning = self._mask(extras, "policy_learning_mask")
         bootstrap = self._mask(extras, "policy_bootstrap_mask")
@@ -79,7 +91,7 @@ class RecoveryRolloutMask:
         self.learning[index].copy_(learning)
         self.bootstrap[index].copy_(bootstrap)
         self._returns_ready = False
-        self._process(obs, rewards, dones, extras)
+        self._process(*args)
 
     def compute_returns(self, obs):
         self._validate_storage()
@@ -104,9 +116,12 @@ class RecoveryRolloutMask:
             self._returns_ready = True
             return
 
-        critic_state = alg.critic.get_hidden_state()
-        last_values = alg.critic(obs).detach()
-        alg.critic.reset(hidden_state=critic_state)
+        if self.wheelbipe:
+            last_values = alg.policy.evaluate(obs).detach()
+        else:
+            critic_state = alg.critic.get_hidden_state()
+            last_values = alg.critic(obs).detach()
+            alg.critic.reset(hidden_state=critic_state)
         valid = self.learning.unsqueeze(-1)
         # torch.where, rather than multiplication by zero, isolates even NaN/Inf
         # from excluded observations, rewards, or value predictions.
@@ -147,9 +162,15 @@ class RecoveryRolloutMask:
         compact = copy(st)
         compact.num_transitions_per_env, compact.num_envs, compact.step = 1, selected.numel(), 1
         compact.observations = st.observations.flatten(0, 1)[selected].unsqueeze(0)
-        for name in ("rewards", "actions", "dones", "values", "actions_log_prob", "returns", "advantages"):
+        names = ("rewards", "actions", "dones", "values", "actions_log_prob", "returns", "advantages")
+        if self.wheelbipe:
+            names += ("mu", "sigma")
+        if self.split_observations:
+            names += ("privileged_observations",)
+        for name in names:
             setattr(compact, name, getattr(st, name).flatten(0, 1)[selected].unsqueeze(0))
-        compact.distribution_params = tuple(p.flatten(0, 1)[selected].unsqueeze(0) for p in st.distribution_params)
+        if not self.wheelbipe:
+            compact.distribution_params = tuple(p.flatten(0, 1)[selected].unsqueeze(0) for p in st.distribution_params)
         alg.storage = compact
         try:
             result = self._update()
@@ -159,6 +180,6 @@ class RecoveryRolloutMask:
         return result
 
 
-def attach_recovery_rollout_mask(algorithm, *, num_envs: int) -> RecoveryRolloutMask:
+def attach_recovery_rollout_mask(algorithm, *, num_envs: int, wheelbipe: bool = False) -> RecoveryRolloutMask:
     """Attach before training wrappers; both boolean masks become mandatory."""
-    return RecoveryRolloutMask(algorithm, num_envs=num_envs)
+    return RecoveryRolloutMask(algorithm, num_envs=num_envs, wheelbipe=wheelbipe)

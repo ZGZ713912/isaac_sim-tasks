@@ -1,0 +1,63 @@
+{
+  "schema": "wheelbipe-motion-jump-v23",
+  "base_profile": "foundation-jump-v20",
+  "reference_source": {
+    "commit": "1a26356",
+    "flat_rewards": "source/agent_tasks/agent_tasks/direct/wheelbipe/wheelbipe25_v3/env.py",
+    "jump_rewards": "source/agent_tasks/agent_tasks/direct/wheelbipe/state_machines/jump_takeoff.py"
+  },
+  "task_fractions": {
+    "stand": 0.20, "forward": 0.12, "reverse": 0.12, "height": 0.07,
+    "turn": 0.08, "dash": 0.06, "spin": 0.07, "jump": 0.21, "airborne": 0.07
+  },
+  "phases": [
+    {
+      "start_update": 0, "name": "low_speed_balance", "vx_max_m_s": 0.35, "yaw_max_rad_s": 0.5,
+      "standing_fraction": 0.5, "height_range_m": [0.28, 0.34],
+      "reset_leg_length_m": [0.22, 0.29], "reset_leg_angle_rad": [-0.04, 0.04],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 1800, "name": "slow_motion_height", "vx_max_m_s": 0.8, "yaw_max_rad_s": 1.5,
+      "standing_fraction": 0.35, "height_range_m": [0.26, 0.38],
+      "reset_leg_length_m": [0.20, 0.32], "reset_leg_angle_rad": [-0.12, 0.12],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 5000, "name": "full_height_and_moving_jump", "vx_max_m_s": 1.5, "yaw_max_rad_s": 3.141592653589793,
+      "standing_fraction": 0.3, "height_range_m": [0.23, 0.42],
+      "reset_leg_length_m": [0.18, 0.35], "reset_leg_angle_rad": [-0.22, 0.22],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 10000, "name": "full_flat_commands", "vx_max_m_s": 2.7, "yaw_max_rad_s": 6.283185307179586,
+      "standing_fraction": 0.25, "height_range_m": [0.23, 0.42],
+      "reset_leg_length_m": [0.18, 0.35], "reset_leg_angle_rad": [-0.30, 0.30],
+      "predefined_ground_start": false
+    }
+  ],
+  "special_mode_starts": {"dash": 10000, "spin_low": 10000, "spin_mid": 12500},
+  "reward_overrides": {"track_height_exp_soft": 0.75},
+  "parameter_overrides": {"height_soft_sigma": 0.0036},
+  "jump_overrides": {
+    "release_height_m": 0.37,
+    "apex_start_m": [0.42, 0.44],
+    "apex_final_m": [0.45, 0.50],
+    "air_clearance_start_m": [0.04, 0.08],
+    "air_clearance_final_m": [0.10, 0.18],
+    "request_delay_s": [0.75, 1.10],
+    "difficulty_full_update": 10000,
+    "moving_jump": {
+      "start_update": 3500, "full_update": 8500, "maximum_vx_m_s": 1.0,
+      "fraction": 0.5, "speed_range_m_s": [0.20, 1.0]
+    },
+    "landing_buffer_height_sigma_m": 0.025,
+    "supported_push_tracking": {"scale_per_s": 4.0, "velocity_width_m_s": 0.45}
+  },
+  "changes": [
+    "Allocate 72 percent of lanes to ordinary motion, 21 percent to requested jumps and 7 percent to passive landing.",
+    "Add a broad height reward alongside the original narrow height reward during ordinary movement.",
+    "Use centered one-sided vertical speed tracking during the timed push while both wheels are loaded. Keep the measured flight, tuck, extension and landing success criteria.",
+    "Reuse the rigid drivetrain, identified wheel response, DM motor feedback and gas spring of V20."
+  ]
+}
