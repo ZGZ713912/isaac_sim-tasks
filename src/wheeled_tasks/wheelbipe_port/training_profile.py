@@ -11,7 +11,9 @@ PROFILE_PATH = Path(__file__).resolve().parents[3]/"contracts/wheelbipe_foundati
 STEP_UP_PROFILE = "foundation-jump-v15"
 FULL_CURRICULUM_PROFILE = "foundation-jump-v20"
 MOTION_JUMP_PROFILE = "foundation-jump-v23"
-RIGID_PROFILES = (FULL_CURRICULUM_PROFILE, MOTION_JUMP_PROFILE)
+ZERO_HOLD_PROFILE = "foundation-jump-v24"
+FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE)
+RIGID_PROFILES = (FULL_CURRICULUM_PROFILE, *FLAT_MOTION_PROFILES)
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
                  "foundation-jump-v1": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v1.json"),
@@ -29,8 +31,9 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-jump-v13": PROFILE_PATH.with_name("wheelbipe_foundation_jump_v13.json"),
                  STEP_UP_PROFILE: PROFILE_PATH.with_name("wheelbipe_foundation_jump_v15.json"),
                  FULL_CURRICULUM_PROFILE: PROFILE_PATH.with_name("wheelbipe_full_curriculum_v20.json"),
-                 MOTION_JUMP_PROFILE: PROFILE_PATH.with_name("wheelbipe_motion_jump_v23.json")}
-SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE)
+                 MOTION_JUMP_PROFILE: PROFILE_PATH.with_name("wheelbipe_motion_jump_v23.json"),
+                 ZERO_HOLD_PROFILE: PROFILE_PATH.with_name("wheelbipe_zero_hold_v24.json")}
+SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE, *FLAT_MOTION_PROFILES)
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
 
@@ -126,6 +129,13 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         spec["reward_overrides"].update(overlay.pop("reward_overrides"))
         spec["parameter_overrides"].update(overlay.pop("parameter_overrides"))
         spec.update(overlay, status="flat_motion_and_jump")
+    if name == ZERO_HOLD_PROFILE:
+        overlay = spec
+        if overlay["schema"] != "wheelbipe-zero-hold-v24" or overlay["base_profile"] != MOTION_JUMP_PROFILE:
+            raise ValueError("V24 requires the V23 flat motion and jump course")
+        spec = specification(MOTION_JUMP_PROFILE)
+        spec["motion"].update(overlay.pop("motion_overrides"))
+        spec.update(overlay, status="zero_hold_unqualified")
     if course_updates is None:
         return spec
     if name not in SCALABLE or type(course_updates) is not int or course_updates <= 0:

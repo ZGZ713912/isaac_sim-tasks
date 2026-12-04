@@ -21,6 +21,13 @@ def validate_motion(spec):
     for key in ("tracking_sigma_m_s", "error_scale_m_s", "reset_grace_s"):
         if not math.isfinite(c[key]) or c[key] <= 0.:
             raise ValueError("Motion scales must be positive finite values: "+key)
+    if "zero_speed_tracking" in c:
+        zero = c["zero_speed_tracking"]
+        sigma = zero["tracking_sigma_m_s"]
+        if (set(zero["tasks"]) != {"stand", "height"} or len(zero["tasks"]) != 2
+                or not set(zero["tasks"]).issubset(spec["tasks"])
+                or not 0. < sigma < c["tracking_sigma_m_s"]):
+            raise ValueError("Zero-speed tracking requires a narrower width and the stand and height lanes")
     if (spec["reward_overrides"]["track_lin_vel_xy"] != 1.
             or spec["reward_overrides"]["track_lin_vel_xy_square"] != -1.
             or spec["parameter_overrides"]["stand_still_deadzone_threshold"] != 1.e-6):
@@ -61,22 +68,31 @@ class PolicyHistory:
         return self.data.flatten(1).clone()
 
 
-def motion_terms(command, speed, eligible, cfg):
+def stationary_command_mask(command, stationary_lanes):
+    """Only explicit zero translation and yaw count as a stationary command."""
+    return stationary_lanes & (command.abs().amax(-1) < 1.e-6)
+
+
+def motion_terms(command, speed, eligible, cfg, *, stationary=None):
     """Reward densities, symmetric in signed command/speed, with no error clamp.
 
     The smooth L1-like cost retains a nonzero slope far from the target. Scales
     are explicit speeds in m/s, not legacy multipliers called 'sigma'.
     """
     error = speed-command
-    return dict(motion_tracking=eligible*torch.exp(-(error/cfg["tracking_sigma_m_s"]).square()),
+    tracking = torch.exp(-(error/cfg["tracking_sigma_m_s"]).square())
+    if stationary is not None:
+        sigma = cfg["zero_speed_tracking"]["tracking_sigma_m_s"]
+        tracking = torch.where(stationary, torch.exp(-(error/sigma).square()), tracking)
+    return dict(motion_tracking=eligible*tracking,
         motion_error=eligible*(torch.sqrt(1.+(error/cfg["error_scale_m_s"]).square())-1.))
 
 
-def replace_motion_terms(terms, command, speed, eligible, cfg):
+def replace_motion_terms(terms, command, speed, eligible, cfg, *, stationary=None):
     # Jump/drop windows and reset grace retain the V9 horizontal objective.
     for name in ("track_lin_vel_xy", "track_lin_vel_xy_square"):
         terms[name] = terms[name]*(~eligible)
-    terms.update(motion_terms(command,speed,eligible,cfg))
+    terms.update(motion_terms(command,speed,eligible,cfg,stationary=stationary))
     return terms
 
 
