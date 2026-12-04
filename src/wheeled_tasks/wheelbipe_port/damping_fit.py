@@ -130,6 +130,8 @@ def design(dq, ddq, speed, jacobian):
 
 
 def solve_stages(stages, *, quadratic=False):
+    if not stages:
+        raise ValueError("No usable fit stages")
     end = 10 if quadratic else 8
     fit = []
     for row in stages:
