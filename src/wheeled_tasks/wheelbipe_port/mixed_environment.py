@@ -23,6 +23,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self._mixed_observed_tick = -1
         self._mixed_interval_age = None
         self.motion_history = None
+        self._zero_speed_tracking_lanes = None
         self.oscillation = None
         self.body_ringing = None
         self.cornering = None
@@ -31,6 +32,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         # Terrain lanes are allocated while the scene is built; reuse that
         # exact schedule (same seeded generator) instead of drawing again.
         self.task_schedule = self._early_schedule or TaskSchedule(self.num_envs, self.device, self.cfg.seed, spec)
+        zero_tracking = spec.get("motion", {}).get("zero_speed_tracking")
+        if zero_tracking is not None:
+            self._zero_speed_tracking_lanes = torch.stack(
+                [self.task_schedule.mask(task) for task in zero_tracking["tasks"]]).any(dim=0)
         body_masses = self.robot.root_physx_view.get_masses().to(self.device)
         mass = body_masses.sum(-1)
         self._mixed_mass_fractions = body_masses/mass[:, None]
@@ -647,9 +652,13 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.body_ringing is not None:
             terms.update(self.body_ringing.reward_terms())
         if getattr(self.cfg,"port_motion",None) is not None:
-            from .motion import replace_motion_terms
+            from .motion import replace_motion_terms, stationary_command_mask
             speed,eligible,facing = self._motion_state()
-            terms = replace_motion_terms(terms,self.command[:,0],speed,eligible,self.cfg.port_motion)
+            stationary = None
+            if self._zero_speed_tracking_lanes is not None:
+                stationary = stationary_command_mask(self.command, self._zero_speed_tracking_lanes)
+            terms = replace_motion_terms(terms,self.command[:,0],speed,eligible,self.cfg.port_motion,
+                                         stationary=stationary)
             if facing is not None:
                 terms["motion_tracking"] = terms["motion_tracking"]*facing
         if not self._mixed_enabled() or self._mixed_interval_age is None:

@@ -1,0 +1,14 @@
+{
+  "schema": "wheelbipe-zero-hold-v24",
+  "base_profile": "foundation-jump-v23",
+  "motion_overrides": {
+    "zero_speed_tracking": {
+      "tasks": ["stand", "height"],
+      "tracking_sigma_m_s": 0.05
+    }
+  },
+  "advantage_normalization": {
+    "mode": "per_task",
+    "min_std": 0.001
+  }
+}

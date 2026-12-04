@@ -31,9 +31,13 @@ def scenario(rise, speed, over, count):
 
 
 def main():
+    sys.path.insert(0, str(ROOT/"src"))
+    from wheeled_tasks.wheelbipe_port.training_profile import FLAT_MOTION_PROFILES, RIGID_PROFILES
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--suite",choices=("platform","step_up","slope_spin","slope_still","step_down","bump","slope_jump","balls","motion","arc","flat_jump","regression","retention"),default="platform")
     p.add_argument("--course-update",type=int,default=20000)
+    p.add_argument("--course-updates",type=int,default=None,help="Match an explicitly scaled training course")
     p.add_argument("--episodes",type=int,default=64)
     p.add_argument("--seeds",type=int,nargs="+",default=[173,293])
     p.add_argument("--max-cells",type=int,default=None,help="Smoke check only; partial grids cannot qualify")
@@ -48,14 +52,14 @@ def main():
     p.add_argument("--rise", type=float, default=.2)
     p.add_argument("--speeds", type=float, nargs="+", default=[.5, .75, 1.])
     p.add_argument("--randomization-strength", type=float, default=0.)
-    p.add_argument("--training-profile", choices=("foundation-jump-v7", "foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20", "foundation-jump-v23"), default="foundation-jump-v7")
+    p.add_argument("--training-profile", choices=("foundation-jump-v7", "foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20", *FLAT_MOTION_PROFILES), default="foundation-jump-v7")
     p.add_argument("--python", default=sys.executable)
     a = p.parse_args()
-    no_platform_profiles = ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v23")
+    no_platform_profiles = ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", *FLAT_MOTION_PROFILES)
     step_up_profiles = ("foundation-jump-v15", "foundation-jump-v20")
     if a.suite == "step_up" and a.training_profile not in step_up_profiles:
         p.error("The chassis-first step-up suite requires foundation-jump-v15 or foundation-jump-v20")
-    if a.suite == "balls" and a.training_profile in ("foundation-jump-v20", "foundation-jump-v23"):
+    if a.suite == "balls" and a.training_profile in RIGID_PROFILES:
         p.error("The rigid motion courses have no ball-field scenario")
     if a.suite == "arc" and a.training_profile not in (*no_platform_profiles, *step_up_profiles):
         p.error("The arc suite requires the V11 cornering objective")
@@ -75,6 +79,8 @@ def main():
                 "requested" if a.randomization_strength > 0 else "nominal",
                 "--randomization-strength", str(a.randomization_strength),
                 "--spec-override", json.dumps(scenario(a.rise, speed, over, a.num_envs))]
+            if a.course_updates is not None:
+                command.extend(("--course-updates", str(a.course_updates)))
             with (a.output/(name+".log")).open("w") as log:
                 code = subprocess.call(command, stdout=log, stderr=subprocess.STDOUT)
             receipt = json.loads((out/"receipt.json").read_text()) if (out/"receipt.json").exists() else {}
@@ -88,16 +94,15 @@ def main():
 
 
 def evaluate_suite(a):
-    sys.path.insert(0,str(ROOT/"src"))
-    from wheeled_tasks.wheelbipe_port.training_profile import specification
+    from wheeled_tasks.wheelbipe_port.training_profile import FLAT_MOTION_PROFILES, specification
     from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid,scenario_override,retention_warnings
     from torch.utils.tensorboard import SummaryWriter
-    if a.training_profile not in ("foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20", "foundation-jump-v23") and not (a.suite == "regression" and a.training_profile == "foundation-jump-v8"):
+    if a.training_profile not in ("foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20", *FLAT_MOTION_PROFILES) and not (a.suite == "regression" and a.training_profile == "foundation-jump-v8"):
         raise ValueError("V9 suites require --training-profile foundation-jump-v9")
     if a.episodes < 1 or a.num_envs < 1:
         raise ValueError("Positive episode and target-lane counts are required")
     a.output.mkdir(parents=True,exist_ok=False)
-    spec = specification(a.training_profile)
+    spec = specification(a.training_profile, a.course_updates)
     tasks = spec["tasks"]
     if "step_up" in spec.get("platform", {}) and a.suite != "step_up":
         tasks = [task for task in tasks if task != "platform"]
@@ -127,6 +132,8 @@ def evaluate_suite(a):
                         "--course-update",str(a.course_update),"--training-profile",a.training_profile,
                         "--randomization-profile",domain,"--randomization-strength","1" if domain == "requested" else "0",
                         "--spec-override",json.dumps(patch)]
+                    if a.course_updates is not None:
+                        cmd.extend(("--course-updates", str(a.course_updates)))
                     with (a.output/(name+".log")).open("w") as log:
                         code = subprocess.call(cmd,stdout=log,stderr=subprocess.STDOUT)
                     receipt = json.loads((out/"receipt.json").read_text()) if (out/"receipt.json").exists() else {}
