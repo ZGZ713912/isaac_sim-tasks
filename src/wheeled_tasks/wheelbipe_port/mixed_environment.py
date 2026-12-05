@@ -140,7 +140,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
     def _spawn_task_terrain(self):
         """Create each enabled task's geometry inside its own environment."""
         spec = getattr(self.cfg, "port_mixed_spec", None)
-        if spec is None or not {"platform", "slope"}.intersection(tasks_for(spec)):
+        if spec is None or not {"platform", "slope", "step_down"}.intersection(tasks_for(spec)):
             return
         import isaaclab.sim as sim_utils
         schedule = TaskSchedule(self.scene.num_envs, self.device, self.cfg.seed, spec)

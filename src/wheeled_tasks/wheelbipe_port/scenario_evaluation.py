@@ -15,7 +15,7 @@ def wilson_lower(successes, count):
     return (p+z*z/(2*count)-z*math.sqrt(p*(1-p)/count+z*z/(4*count*count)))/(1+z*z/count)
 
 
-def scenario_grid(suite, *, update=20000, tasks=None):
+def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None):
     cells = []
     def add(kind,task,**kw):
         cells.append(dict(kind=kind,task=task,**kw))
@@ -26,7 +26,9 @@ def scenario_grid(suite, *, update=20000, tasks=None):
         for angle,mode,speed in itertools.product((0,6,10,12),("stand","drive"),(.3,.8)):
             add("slope_stand" if mode == "stand" else "slope_drive","slope",angle_deg=angle,mode=mode,speed=speed,height=.305)
     elif suite == "step_down":
-        for rise,speed,yaw in itertools.product((.20,.25),(.5,1.,1.5),(0,-15,15)):
+        heights = step_down_cfg["lane_heights_m"] if step_down_cfg is not None else (.20,.25)
+        angles = (0,-10,10,-20,20,-30,30,-45,45) if step_down_cfg is not None else (0,-15,15)
+        for rise,speed,yaw in itertools.product(dict.fromkeys(heights),(.5,1.,1.5),angles):
             add(suite,"step_down",rise=rise,speed=speed,yaw_deg=yaw,height=.305)
     elif suite == "step_up":
         from .training_profile import STEP_UP_PROFILE, specification
@@ -127,6 +129,7 @@ def scenario_override(spec, cell, target_envs):
             rise = cell["rise"]
             cfg.update(lane_heights_m=[rise],speed_min_m_s=cell["speed"],speed_max_start_m_s=cell["speed"],speed_max_final_m_s=cell["speed"],heading_offset_deg=0.)
             cfg["unlock"] = dict(start_update=0,full_update=0,start_height_m=rise,final_height_m=rise)
+            cfg.pop("heading_ramp", None)
         elif task == "bump":
             rise = cell["rise"]
             cfg.update(lane_heights_m=[rise],lane_yaws_deg=[cell["yaw_deg"]],speed_range_m_s=[cell["speed"]]*2,
@@ -230,8 +233,9 @@ class ScenarioRecorder:
         reference = height-s.support_height(wheel_xy).mean(-1)
         v["height_dev_max_m"] = torch.maximum(v["height_dev_max_m"],(reference-e.height_cmd).abs()*active)
         if o is not None:
-            v["strip_success"] += o.bump.success_count
-            v["strip_failure"] += o.bump.failure_count
+            if o.bump is not None:
+                v["strip_success"] += o.bump.success_count
+                v["strip_failure"] += o.bump.failure_count
             if o.balls is not None:
                 v["slip_sum"] += o.balls.slip_sum/o.balls.samples.clamp_min(1.)*active
             landed = self.mask & o.slope_landed
@@ -282,6 +286,12 @@ class ScenarioRecorder:
                     landing_force_peak_bw=float(o.step_down.force_peak[i]/o.step_down.weight[i]),
                     slope_jump_tilt_max_deg=float(o.slope_jump_tilt[i]),landing_offset_m=float(o.slope_jump_offset[i]))
                 row["post_landing_window_complete"] = bool(o.slope_landed[i] and age[i] >= o.slope_land_time[i]+1.)
+                down = o.step_down
+                if c["cell"]["task"] == "step_down" and down.support_cfg is not None:
+                    row["step_down_first_support_delay_s"] = [
+                        float(down.first_support_delay[i, side]) if down.support_acquired[i, side] else None
+                        for side in range(2)]
+                    row["step_down_unsupported_time_s"] = float(down.support_delay_integral[i])
             if self.oscillation_sums is not None:
                 row["oscillation_sums"] = self.oscillation_sums[i].tolist()
             if self.corner_sums is not None:
@@ -354,6 +364,12 @@ class ScenarioRecorder:
         success = sum(self.passed_episode(cell,r) for r in rows)
         metrics["success_fraction"] = success/count if count else None
         metrics["wilson_95_lower"] = wilson_lower(success,count)
+        if cell["kind"] == "step_down":
+            for side, index in (("left", 0), ("right", 1)):
+                delays = [r["step_down_first_support_delay_s"][index] for r in rows
+                          if r.get("step_down_first_support_delay_s", [None, None])[index] is not None]
+                metrics[f"{side}_first_support_delay_mean_s"] = sum(delays)/len(delays) if delays else None
+                metrics[f"{side}_support_acquired_episodes"] = len(delays)
         if cell["kind"] in ("jump", "airborne"):
             metrics.update(confirmed_flight_episodes=sum(r["confirmed_flight"] for r in rows),
                            wheel_landing_episodes=sum(r["wheel_landing"] for r in rows))

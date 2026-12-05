@@ -135,6 +135,13 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             raise ValueError("V24 requires the V23 flat motion and jump course")
         spec = specification(MOTION_JUMP_PROFILE)
         spec["motion"].update(overlay.pop("motion_overrides"))
+        spec["control"].update(overlay.pop("control_overrides"))
+        terrain = specification(FULL_CURRICULUM_PROFILE)
+        spec["step_down"] = deepcopy(terrain["step_down"])
+        spec["step_down"].update(overlay.pop("step_down_overrides"))
+        spec["terrain_reward_weights"].update({key: value for key, value in
+            terrain["terrain_reward_weights"].items() if key.startswith("step_down_")})
+        spec["tasks"].append("step_down")
         spec.update(overlay, status="zero_hold_unqualified")
     if course_updates is None:
         return spec
@@ -159,16 +166,21 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             practice = spec["platform"]["recovery_practice"]
             practice["enable_update"] = scale(practice["enable_update"])
             practice["deck_ramp_updates"] = list(map(scale, practice["deck_ramp_updates"]))
-    if "slope" in spec:
-        for name in ("slope", "step_down", "bump"):
+    for name in ("slope", "step_down", "bump"):
+        if name in spec:
             for key in ("start_update", "full_update"):
                 spec[name]["unlock"][key] = scale(spec[name]["unlock"][key])
+    if "step_down" in spec:
+        spec["step_down"]["speed_ramp"] = list(map(scale, spec["step_down"]["speed_ramp"]))
+        if "heading_ramp" in spec["step_down"]:
+            spec["step_down"]["heading_ramp"] = list(map(scale, spec["step_down"]["heading_ramp"]))
+    if "slope" in spec:
         spec["slope"]["spin"]["rpm_ramp"] = list(map(scale, spec["slope"]["spin"]["rpm_ramp"]))
         spec["slope"]["spin"]["late_update"] = scale(spec["slope"]["spin"]["late_update"])
         for key in ("probability_ramp", "angle_limit_ramp"):
             spec["slope"]["jump"][key] = list(map(scale, spec["slope"]["jump"][key]))
-        spec["step_down"]["speed_ramp"] = list(map(scale, spec["step_down"]["speed_ramp"]))
-        spec["balls"]["coverage_ramp"] = list(map(scale, spec["balls"]["coverage_ramp"]))
+        if "balls" in spec:
+            spec["balls"]["coverage_ramp"] = list(map(scale, spec["balls"]["coverage_ramp"]))
         spec["retention"]["every_updates"] = max(1, scale(spec["retention"]["every_updates"]))
     if (jump["difficulty_full_update"] <= 0
             or jump["moving_jump"]["start_update"] >= jump["moving_jump"]["full_update"]):
@@ -190,9 +202,9 @@ def profile_sha256(name="foundation-v1", course_updates=None, *, step_up_fractio
 def apply_control_overrides(cfg, *, kp=None, kd=None, overtravel=None, overtravel_scope=None,
                             tuck_mode=None, tuck_gain=None, tuck_cap_nm=None):
     """Keep training and independent evaluation on the same actuator contract."""
-    from .training_contract import leg_pd_gains, target_overtravel_rad
+    from .training_contract import resolve_leg_pd_gains, target_overtravel_rad
     from .control import validate_tuck_compensation
-    cfg.port_leg_kp,cfg.port_leg_kd = leg_pd_gains(
+    cfg.port_leg_kp,cfg.port_leg_kd = resolve_leg_pd_gains(
         cfg.port_leg_kp if kp is None else kp,cfg.port_leg_kd if kd is None else kd)
     if overtravel is not None:
         cfg.port_leg_target_overtravel_rad = target_overtravel_rad(overtravel)
@@ -278,9 +290,10 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
     cfg.port_gas_feedforward = spec["gas_cancellation_feedforward"]
     if "control" in spec:
         from .control import validate_tuck_compensation
+        from .training_contract import resolve_leg_pd_gains
         control = spec["control"]
-        cfg.port_leg_kp = control["leg_kp_nm_per_rad"]
-        cfg.port_leg_kd = control["leg_kd_nm_s_per_rad"]
+        cfg.port_leg_kp, cfg.port_leg_kd = resolve_leg_pd_gains(
+            control["leg_kp_nm_per_rad"], control["leg_kd_nm_s_per_rad"])
         cfg.port_leg_target_overtravel_rad = control["virtual_pair_overtravel_rad"]
         cfg.port_leg_target_overtravel_scope = control["virtual_pair_overtravel_scope"]
         cfg.port_tuck_spring_compensation = deepcopy(validate_tuck_compensation(

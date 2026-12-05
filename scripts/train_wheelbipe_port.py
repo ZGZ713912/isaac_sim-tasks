@@ -84,8 +84,8 @@ def main():
         help="The Wheelbipe policy and history clock")
     parser.add_argument("--leg-armature",type=float,default=.015795,
         help="Additional inertia on each of the four driven leg axes, kg*m^2")
-    parser.add_argument("--leg-kp",type=float,default=None,help="Profile default; v4=80, other profiles=160")
-    parser.add_argument("--leg-kd",type=float,default=None,help="Profile default; v4=1.5, other profiles=2.5")
+    parser.add_argument("--leg-kp",type=float,default=None,help="Override profile Kp with one value for all leg axes")
+    parser.add_argument("--leg-kd",type=float,default=None,help="Override profile Kd with one value for all leg axes")
     parser.add_argument("--leg-target-overtravel-rad",type=float,default=None,
         help="Virtual pair-target extension per boundary; actual mechanical protection is unchanged")
     parser.add_argument("--leg-target-overtravel-scope",choices=("all","jump-request"),default=None)
@@ -113,7 +113,7 @@ def main():
     from wheeled_tasks.wheelbipe_port.training_contract import (
         constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,CONSTRAINT_DIAGNOSTIC_SCOPE,
         projection_penalty,
-        leg_pd_gains,
+        resolve_leg_pd_gains,
         target_overtravel_rad,
     )
     try:
@@ -159,7 +159,7 @@ def main():
         gap_limit = constraint_limit_m(args.max_constraint_gap_mm)
         args.leg_armature = leg_armature_kg_m2(args.leg_armature)
         args.leg_target_projection_penalty = projection_penalty(args.leg_target_projection_penalty)
-        args.leg_kp,args.leg_kd = leg_pd_gains(args.leg_kp,args.leg_kd)
+        args.leg_kp,args.leg_kd = resolve_leg_pd_gains(args.leg_kp,args.leg_kd)
         solver = solver_settings(profile,solver_type=args.solver_type,position_iterations=args.solver_position_iterations,
             velocity_iterations=args.solver_velocity_iterations)
         args.solver_type = solver["type"]

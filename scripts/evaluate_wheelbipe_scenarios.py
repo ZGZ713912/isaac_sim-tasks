@@ -106,7 +106,8 @@ def evaluate_suite(a):
     tasks = spec["tasks"]
     if "step_up" in spec.get("platform", {}) and a.suite != "step_up":
         tasks = [task for task in tasks if task != "platform"]
-    grid = scenario_grid(a.suite,update=a.course_update,tasks=tasks)
+    grid = scenario_grid(a.suite,update=a.course_update,tasks=tasks,
+        step_down_cfg=spec.get("step_down") if a.training_profile == "foundation-jump-v24" else None)
     if not grid:
         raise ValueError(f"{a.training_profile} has no tasks in the {a.suite} scenario suite")
     expected_cells = len(grid)
