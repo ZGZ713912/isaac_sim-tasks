@@ -84,8 +84,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self.collision_support = CollisionSupport(self.robot.cad_joint_names,self.device)
         self.reset_penetration_peak = torch.zeros((),device=self.device)
         self.control, self.wheel_response = self.asset.components(self.num_envs,self.device)
-        self.control.settings["leg_kp"] = self.cfg.port_leg_kp
-        self.control.settings["leg_kd"] = self.cfg.port_leg_kd
+        self.control.set_leg_pd_gains(self.cfg.port_leg_kp, self.cfg.port_leg_kd)
         self.paired_targets = PairedTargets(self.control.gas_compensation.model,self.device,
             getattr(self.cfg,"port_leg_target_overtravel_rad",0.))
         if self.cfg.port_leg_target_overtravel_scope not in ("all","jump-request"):
@@ -642,8 +641,9 @@ class WheelbipePortEnv(WheelbipeV14Env):
             count = self._privileged_extra_joint_count
             stiffness = torch.zeros(self.num_envs,self.robot.num_joints,device=self.device)
             damping = torch.zeros_like(stiffness)
-            stiffness[:,[self.motor_ids[i] for i in (0,1,3,4)]] = self.cfg.port_leg_kp
-            damping[:,[self.motor_ids[i] for i in (0,1,3,4)]] = self.cfg.port_leg_kd
+            for motor_pair in (self.motor_ids[:2], self.motor_ids[3:5]):
+                stiffness[:, motor_pair] = stiffness.new_tensor(self.cfg.port_leg_kp)
+                damping[:, motor_pair] = damping.new_tensor(self.cfg.port_leg_kd)
             damping[:,[self.motor_ids[i] for i in (2,5)]] = .5
             ids = self._privileged_extra_actuate_idx
             value[:,:count] = self._clip_scale_critic_component("joint_stiffness",stiffness[:,ids])

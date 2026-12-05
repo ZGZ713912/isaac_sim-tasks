@@ -130,6 +130,10 @@ class StepDownObserver:
             self.edge_time = torch.zeros_like(z)
             self.wheel_departed = z.new_zeros((len(z), 2), dtype=torch.bool)
             self.lower_contact = torch.zeros_like(self.wheel_departed)
+            self.departed_at = z.new_zeros((len(z), 2))
+            self.first_support_delay = z.new_zeros((len(z), 2))
+            self.support_acquired = torch.zeros_like(self.wheel_departed)
+            self.support_delay_integral = torch.zeros_like(z)
             self.support_cost = z.new_zeros((len(z), len(STEP_DOWN_SUPPORT_TERMS)))
 
     def reset(self, ids):
@@ -163,11 +167,22 @@ class StepDownObserver:
                 height.clamp(nominal-tolerance, nominal+tolerance), self.top_height)
             # A wheel centre can pass the lip while its cylinder still carries load on the corner.
             upper_contact = loaded & ((bottom-upper[:, None]).abs() < self.CONTACT_HEIGHT_TOLERANCE_M)
-            self.wheel_departed |= (lane & self.seen_top & ~self.landed)[:, None] & past_edge & ~upper_contact
+            departed = (lane & self.seen_top & ~self.landed)[:, None] & past_edge & ~upper_contact
+            first_departure = departed & ~self.wheel_departed
+            self.departed_at = torch.where(first_departure, age[:, None], self.departed_at)
+            self.wheel_departed |= departed
             left = self.wheel_departed.any(-1)
             self.edge_time = torch.where(left & ~self.edge_left, age, self.edge_time)
             low_contact &= self.wheel_departed & past_edge
             self.lower_contact.copy_(low_contact)
+            acquired = low_contact & ~self.support_acquired
+            self.first_support_delay = torch.where(acquired,
+                age[:, None]-self.departed_at, self.first_support_delay)
+            self.support_acquired |= low_contact
+            # Diagnostic integral only; the reach/height costs favor prompt
+            # support without rewarding high extension/contact velocity.
+            waiting = self.wheel_departed & ~low_contact & ~self.timeout[:, None]
+            self.support_delay_integral += waiting.float().mean(-1)*self.dt
         self.edge_left |= left & lane
         landed = self.edge_left & ~self.landed & low_contact.all(-1)
         self.land_time = torch.where(landed, age, self.land_time)
@@ -357,7 +372,7 @@ class TerrainObjectives:
         self.s, self.dt = schedule, dt
         self.hold = PositionHold(schedule)
         self.step_down = StepDownObserver(schedule, dt, mass, max_leg_reach=max_leg_reach)
-        self.bump = BumpObserver(schedule, dt)
+        self.bump = BumpObserver(schedule, dt) if "bump" in schedule.tasks else None
         self.balls = BallsObserver(schedule) if "balls" in schedule.tasks else None
         z = schedule.height
         for name in ("air_land_time", "slope_land_time", "jump_land_time", "slope_jump_tilt", "slope_jump_offset",
@@ -368,7 +383,8 @@ class TerrainObjectives:
         for name in ("air_landed", "slope_landed", "jump_landed", "spin_started", "spin_finished", "spin_success",
                      "slope_jump_window", "slope_interval_window", "slope_requested", "flight_landing_window"):
             setattr(self,name,torch.zeros_like(z,dtype=torch.bool))
-        outcomes = ("slope", "slope_jump", "step_down", "bump")
+        outcomes = tuple(task for task in ("slope", "slope_jump", "step_down", "bump")
+                         if ("slope" if task == "slope_jump" else task) in schedule.tasks)
         if self.balls is not None:
             outcomes += ("balls",)
         self.totals = {task: {key: torch.zeros((),device=z.device,dtype=torch.float64)
@@ -377,7 +393,8 @@ class TerrainObjectives:
 
     def reset(self, ids):
         for observer in (self.hold,self.step_down,self.bump):
-            observer.reset(ids)
+            if observer is not None:
+                observer.reset(ids)
         if self.balls is not None:
             self.balls.reset(ids)
         for value in vars(self).values():
@@ -387,14 +404,16 @@ class TerrainObjectives:
     def begin_interval(self, age, xy, command, jump_observer, policy_dt):
         from .terrain_curriculum import JUMP
         for observer in (self.step_down,self.bump):
-            observer.begin_interval()
+            if observer is not None:
+                observer.begin_interval()
         if self.balls is not None:
             self.balls.begin_interval()
         self.slope_event.zero_()
         self.slope_interval_window.zero_()
         slope_jump = self.s.mask("slope") & (self.s.terrain.mode == JUMP)
         request = slope_jump & (age >= self.s.delay)
-        blocked = request & (~self.slope_landed | (age < self.slope_land_time+self.s.spec["slope"]["jump"]["hold_after_landing_s"]))
+        hold_s = self.s.spec.get("slope", {}).get("jump", {}).get("hold_after_landing_s", 0.)
+        blocked = request & (~self.slope_landed | (age < self.slope_land_time+hold_s))
         jump_return = request & ~blocked & (self.s.terrain.speed.abs() < 1e-6)
         self.hold.update(xy,command,policy_dt,blocked=blocked,request=request,jump_return=jump_return)
         self.slope_requested = request
@@ -415,6 +434,10 @@ class TerrainObjectives:
         first_air_land = s.mask("airborne") & ~self.air_landed & contact
         self.air_land_time = torch.where(first_air_land,age,self.air_land_time)
         self.air_landed |= first_air_land
+        if "slope" not in s.tasks:
+            self.step_down.observe(age,wheel_xy,bottom,support,force_z,height,velocity_z,
+                self.roll,self.pitch,speed,cmd,nonwheel,leg_reach=leg_reach)
+            return
         jump_lane = s.mask("slope") & (t.mode == JUMP)
         first_land = jump_lane & jump_observer.flown & ~self.slope_landed & contact
         self.slope_land_time = torch.where(first_land,age,self.slope_land_time)
@@ -443,8 +466,9 @@ class TerrainObjectives:
         self.spin_finished |= end
         self.step_down.observe(age,wheel_xy,bottom,support,force_z,height,velocity_z,self.roll,self.pitch,speed,cmd,nonwheel,
                                leg_reach=leg_reach)
-        self.bump.observe(age,wheel_xy,self.roll,self.pitch,speed,cmd,
-                          height-s.height,nonwheel)
+        if self.bump is not None:
+            self.bump.observe(age,wheel_xy,self.roll,self.pitch,speed,cmd,
+                              height-s.height,nonwheel)
         if self.balls is not None:
             hold_radius = torch.where(self.hold.valid,(root_xy-self.hold.anchor).norm(dim=-1),0.)
             self.balls.observe(root_xy,self.roll,self.pitch,slip,hold_radius=hold_radius)
@@ -494,7 +518,8 @@ class TerrainObjectives:
             slope_events=self.slope_event/policy_dt)
         terms.update(self.hold.reward_terms())
         terms.update(self.step_down.reward_terms(r,p,self.speed,s.commands[:,0],self.com_vz,policy_dt))
-        terms.update(self.bump.reward_terms(r,p,self.speed,s.commands[:,0],self.body_vz,policy_dt))
+        if self.bump is not None:
+            terms.update(self.bump.reward_terms(r,p,self.speed,s.commands[:,0],self.body_vz,policy_dt))
         if self.balls is not None:
             terms.update(self.balls.reward_terms(r,p,policy_dt))
         return terms

@@ -30,7 +30,8 @@ def validate_terrain(spec):
         if isinstance(value, (list, tuple)):
             return all(finite(v) for v in value)
         return not isinstance(value, (int, float)) or math.isfinite(value)
-    required = (*GROUND_TASKS, "level", "position_hold", "terrain_reward_weights")
+    ground_tasks = tuple(task for task in GROUND_TASKS if task in spec.get("tasks", GROUND_TASKS))
+    required = (*ground_tasks, "level", "position_hold", "terrain_reward_weights")
     if "balls" in spec or "balls" in spec.get("tasks", ()):
         required += ("balls",)
     for key in required:
@@ -38,6 +39,8 @@ def validate_terrain(spec):
             raise ValueError("Invalid or missing V9 terrain block: "+key)
     for name, unit, ceiling in (("slope", "angle_deg", 12.), ("step_down", "height_m", .25),
                                 ("bump", "height_m", .07)):
+        if name not in ground_tasks:
+            continue
         cfg = spec[name]
         values = cfg["lane_angles_deg" if name == "slope" else "lane_heights_m"]
         u = cfg["unlock"]
@@ -60,7 +63,12 @@ def validate_terrain(spec):
             raise ValueError("Invalid step-down support and recovery settings")
     elif any(key in weights for key in STEP_DOWN_SUPPORT_TERMS):
         raise ValueError("Step-down support weights require support and recovery settings")
-    for name in ("slope", "balls") if "balls" in spec else ("slope",):
+    if "heading_ramp" in down:
+        if (not 0 <= down["heading_ramp"][0] < down["heading_ramp"][1]
+                or not 0 <= down["heading_start_deg"] <= down["heading_offset_deg"] <= 45
+                or not 0 < down["straight_fraction"] < 1):
+            raise ValueError("Invalid step-down heading curriculum")
+    for name in (name for name in ("slope", "balls") if name in spec):
         f = spec[name]["mode_fractions"]
         if any(v < 0. for v in f.values()) or abs(sum(f.values())-1.) > 1e-9:
             raise ValueError("Invalid V9 mode fractions")
@@ -75,8 +83,8 @@ def validate_terrain(spec):
             raise ValueError("V9 ball reset collision clearance must be 1..20 mm")
     from .training_profile import solver_settings
     solver_settings(spec)
-    jump = spec["slope"]["jump"]
-    if (not 0 <= jump["probability_final"] <= .30 or jump["angle_limit_final_deg"] > 12
+    jump = spec.get("slope", {}).get("jump")
+    if ((jump is not None and (not 0 <= jump["probability_final"] <= .30 or jump["angle_limit_final_deg"] > 12))
             or not 0 < spec["position_hold"]["hold_sigma_m"]
             or not 0 < spec["level"]["roll_scale_deg"]
             or not 0 < spec["level"]["pitch_scale_deg"]):
@@ -106,22 +114,29 @@ class TerrainSchedule:
         for task in self.ids:
             self.terrain_lane |= schedule.mask(task)
         self.slope_angle = self.fixed("slope", "lane_angles_deg")*math.pi/180.
-        self.slope_yaw = 2*math.pi*torch.frac(self.rank["slope"].clamp_min(0)*.6180339887)
+        self.slope_yaw = (2*math.pi*torch.frac(self.rank["slope"].clamp_min(0)*.6180339887)
+                          if "slope" in self.ids else torch.zeros_like(z))
         for task in ("step_down", "bump"):
             self.terrain_height += self.fixed(task, "lane_heights_m")
         self.bump_yaw = self.fixed("bump", "lane_yaws_deg")*math.pi/180.
-        widths = torch.tensor(self.spec["bump"]["strip_widths_m"], device=z.device)
-        rank = self.rank["bump"].clamp_min(0)
-        self.strip_widths = widths[(rank[:, None]+torch.arange(4, device=z.device)) % len(widths)]
-        self.strip_starts = torch.full_like(self.strip_widths, self.spec["bump"]["first_strip_x_m"])
-        self.strip_starts[:, 1:] += (self.strip_widths[:, :-1]+self.spec["bump"]["gap_m"]).cumsum(-1)
+        if "bump" in self.ids:
+            widths = torch.tensor(self.spec["bump"]["strip_widths_m"], device=z.device)
+            rank = self.rank["bump"].clamp_min(0)
+            self.strip_widths = widths[(rank[:, None]+torch.arange(4, device=z.device)) % len(widths)]
+            self.strip_starts = torch.full_like(self.strip_widths, self.spec["bump"]["first_strip_x_m"])
+            self.strip_starts[:, 1:] += (self.strip_widths[:, :-1]+self.spec["bump"]["gap_m"]).cumsum(-1)
 
     def fixed(self, task, key):
+        if task not in self.ids:
+            return torch.zeros_like(self.s.height)
         values = torch.tensor(self.spec[task][key], device=self.s.device, dtype=self.s.height.dtype)
         return torch.where(self.s.mask(task), values[self.rank[task].clamp_min(0) % len(values)], 0.)
 
     def limits(self, update=None):
         u = self.s.update if update is None else update
+        if "slope" not in self.ids:
+            return dict(slope=0., step_down=unlocked_limit(u, self.spec["step_down"], "height_m"),
+                        bump=0., spin_rpm=0., jump_probability=0., jump_angle=0., coverage=0.)
         p = self.spec["slope"]
         j = p["jump"]
         coverage = 0.
@@ -192,6 +207,12 @@ class TerrainSchedule:
                 vmax = ramp(update, c["speed_ramp"], c["speed_max_start_m_s"], c["speed_max_final_m_s"])
                 self.speed[lane] = self.uniform(lane, [c["speed_min_m_s"], vmax])
                 self.yaw[lane] = self.uniform(lane, [-c["heading_offset_deg"], c["heading_offset_deg"]])*math.pi/180
+                if "heading_ramp" in c:
+                    limit = ramp(update, c["heading_ramp"], c["heading_start_deg"], c["heading_offset_deg"])
+                    angle = self.uniform(lane, [0., limit])*math.pi/180
+                    # Explicit straight review plus alternating left/right approaches.
+                    straight = s.random(n) < c["straight_fraction"]
+                    self.yaw[lane] = torch.where(straight, 0., angle*self.sign[lane])
                 distance = self.uniform(lane, c["start_distance_m"])
                 self.start_x[lane] = c["box_length_m"]-(distance-.011)*self.yaw[lane].cos()
                 self.start_y[lane] = self.uniform(lane, [-c["lateral_offset_m"], c["lateral_offset_m"]])
@@ -250,7 +271,8 @@ class TerrainSchedule:
         from .terrain_objectives import slope_height
         shape = (-1,)+ (1,)*(xy.dim()-2)
         slope = self.s.mask("slope") & self.active
-        height = slope_height(xy, self.slope_angle, self.slope_yaw, self.spec["slope"])
+        height = (slope_height(xy, self.slope_angle, self.slope_yaw, self.spec["slope"])
+                  if "slope" in self.ids else torch.zeros(xy.shape[:-1], device=xy.device))
         height = torch.where(slope.reshape(shape), height, 0.)
         c = self.spec["step_down"]
         inside = (xy[..., 0] >= 0) & (xy[..., 0] <= c["box_length_m"]) & (xy[..., 1].abs() <= c["box_width_m"]/2)

@@ -17,6 +17,7 @@ TERRAIN_TASKS = PLATFORM_TASKS + ("slope", "step_down", "bump", "balls")
 TERRAIN_BASE_TASKS = TASKS + ("slope", "step_down", "bump")
 TERRAIN_WITHOUT_PLATFORM_TASKS = TERRAIN_BASE_TASKS + ("balls",)
 STEP_UP_TASKS = PLATFORM_TASKS + ("slope", "step_down", "bump")
+STEP_DOWN_TASKS = TASKS + ("step_down",)
 REWARD_NAMES = ("jump_height", "jump_push_velocity", "jump_air_placement", "jump_impact", "jump_events")
 PLATFORM_REWARD_NAMES = ("platform_clearance", "platform_events", "platform_impact")
 # Platform episode modes: locked lanes run a flat moving jump far from their box.
@@ -26,7 +27,7 @@ FLAT, OVER, DRIVE_OFF = 0, 1, 2
 def tasks_for(spec):
     """Contracts without an explicit list keep the historical nine-task order."""
     names = tuple(spec.get("tasks", TASKS))
-    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS, TERRAIN_BASE_TASKS, STEP_UP_TASKS):
+    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS, TERRAIN_BASE_TASKS, STEP_UP_TASKS, STEP_DOWN_TASKS):
         raise ValueError("Unsupported mixed task list")
     return names
 
@@ -119,7 +120,7 @@ def validate(spec):
         from .jump_objectives import validate_objective
         validate_objective(j)
     _validate_extensions(spec)
-    if "slope" in tasks:
+    if "step_down" in tasks:
         from .terrain_curriculum import validate_terrain
         validate_terrain(spec)
     if "motion" in spec:
@@ -200,7 +201,7 @@ class TaskSchedule:
         # repeated GPU comparisons in every physics observer. Legacy profiles
         # retain their original allocation/query behavior and command streams.
         self._task_masks = ({name:self.role == i for i,name in enumerate(self.tasks)}
-                            if "slope" in self.tasks else None)
+                            if "step_down" in self.tasks else None)
         self.task_counts = (torch.tensor(list(counts.values()),device=device,dtype=torch.float32)
                             if self._task_masks is not None else None)
         self.commands = torch.zeros(count, 3, device=device)
@@ -241,7 +242,7 @@ class TaskSchedule:
             self.ref_hold_s = torch.zeros_like(self.height)
             self.ref_crouch_s = torch.full_like(self.height, j["crouch_seconds"])
         self.terrain = None
-        if "slope" in self.tasks:
+        if "step_down" in self.tasks:
             from .terrain_curriculum import TerrainSchedule
             self.terrain = TerrainSchedule(self)
         self.reset(torch.arange(count, device=device), 0)
