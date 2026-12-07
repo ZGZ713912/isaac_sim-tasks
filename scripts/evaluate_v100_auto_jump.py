@@ -34,6 +34,7 @@ def approaches(args, approach):
 
 def results(env, cases):
     import torch
+    from wheeled_tasks.wheelbipe_port.auto_jump import FIELDS
 
     tensors = dict(request_m=env.request_dx, request_s=env.first_request_s, request_vx_m_s=env.request_vx,
                    requests=env.request_count, liftoff_s=env.airborne_s, landed_s=env.landed_s,
@@ -43,6 +44,7 @@ def results(env, cases):
                    min_lens_distance_m=env.min_lens_distance, first_body_strike_s=env.body_strike_s,
                    wheel_strike=env.struck_wheel, terminated=env.terminated, success=env.succeeded)
     cpu = {key: tensor.detach().cpu().tolist() for key, tensor in tensors.items()}
+    proprioception = env.request_state.cpu().tolist()
     rows = []
     for i, case in enumerate(cases):
         row = asdict(case)
@@ -50,6 +52,9 @@ def results(env, cases):
                     for key, value in cpu.items()})
         if row["liftoff_s"] is not None and row["request_s"] is not None:
             row["request_to_liftoff_s"] = row["liftoff_s"]-row["request_s"]
+        if row["request_s"] is not None:
+            row["request_proprioception"] = {key: value if math.isfinite(value) else None
+                                             for key, value in zip(FIELDS, proprioception[i])}
         rows.append(row)
     if not torch.isfinite(env.port_constraint_gap_peak):
         raise ValueError("Non-finite simulation state")
@@ -82,7 +87,7 @@ def simulate(args, cases, app):
     cfg.robot_cfg.actuators["legs_act"].armature = .015795
     cfg.port_start_completed_updates = 20000
     cfg.port_randomization_profile = args.domain
-    cfg.port_randomization_strength = float(args.domain == "requested")
+    cfg.port_randomization_strength = float(args.domain != "nominal")
     apply_phase(cfg, 20000, spec)
     cfg.use_leg_random_start = False
     cfg.events.reset_base.params["pose_range"] = {}
@@ -106,9 +111,11 @@ def simulate(args, cases, app):
                          crossing_start_s=window.get("crossing_start_s", 0.)) for case in cases]
 
     receipt = dict(status="running", mode=args.mode, domain=args.domain, seed=args.seed,
-                   physics_hz=args.physics_hz, policy_hz=args.policy_hz, hardware_io=False,
-                   ppo_updates=0, locomotion_checkpoint_sha256=args.checkpoint_digest,
-                   perception_contract_sha256=contract_hash, request_window=window)
+                   physics_hz=args.physics_hz, policy_hz=args.policy_hz, physics_solver=solver,
+                   hardware_io=False, ppo_updates=0, locomotion_profile_sha256=cfg.port_profile_sha256,
+                   locomotion_checkpoint_sha256=args.checkpoint_digest, perception_contract_sha256=contract_hash,
+                   request_window=window, depth_dropout_probability=args.depth_dropout,
+                   graphics_enabled=args.gui, recording_enabled=args.record, requested_seconds=args.seconds)
     env = writer = viewer = None
     traces = []
     started = time.monotonic()
@@ -211,7 +218,8 @@ def main():
     p.add_argument("--seed", type=int, default=173)
     p.add_argument("--seconds", type=float, default=4.5)
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--domain", choices=("nominal", "requested"), default="nominal")
+    domains = json.loads((ROOT/"contracts/wheel_leg_randomization_study_v2.json").read_text())["profiles"]
+    p.add_argument("--domain", choices=tuple(domains), default="nominal")
     p.add_argument("--physics-hz", type=int, choices=(contract["physics_hz"],), default=contract["physics_hz"])
     p.add_argument("--policy-hz", type=int, choices=(contract["policy_hz"],), default=contract["policy_hz"])
     p.add_argument("--depth-dropout", type=float, default=0., help="Independent probability of losing a frame")

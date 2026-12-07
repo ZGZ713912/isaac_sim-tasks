@@ -15,18 +15,20 @@ V100 的视觉触发器以 `foundation-jump-v24` 的 `model_19999.pt` 执行跳�
 ```sh
 scripts/evaluate_v100_auto_jump.sh --python "$ISAAC_PY" \
   --mode auto --checkpoint "$V24_ACTOR" --trigger "$V100_TRIGGER" \
-  --physics-hz 200 --policy-hz 50 --speeds .96 --starts .85 \
-  --gui --record --seconds 3 --output .opencode/report/v100-auto-jump/demo
+  --physics-hz 200 --policy-hz 50 --speeds 1.0 --starts .88 \
+  --seed 845 --depth-dropout .02 --gui --record --seconds 2.9 \
+  --output .opencode/report/v100-auto-jump/demo
 ```
 
 `--cases` 可传入含 `surface`、`speed`、`start_distance` 等字段的 JSON 工况数组。`oracle` 模式使用指定真值距离进行请求窗口扫描，`collect` 模式导出 V24 接近台阶时的带噪深度与本体观测，`auto` 模式由网络发出请求。`--record` 将 Isaac Sim 视口写成 `auto_jump.mp4`，图中暖色点较近、冷色点较远。回执记录实际请求、确认腾空、双轮越沿、非轮碰撞和双轮在踏面持续支撑的结果。
 
-使用独立工况采集训练集和验证集，通过已测请求窗口给出时机标签。监督训练入口自动注册 `trainctl`，把损失、距离误差和分类指标写入 TensorBoard event。
+使用独立工况采集训练集和验证集。时机标签基于 [20 cm 台阶请求窗口](../contracts/wheelbipe_auto_jump_window_v100.json)，其中接近速度为 0.84–1.06 m/s，开始跳跃请求后通过 V24 的前进速度通道逐步给到 1.46 m/s。监督训练入口自动注册 `trainctl`，把损失、距离误差和分类指标写入 TensorBoard event。
 
 ```sh
 "$ISAAC_PY" scripts/train_v100_jump_trigger.py \
-  --train "$TRAIN_DATA" --validation "$VALID_DATA" --window "$TIMING_WINDOW" \
-  --epochs 60 --output .opencode/artifacts/v100-jump-trigger
+  --train "$TRAIN_DATA" --validation "$VALID_DATA" \
+  --window contracts/wheelbipe_auto_jump_window_v100.json \
+  --epochs 70 --output .opencode/artifacts/v100-jump-trigger
 ```
 
-当前目标场景是正向接近单级 20 cm 台阶。台面深度和宽度由测试工况定义，车头下缘镜头在标准站姿时主要观测立面。物理台阶前沿处的成功判据需要确认腾空、越沿净空、双轮在台面连续稳定支撑至少 0.25 s，并检查撞击事件。
+当前验证场景是正向接近单级 20 cm 台阶。台面深度和宽度由测试工况定义，车头下缘镜头在标准站姿时主要观测立面。成功判据检查腾空、越沿净空、双轮在台面连续稳定支撑至少 0.25 s 和撞击事件。接近阶段的速度命令由测试用例给定。平地、下台阶、立墙、高台和矮凸起用来检验是否误发请求。`--domain` 选择 V24 的随机化预设，其中若干预设共用腿部摩擦和转动惯量抽样。

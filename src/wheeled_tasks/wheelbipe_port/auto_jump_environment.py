@@ -3,7 +3,7 @@ import torch
 import isaaclab.sim as sim
 from isaaclab.utils.math import quat_apply, quat_from_euler_xyz
 
-from .auto_jump import CONTRACT, STANDING, JumpLatch, current_distance, obstacle, riser_coordinates, support_geometry
+from .auto_jump import CONTRACT, FIELDS, STANDING, JumpLatch, current_distance, obstacle, riser_coordinates, support_geometry
 from .depth_camera import DepthCameraConfig
 from .environment import WheelbipePortEnv
 from .mixed_curriculum import flat_jump_reference
@@ -30,6 +30,7 @@ class AutoJumpEnv(WheelbipePortEnv):
         self.first_request_s = torch.full_like(self.rise, torch.nan)
         self.request_dx = torch.full_like(self.rise, torch.nan)
         self.request_vx = torch.full_like(self.rise, torch.nan)
+        self.request_state = self.rise.new_full((self.num_envs, len(FIELDS)), torch.nan)
         self.request_count = torch.zeros_like(self.rise, dtype=torch.int32)
         self.apex = self.rise.new_tensor([case.apex for case in cases])
         self.succeeded = torch.zeros_like(self.up)
@@ -192,7 +193,7 @@ class AutoJumpEnv(WheelbipePortEnv):
         gravity, h, dh = support_geometry(self.obs_projected_gravity_b, geo["wheel_body_m"],
                                           geo["wheel_body_velocity_m_s"], gyro, self.radius)
         speed = self.obs_joint_vel[:, self.wheel_obs_ids]*self.wheel_sign*self.radius
-        age = self.sensor.age(self._sim_step_counter)
+        age = (torch.zeros_like(dh) if self.sensor is None else self.sensor.age(self._sim_step_counter))
         state = torch.cat((speed, h.mean(-1, keepdim=True), dh[:, None], gravity, gyro,
                            geo["wheel_body_m"][:, :, 0], (h[:, 0]-h[:, 1])[:, None],
                            self.command[:, (0, 2)], age[:, None]), dim=-1)
@@ -203,6 +204,9 @@ class AutoJumpEnv(WheelbipePortEnv):
         ready = (age >= .40) & ~self.finished & ~torch.isfinite(self.request_s)
         if self.mode == "oracle":
             fire = ready & self.up & (self._lens_distance_truth() <= self.request_distance)
+            if fire.any():
+                state, _ = self._proprioception()
+                self.request_state[fire] = state[fire]
         elif self.sensor is not None:
             self.sensor.capture(self._sim_step_counter, self)
             state, geometry_ok = self._proprioception()
@@ -217,6 +221,7 @@ class AutoJumpEnv(WheelbipePortEnv):
             _, riser_pixels = riser_coordinates(images, state)
             fire = self.latch.update(probability, timing, distance, state,
                                      depth_ok & geometry_ok & (riser_pixels >= 6), ready, self.window)
+            self.request_state[fire] = state[fire]
         else:
             return
         self.request_s[fire] = age[fire]

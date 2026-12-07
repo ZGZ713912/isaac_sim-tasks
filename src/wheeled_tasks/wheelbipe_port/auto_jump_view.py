@@ -99,30 +99,37 @@ class JumpViewer:
                 raise
 
     def update(self, step):
-        from pxr import Vt
-
         if step % 2:
             return
+        self._refresh()
+        if self.encoder is not None:
+            self._frame()
+
+    def _refresh(self):
+        from pxr import Vt
+
         env = self.env
         points, ranges = env.sensor.display_points()
         color_idx = np.clip(((ranges-.07)/.43*len(PALETTE)).astype(np.int32), 0, len(PALETTE)-1)
         self.cloud.GetPositionsAttr().Set(Vt.Vec3fArray.FromNumpy(points))
         self.cloud.GetProtoIndicesAttr().Set(Vt.IntArray.FromNumpy(color_idx))
+        requested = int(env.request_count[0]) > 0
         if bool(env.succeeded[0]):
             self.status = "STABLE ON PLATFORM"
         elif bool(env.terminated[0]):
             self.status = "TERMINATED"
         elif bool(env.entered_air[0]):
             self.status = "FLIGHT / LANDING"
-        elif int(env.request_count[0]):
+        elif requested:
             self.status = "JUMP REQUESTED"
         self.detail = f"{env.common_step_counter*env.step_dt:.2f} s | valid display points {len(points)}"
-        if env.perception is not None:
+        if requested:
+            self.detail += f" | request at {float(env.request_dx[0])*100:.1f} cm (sim)"
+        elif env.perception is not None:
             step_prob, distance, request_prob = (float(t[0]) for t in env.perception)
-            self.detail += f" | edge {distance*100:.1f} cm | step {step_prob:.2f} | timing {request_prob:.2f}"
+            if step_prob >= .5:
+                self.detail += f" | edge estimate {distance*100:.1f} cm | step {step_prob:.2f} | timing {request_prob:.2f}"
         self.label.text = self.status+"\n"+self.detail+"\nRadial depth  7 cm (warm) to 50 cm (cool)"
-        if self.encoder is not None:
-            self._frame()
 
     def _frame(self):
         from PIL import ImageDraw
@@ -137,6 +144,7 @@ class JumpViewer:
         return image
 
     def save(self):
+        self._refresh()
         self._frame().save(self.output/"viewport.png")
 
     def close(self):
