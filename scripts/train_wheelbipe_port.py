@@ -32,7 +32,7 @@ def sha(path):
 
 def main():
     from wheeled_tasks.wheelbipe_port.training_profile import (
-        FULL_CURRICULUM_PROFILE, MOTION_JUMP_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS,
+        FLAT_MOTION_PROFILES, FULL_CURRICULUM_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS,
         RIGID_PROFILES, STEP_UP_PROFILE,
         apply_simulation_clock, physics_frequency, solver_settings, specification,
     )
@@ -51,7 +51,7 @@ def main():
     parser.add_argument("--num-envs",type=int,default=4096)
     parser.add_argument("--iterations",type=int,default=20000)
     parser.add_argument("--course-updates",type=int,default=None,
-        help="Scale all v4 curriculum update milestones to this budget; training iterations must match")
+        help="Scale the curriculum milestones of a supported profile; training iterations must match")
     parser.add_argument("--step-up-fraction",type=float,
         help="V15-only lane fraction for complete ascent episodes and their locked-height flat practice")
     parser.add_argument("--step-up-noise-std",type=float,
@@ -84,8 +84,8 @@ def main():
         help="The Wheelbipe policy and history clock")
     parser.add_argument("--leg-armature",type=float,default=.015795,
         help="Additional inertia on each of the four driven leg axes, kg*m^2")
-    parser.add_argument("--leg-kp",type=float,default=None,help="Profile default; v4=80, other profiles=160")
-    parser.add_argument("--leg-kd",type=float,default=None,help="Profile default; v4=1.5, other profiles=2.5")
+    parser.add_argument("--leg-kp",type=float,default=None,help="Override profile Kp with one value for all leg axes")
+    parser.add_argument("--leg-kd",type=float,default=None,help="Override profile Kd with one value for all leg axes")
     parser.add_argument("--leg-target-overtravel-rad",type=float,default=None,
         help="Virtual pair-target extension per boundary; actual mechanical protection is unchanged")
     parser.add_argument("--leg-target-overtravel-scope",choices=("all","jump-request"),default=None)
@@ -113,7 +113,7 @@ def main():
     from wheeled_tasks.wheelbipe_port.training_contract import (
         constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,CONSTRAINT_DIAGNOSTIC_SCOPE,
         projection_penalty,
-        leg_pd_gains,
+        resolve_leg_pd_gains,
         target_overtravel_rad,
     )
     try:
@@ -159,7 +159,7 @@ def main():
         gap_limit = constraint_limit_m(args.max_constraint_gap_mm)
         args.leg_armature = leg_armature_kg_m2(args.leg_armature)
         args.leg_target_projection_penalty = projection_penalty(args.leg_target_projection_penalty)
-        args.leg_kp,args.leg_kd = leg_pd_gains(args.leg_kp,args.leg_kd)
+        args.leg_kp,args.leg_kd = resolve_leg_pd_gains(args.leg_kp,args.leg_kd)
         solver = solver_settings(profile,solver_type=args.solver_type,position_iterations=args.solver_position_iterations,
             velocity_iterations=args.solver_velocity_iterations)
         args.solver_type = solver["type"]
@@ -170,9 +170,9 @@ def main():
     if args.num_envs<1 or args.iterations<1 or args.steps<1 or not 0.<=args.randomization_strength<=1.:
         parser.error("Invalid positive budget or randomization strength")
     if rigid_course and args.mode == "train" and args.iterations != profile["total_updates"]:
-        parser.error(f"{args.training_profile} training requires the fixed 20000-update budget")
-    if args.training_profile == MOTION_JUMP_PROFILE and args.task != "flat":
-        parser.error("The V23 motion and jump course uses the flat scene")
+        parser.error(f"{args.training_profile} requires its configured {profile['total_updates']}-update budget")
+    if args.training_profile in FLAT_MOTION_PROFILES and args.task != "flat":
+        parser.error("The flat motion and jump courses require --task flat")
     if not 1<=args.solver_position_iterations<=255 or not 0<=args.solver_velocity_iterations<=255:
         parser.error("PhysX solver iterations must be within 1..255 positions / 0..255 velocities")
     if (args.mode=="evaluate") != (args.checkpoint is not None):
@@ -506,6 +506,11 @@ def main():
             if getattr(env, "step_up_observer", None) is not None:
                 from wheeled_algo.recovery_rollout import attach_recovery_rollout_mask
                 recovery_mask = attach_recovery_rollout_mask(runner.alg, num_envs=env.num_envs, wheelbipe=True)
+            task_advantage_metrics = {}
+            if "advantage_normalization" in profile:
+                from wheeled_tasks.wheelbipe_port.advantage import attach_task_advantage_normalization
+                task_advantage_metrics = attach_task_advantage_normalization(
+                    runner.alg, env.task_schedule.role, env.task_schedule.tasks, profile["advantage_normalization"])
             if runner.alg.optimizer.state and args.resume is None:
                 raise ValueError("A fresh experiment must start with empty Adam")
             if rigid_course:
@@ -538,6 +543,8 @@ def main():
                 nonlocal max_iteration_time
                 original_log(values,*log_args,**log_kwargs)
                 for tag, value in getattr(runner.alg, "smoothness_metrics", {}).items():
+                    runner.writer.add_scalar(tag, value, values["it"])
+                for tag, value in task_advantage_metrics.items():
                     runner.writer.add_scalar(tag, value, values["it"])
                 if args.training_profile.startswith("foundation-jump-"):
                     from wheeled_tasks.wheelbipe_port.mixed_curriculum import rollout_metrics

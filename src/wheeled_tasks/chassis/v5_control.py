@@ -27,6 +27,7 @@ class V5Control:
                                         for n in ("L_joint2", "R_jonit2")], device=device)
         self.wheel_prior = prior["actuators"]["wheel"]
         self.settings = settings
+        self._split_leg_gains = None
         self.gas_compensation = None
         if settings.get("gas_spring_compensation", {}).get("enabled"):
             from pathlib import Path
@@ -53,14 +54,19 @@ class V5Control:
         wheels = clipped[:, list(self.WHEELS)] * self.settings["wheel_velocity_scale"]
         return legs, wheels, clipped
 
+    def set_leg_pd_gains(self, kp, kd):
+        self.settings["leg_kp"], self.settings["leg_kd"] = kp, kd
+        # Split gains broadcast over the two (hip, knee) motor pairs.
+        self._split_leg_gains = tuple(self.nominal.new_tensor(gain) for gain in (kp, kd)) if isinstance(kp, tuple) else None
+
     def motor_efforts(self, q, dq, legs, wheels, *, apply_gas_compensation=True):
         # ACTIVE is two contiguous (hip, knee, wheel) triples. Views avoid
         # gathering/scattering joint subsets on every 1 kHz control tick.
         requested = torch.empty_like(q)
         pairs = requested.unflatten(-1, (2, 3))
-        pairs[:, :, :2] = (self.settings["leg_kp"] * (legs.unflatten(-1, (2, 2))
-                                                  - q.unflatten(-1, (2, 3))[:, :, :2])
-                          - self.settings["leg_kd"] * dq.unflatten(-1, (2, 3))[:, :, :2])
+        kp, kd = self._split_leg_gains or (self.settings["leg_kp"], self.settings["leg_kd"])
+        pairs[:, :, :2] = (kp * (legs.unflatten(-1, (2, 2)) - q.unflatten(-1, (2, 3))[:, :, :2])
+                          - kd * dq.unflatten(-1, (2, 3))[:, :, :2])
         if self.gas_compensation is not None and apply_gas_compensation:
             gas, self.gas_compensation_diagnostics = self.gas_compensation.evaluate(q[:, list(self.LEGS)])
             self.gas_compensation_effort = gas

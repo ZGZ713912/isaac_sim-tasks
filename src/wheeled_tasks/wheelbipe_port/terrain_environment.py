@@ -18,8 +18,9 @@ class TerrainEnvironmentMixin:
             return
         t = s.terrain
         origin = self.terrain.env_origins.cpu()
-        slope_cfg = s.spec["slope"]
-        normals, rotations, centers = [x.cpu() for x in slope_geometry(t.slope_angle,t.slope_yaw,slope_cfg)]
+        slope_cfg = s.spec.get("slope")
+        if slope_cfg is not None:
+            normals, rotations, centers = [x.cpu() for x in slope_geometry(t.slope_angle,t.slope_yaw,slope_cfg)]
         self._terrain_normal_readback_min_dot = 1.
         for task in ("slope","step_down","bump"):
             for i in s.mask(task).nonzero().flatten().tolist():
@@ -174,13 +175,20 @@ class TerrainEnvironmentMixin:
             logs["Mixed/step_down/post_landing_envs"] = (window & down.landed).sum().float()
             logs["Mixed/step_down/lower_support_wheels_mean_count"] = (
                 (window[:, None] & down.lower_contact).sum()/window.sum().clamp_min(1))
-        bump,mask = o.bump,s.mask("bump")
-        logs["Mixed/bump/height_limit_m"] = scalar(limits["bump"])
-        logs["Mixed/bump/strip_success_count_per_step"] = bump.success_count.sum()
-        logs["Mixed/bump/strip_failure_count_per_step"] = bump.failure_count.sum()
-        logs["Mixed/bump/window_tilt_max_deg_mean"] = bump.max_tilt[mask].amax(-1).mean()
-        logs["Mixed/bump/speed_ratio_min_mean"] = bump.min_ratio[mask].amin(-1).mean()
-        logs["Mixed/bump/height_dev_max_m_mean"] = bump.max_hdev[mask].amax(-1).mean()
+            for side, index in (("left", 0), ("right", 1)):
+                acquired = down.support_acquired[:, index] & mask
+                logs[f"Mixed/step_down/{side}_first_support_delay_s"] = (
+                    (down.first_support_delay[:, index]*acquired).sum()/acquired.sum().clamp_min(1))
+                logs[f"Mixed/step_down/{side}_support_acquired_envs"] = acquired.sum().float()
+            logs["Mixed/step_down/unsupported_time_s_mean"] = down.support_delay_integral[mask].mean()
+        if o.bump is not None:
+            bump,mask = o.bump,s.mask("bump")
+            logs["Mixed/bump/height_limit_m"] = scalar(limits["bump"])
+            logs["Mixed/bump/strip_success_count_per_step"] = bump.success_count.sum()
+            logs["Mixed/bump/strip_failure_count_per_step"] = bump.failure_count.sum()
+            logs["Mixed/bump/window_tilt_max_deg_mean"] = bump.max_tilt[mask].amax(-1).mean()
+            logs["Mixed/bump/speed_ratio_min_mean"] = bump.min_ratio[mask].amin(-1).mean()
+            logs["Mixed/bump/height_dev_max_m_mean"] = bump.max_hdev[mask].amax(-1).mean()
         if o.balls is not None:
             balls,mask = o.balls,s.mask("balls")
             logs["Mixed/balls/coverage"] = t.coverage[mask].mean()

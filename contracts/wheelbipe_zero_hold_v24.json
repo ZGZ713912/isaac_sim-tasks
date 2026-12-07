@@ -1,0 +1,38 @@
+{
+  "schema": "wheelbipe-zero-hold-v24",
+  "base_profile": "foundation-jump-v23",
+  "task_fractions": {
+    "stand": 0.176, "forward": 0.1056, "reverse": 0.1056, "height": 0.0616,
+    "turn": 0.0704, "dash": 0.0528, "spin": 0.0616, "jump": 0.1848,
+    "airborne": 0.0616, "step_down": 0.12
+  },
+  "step_down_overrides": {
+    "lane_heights_m": [0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.24],
+    "box_width_m": 5.0,
+    "unlock": {"start_update": 3000, "full_update": 9000, "start_height_m": 0.10, "final_height_m": 0.24},
+    "heading_offset_deg": 45,
+    "heading_ramp": [3000, 9000],
+    "heading_start_deg": 10,
+    "straight_fraction": 0.25,
+    "support_recovery": {
+      "leg_reach_margin_m": 0.01, "reach_limit_descent_s": 0.30,
+      "dual_support_hold_s": 0.06, "return_s": 0.40,
+      "height_error_scale_m": 0.04, "leg_reach_error_scale_m": 0.04,
+      "vertical_speed_error_scale_m_s": 0.35
+    }
+  },
+  "control_overrides": {
+    "leg_kp_nm_per_rad": {"hip": 90.0, "knee": 28.0},
+    "leg_kd_nm_s_per_rad": {"hip": 3.0, "knee": 0.95}
+  },
+  "motion_overrides": {
+    "zero_speed_tracking": {
+      "tasks": ["stand", "height"],
+      "tracking_sigma_m_s": 0.05
+    }
+  },
+  "advantage_normalization": {
+    "mode": "per_task",
+    "min_std": 0.001
+  }
+}
