@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from wheeled_tasks.wheelbipe_port.auto_jump import (
-    COLS, FIELDS, HISTORY, ROWS, JumpLatch, TerrainTriggerNet, current_distance,
+    COLS, FIELDS, HISTORY, ROWS, JumpLatch, TerrainTriggerNet, advance_depth_history, current_distance,
     riser_coordinates, support_geometry, validate_window,
 )
 
@@ -57,3 +57,22 @@ def test_request_requires_good_pose_and_fresh_depth_then_fires_once(window):
     assert call().tolist() == [False, False, False]
     latch.reset(torch.tensor([0]))
     assert call().tolist() == [False, False, False]
+
+
+def test_depth_dropout_retains_measurement_but_old_depth_cannot_trigger(window):
+    history = torch.tensor([[.43, .44, .45], [.40, .41, .42]])[:, :, None, None]
+    next_sample = torch.tensor([.42, .39])[:, None, None]
+    retained = advance_depth_history(history, next_sample, torch.tensor([False, True]))
+    torch.testing.assert_close(retained[:, :, 0, 0], torch.tensor([[.43, .44, .45], [.39, .40, .41]]))
+
+    state = torch.zeros(2, len(FIELDS))
+    state[:, :2] = .9
+    state[:, 2] = .305
+    state[:, 6] = -1.
+    state[:, 13] = .96
+    state[:, -1] = torch.tensor([.01, .04])
+    latch = JumpLatch(2, "cpu")
+    confident, ready = torch.full((2,), .95), torch.ones(2, dtype=torch.bool)
+    distance = .439 + .9*state[:, -1]
+    assert not latch.update(confident, confident, distance, state, ready, ready, window).any()
+    assert latch.update(confident, confident, distance, state, ready, ready, window).tolist() == [True, False]

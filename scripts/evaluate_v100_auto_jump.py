@@ -14,6 +14,7 @@ import time
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
+CONTRACT_FILE = ROOT/"contracts/wheelbipe_auto_jump_v100.json"
 sys.path.insert(0, str(ROOT/"src"))
 
 
@@ -187,7 +188,9 @@ def simulate(args, cases, app):
 
 
 def main():
-    from wheeled_tasks.wheelbipe_port.auto_jump import Approach, CONTRACT
+    # Start Kit before importing Torch and NumPy. The GUI loads its bundled
+    # native extensions during startup and must initialize NumPy as one package.
+    contract = json.loads(CONTRACT_FILE.read_text())
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=("oracle", "collect", "auto"), required=True)
@@ -199,7 +202,7 @@ def main():
     p.add_argument("--speeds", nargs="+", type=float)
     p.add_argument("--distances", nargs="+", type=float, default=[.27])
     p.add_argument("--starts", nargs="+", type=float, default=[.85])
-    p.add_argument("--apexes", nargs="+", type=float, default=[CONTRACT["requested_apex_m"]])
+    p.add_argument("--apexes", nargs="+", type=float, default=[contract["requested_apex_m"]])
     p.add_argument("--crossing-speeds", nargs="+", type=float, default=[None])
     p.add_argument("--crossing-start", type=float, default=.28)
     p.add_argument("--yaw", type=float, default=0.)
@@ -209,8 +212,8 @@ def main():
     p.add_argument("--seconds", type=float, default=4.5)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--domain", choices=("nominal", "requested"), default="nominal")
-    p.add_argument("--physics-hz", type=int, choices=(CONTRACT["physics_hz"],), default=CONTRACT["physics_hz"])
-    p.add_argument("--policy-hz", type=int, choices=(CONTRACT["policy_hz"],), default=CONTRACT["policy_hz"])
+    p.add_argument("--physics-hz", type=int, choices=(contract["physics_hz"],), default=contract["physics_hz"])
+    p.add_argument("--policy-hz", type=int, choices=(contract["policy_hz"],), default=contract["policy_hz"])
     p.add_argument("--depth-dropout", type=float, default=0., help="Independent probability of losing a frame")
     p.add_argument("--gui", action="store_true")
     p.add_argument("--record", action="store_true", help="Save the GUI viewport as a 25 FPS MP4")
@@ -221,30 +224,37 @@ def main():
     if args.output.exists() or not args.checkpoint.is_file() or (args.mode == "auto" and
             (args.trigger is None or not args.trigger.is_file())):
         p.error("Use a new output directory and existing versions of the required weights")
-    cases = approaches(args, Approach)
-    if (not 1 <= len(cases) <= 128 or not 1. <= args.seconds <= 8. or not 0. <= args.depth_dropout <= 1.
-            or (args.gui and len(cases) != 1) or (args.record and not args.gui)):
-        p.error("Require 1–128 valid approaches, 1–8 seconds and one approach for GUI")
-    for case in cases:
-        if (case.surface not in ("up", "flat", "down", "wall", "tall", "bump")
-                or not 0. <= case.speed <= 2. or not .07 <= case.request_distance <= .85
-                or not .25 <= case.start_distance <= 2. or not .10 <= case.rise <= .25
-                or not abs(case.yaw_deg) <= 15. or not abs(case.lateral_m) <= .25
-                or not .42 <= case.apex <= .50
-                or (case.crossing_speed is not None and not case.speed <= case.crossing_speed <= 2.)
-                or not 0. <= case.crossing_start_s <= .5):
-            p.error(f"Unsupported approach: {case}")
+    if not 1. <= args.seconds <= 8. or not 0. <= args.depth_dropout <= 1. or (args.record and not args.gui):
+        p.error("Require 1–8 seconds and GUI for video recording")
     if not importlib.metadata.version("isaacsim").startswith("5.1."):
         p.error("Use the Isaac Sim 5.1 V24 interpreter")
     args.checkpoint_digest = hashlib.sha256(args.checkpoint.read_bytes()).hexdigest()
-    if args.checkpoint_digest != CONTRACT["locomotion_checkpoint_sha256"]:
+    if args.checkpoint_digest != contract["locomotion_checkpoint_sha256"]:
         p.error("Select the authenticated V24 model_19999.pt checkpoint")
     from wheeled_tasks.wheelbipe_port.model import expose_source
     expose_source()
     from isaaclab.app import AppLauncher
     app = AppLauncher(dict(headless=not args.gui, device=args.device, enable_cameras=False)).app
     try:
+        from wheeled_tasks.wheelbipe_port.auto_jump import Approach
+
+        cases = approaches(args, Approach)
+        if not 1 <= len(cases) <= 128 or (args.gui and len(cases) != 1):
+            p.error("Require 1–128 approaches and exactly one for GUI")
+        for case in cases:
+            if (case.surface not in ("up", "flat", "down", "wall", "tall", "bump")
+                    or not 0. <= case.speed <= 2. or not .07 <= case.request_distance <= .85
+                    or not .25 <= case.start_distance <= 2. or not .10 <= case.rise <= .25
+                    or not abs(case.yaw_deg) <= 15. or not abs(case.lateral_m) <= .25
+                    or not .42 <= case.apex <= .50
+                    or (case.crossing_speed is not None and not case.speed <= case.crossing_speed <= 2.)
+                    or not 0. <= case.crossing_start_s <= .5):
+                p.error(f"Unsupported approach: {case}")
         simulate(args, cases, app)
+    except BaseException:
+        traceback.print_exc()
+        sys.stderr.flush()
+        raise
     finally:
         app.close(skip_cleanup=True)
 

@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import warp as wp
 
-from .auto_jump import COLS, CONTRACT, HISTORY, ROWS, obstacle
+from .auto_jump import COLS, CONTRACT, HISTORY, ROWS, advance_depth_history, obstacle
 from .depth_camera import DepthCameraConfig, triangle_mesh
 from .model import BUNDLE
 
@@ -150,8 +150,7 @@ class JumpDepthStream:
         else:
             sampled = self.depth_buffer.reshape(self.count, ROWS, COLS)
         available = torch.rand(self.count, device=self.device, generator=self.generator) >= self.dropout
-        self.history[:, 1:] = self.history[:, :-1].clone()
-        self.history[:, 0] = torch.where(available[:, None, None], sampled, torch.inf)
+        self.history = advance_depth_history(self.history, sampled, available)
         self.newest = torch.where(available, stamp, self.newest)
         self.received += available.long()
         self.available = available

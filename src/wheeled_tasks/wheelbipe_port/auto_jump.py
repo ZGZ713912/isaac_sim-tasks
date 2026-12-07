@@ -15,6 +15,7 @@ ROWS, COLS = CONTRACT["raster_rows"], CONTRACT["raster_columns"]
 HISTORY = CONTRACT["depth_history_frames"]
 FIELDS = CONTRACT["proprioception_fields"]
 STANDING = CONTRACT["standing_height_m"]
+MAX_DEPTH_AGE_S = .040
 
 
 @dataclass(frozen=True)
@@ -110,7 +111,7 @@ class JumpLatch:
         speed = state[:, :2].mean(-1)
         low, high = window["approach_speed_m_s"]
         allowed = (valid & ready & ~self.fired & torch.isfinite(state).all(-1)
-                   & (state[:, -1] < .040) & (speed > .12) & (state[:, 13] > .15)
+                   & (state[:, -1] < MAX_DEPTH_AGE_S) & (speed > .12) & (state[:, 13] > .15)
                    & (state[:, 4:6].norm(dim=-1) < .18) & (state[:, 9].abs() < .6)
                    & (state[:, 2] >= .26) & (state[:, 2] <= .38)
                    & (state[:, 13] >= low-1e-5) & (state[:, 13] <= high+1e-5))
@@ -132,6 +133,12 @@ def timing_target(command, window):
 
 def current_distance(distance, state):
     return distance-state[:, :2].mean(-1)*state[:, -1]
+
+
+def advance_depth_history(history, sample, received):
+    """Preserve the three most recent received frames across a transport loss."""
+    next_frames = torch.cat((sample[:, None], history[:, :-1]), dim=1)
+    return torch.where(received[:, None, None, None], next_frames, history)
 
 
 def validate_window(window):
