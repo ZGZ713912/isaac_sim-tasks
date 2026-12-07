@@ -157,6 +157,30 @@ def jump_timing(apex, j):
     return release_v, push, j["crouch_seconds"]+push+release_v/9.81
 
 
+def flat_jump_reference(age, request_time, apex, jumper, airborne, j):
+    """V24's time-only command reference, also used by external request sources."""
+    t = age-request_time
+    release_v, duration, _ = jump_timing(apex, j)
+    push_time = (t-j["crouch_seconds"]).clamp_min(0.)
+    crouch = jumper & (t >= 0) & (t < j["crouch_seconds"])
+    push = jumper & (t >= j["crouch_seconds"]) & (push_time <= duration)
+    v2 = j.get("reward_version", 1) >= 2
+    flight_seconds = 2*release_v/9.81 if v2 else 1.
+    flight = jumper & (push_time > duration) & (push_time < duration+flight_seconds)
+    active = ((jumper & (t >= 0)) | airborne) & (age < j["outcome_seconds"])
+    p = (t/j["crouch_seconds"]).clamp(0., 1.)
+    h = torch.full_like(age, j["standing_height_m"])
+    h = torch.where(crouch, h+(j["crouch_height_m"]-h)*(3*p.square()-2*p.pow(3)), h)
+    acceleration = release_v/duration
+    h = torch.where(push, j["crouch_height_m"]+.5*acceleration*push_time.square(), h)
+    if v2:
+        h = torch.where(flight, j["release_height_m"], h)
+    v = torch.where(push, acceleration*push_time, 0.)
+    return dict(height=h, velocity=v, push=push, flight=flight, active=active,
+                crouch=crouch, after_push=jumper & (push_time > duration),
+                release_velocity=release_v, requested=jumper & (t >= 0))
+
+
 def step_profile(rise, spec):
     """Time-only step-jump reference for a declared rise (tensor, m).
 
@@ -561,29 +585,8 @@ class TaskSchedule:
     def reference(self, age):
         if self.has_platform and not self.step_up:
             return self._staged_reference(age)
-        j = self.spec["jump"]
-        jumper = self.requesters()
-        t = age-self.delay
-        release_v = (2*9.81*(self.apex-j["release_height_m"])).sqrt()
-        duration = 2*(j["release_height_m"]-j["crouch_height_m"])/release_v
-        push_time = (t-j["crouch_seconds"]).clamp_min(0.)
-        crouch = jumper & (t >= 0) & (t < j["crouch_seconds"])
-        push = jumper & (t >= j["crouch_seconds"]) & (push_time <= duration)
-        v2 = j.get("reward_version", 1) >= 2
-        flight_seconds = 2*release_v/9.81 if v2 else 1.
-        flight = jumper & (push_time > duration) & (push_time < duration+flight_seconds)
-        active = ((jumper & (t >= 0)) | self.mask("airborne")) & (age < j["outcome_seconds"])
-        p = (t/j["crouch_seconds"]).clamp(0., 1.)
-        h = torch.full_like(age, j["standing_height_m"])
-        h = torch.where(crouch, h+(j["crouch_height_m"]-h)*(3*p.square()-2*p.pow(3)), h)
-        acceleration = release_v/duration
-        h = torch.where(push, j["crouch_height_m"]+.5*acceleration*push_time.square(), h)
-        if v2:
-            h = torch.where(flight, j["release_height_m"], h)
-        v = torch.where(push, acceleration*push_time, 0.)
-        return dict(height=h, velocity=v, push=push, flight=flight, active=active,
-                    crouch=crouch, after_push=jumper & (push_time > duration),
-                    release_velocity=release_v, requested=jumper & (t >= 0))
+        return flat_jump_reference(age, self.delay, self.apex, self.requesters(),
+                                   self.mask("airborne"), self.spec["jump"])
 
     def _staged_reference(self, age):
         """Per-lane raise -> hold -> crouch -> push -> flight; flat lanes have no raise/hold.

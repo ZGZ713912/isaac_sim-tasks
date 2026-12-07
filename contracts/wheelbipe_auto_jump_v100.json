@@ -1,0 +1,23 @@
+{
+  "schema": "wheelbipe-auto-jump-v100-v1",
+  "locomotion_profile": "foundation-jump-v24",
+  "locomotion_source_commit": "13971aabc4001efed560d4822b39e5c1c42bba1f",
+  "locomotion_checkpoint_sha256": "322a9594a1cc40c6988ee5294c707442da14cca6e1c9c3c3bb4e077958256c36",
+  "physics_hz": 200,
+  "policy_hz": 50,
+  "camera_hz": 90,
+  "requested_apex_m": 0.48,
+  "standing_height_m": 0.305,
+  "test_step_m": 0.20,
+  "platform_depth_m": 1.2,
+  "platform_width_m": 1.5,
+  "raster_rows": 48,
+  "raster_columns": 28,
+  "depth_history_frames": 3,
+  "proprioception_fields": [
+    "left_wheel_m_s", "right_wheel_m_s", "support_height_est_m", "support_height_rate_est_m_s",
+    "gravity_x", "gravity_y", "gravity_z", "roll_rate_rad_s", "pitch_rate_rad_s", "yaw_rate_rad_s",
+    "left_wheel_center_x_m", "right_wheel_center_x_m", "support_height_difference_est_m",
+    "forward_command_m_s", "yaw_command_rad_s", "last_depth_age_s"
+  ]
+}
