@@ -109,6 +109,7 @@ def run(args, spec):
             runner.save = save
             runner.log = log
             runner.git_status_repos = [str(ROOT)]
+            runner.logger_type = agent["logger"]
             (args.output/"agent.json").write_text(json.dumps(agent, indent=2)+"\n")
             save(str(args.output/"model_initial.pt"))
             learn(runner, num_learning_iterations=args.iterations, name="V100-ToF-locomotion")
