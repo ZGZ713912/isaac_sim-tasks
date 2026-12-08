@@ -56,6 +56,7 @@ def run(args, spec):
         cfg.viewer.lookat = (-.65, 0., .15)
     args.output.mkdir(parents=True, exist_ok=False)
     env = TerrainPerceptionEnv(cfg, surfaces, args.iterations or 1, unlock_all=args.mode != "train",
+                               record_episodes=args.mode == "evaluate",
                                render_mode="human" if args.gui else None)
     runner = writer = viewer = None
     try:
@@ -148,6 +149,10 @@ def run(args, spec):
             receipt.update(steps=args.steps, first_received_frame_age_s=first_age,
                            received_frames=env.sensor.transport.total_received.cpu().tolist(),
                            peak_valid_zones=peak_zones.cpu().tolist(), completed_episodes=completed.cpu().tolist())
+            if env.episodes is not None:
+                (args.output/"episodes.json").write_text(json.dumps(env.episodes, indent=2, allow_nan=False)+"\n")
+            if viewer is not None:
+                viewer.save()
             if args.mode == "preflight" and args.steps >= 25 and args.sensor_dropout == 0.:
                 if first_age is None or abs(first_age-env.tof.delay_s) > 1e-5 or not peak_zones.all():
                     raise RuntimeError("Preflight expected delayed finite returns in all terrain lanes")

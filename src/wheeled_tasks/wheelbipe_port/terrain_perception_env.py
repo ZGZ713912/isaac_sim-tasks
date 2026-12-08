@@ -23,10 +23,11 @@ FLAT, UPHILL, DOWNHILL, DROP, STEP = range(len(TERRAINS))
 
 
 class TerrainPerceptionEnv(WheelbipePortEnv):
-    def __init__(self, cfg, surfaces, course_updates, *, unlock_all=False, render_mode=None):
+    def __init__(self, cfg, surfaces, course_updates, *, unlock_all=False, record_episodes=False, render_mode=None):
         self.surfaces = surfaces
         self.course_updates = course_updates
         self.unlock_all = unlock_all
+        self.episodes = [] if record_episodes else None
         self.sensor = None
         self.last_tof_tick = None
         super().__init__(cfg, render_mode=render_mode)
@@ -301,6 +302,14 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
                                                                    self.travel[lanes] >= .6*target_travel)
                     logs[prefix+"unexpected_jump_rate"] = self.airborne[lanes].float().mean()
                 logs[prefix+"success_rate"] = (success & safe).float().mean()
+                if self.episodes is not None:
+                    margins = self.landing.first_touchdown_margin[lanes].tolist()
+                    for lane, speed, distance, passed, hit, pair in zip(
+                            lanes.tolist(), self.speed[lanes].tolist(), self.travel[lanes].tolist(),
+                            (success & safe).tolist(), self.collision[lanes].tolist(), margins, strict=True):
+                        self.episodes.append(dict(lane=lane, terrain=name, difficulty=self.surfaces[lane].difficulty,
+                            command_m_s=speed, travel_m=distance, success=passed, collision=hit,
+                            first_touchdown_margin_m=[v if v == v else None for v in pair]))
                 if index == DROP:
                     logs[prefix+"lower_landing_force_peak_N"] = self.landing_force[lanes].mean()
                 if index == STEP:

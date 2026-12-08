@@ -42,4 +42,4 @@ scripts/train_v100_tof.sh --python "$ISAAC_PY" --mode train \
   --randomization nominal --seed 147 --output .opencode/artifacts/v100-tof-v1/train
 ```
 
-用 `--mode evaluate --checkpoint "$MODEL"` 做留出种子回放。单画面使用 `--num-envs 1 --terrain step_up --gui`，视口以冷暖色显示已送达量测，并显示左右轮首次触地的余量。批量评测可选五类地形，TensorBoard 各地形单独记录事件。
+用 `--mode evaluate --checkpoint "$MODEL" --steps 700` 做留出种子回放。`episodes.json` 按完整回合记录地形、指令速度、碰撞与逐轮落台余量。单画面使用 `--num-envs 1 --terrain step_up --gui`，视口以冷暖色显示已送达量测，并显示左右轮首次触地的余量。回放结束保存 `viewport.png`。批量评测可选五类地形，TensorBoard 各地形单独记录事件。
