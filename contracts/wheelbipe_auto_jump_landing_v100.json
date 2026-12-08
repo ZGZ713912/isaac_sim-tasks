@@ -1,0 +1,10 @@
+{
+  "schema": "wheelbipe-auto-jump-landing-v100-v1",
+  "step_height_m": [0.15, 0.24],
+  "forward_speed_m_s": [0.3, 2.7],
+  "minimum_tire_to_edge_m": 0.06,
+  "minimum_stable_support_s": 0.25,
+  "minimum_wheel_force_z_n": 4.0,
+  "touchdown_surface_tolerance_m": 0.016,
+  "minimum_wheel_bottom_at_crossing_m": -0.005
+}

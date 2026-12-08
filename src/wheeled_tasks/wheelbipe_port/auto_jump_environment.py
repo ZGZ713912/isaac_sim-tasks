@@ -3,26 +3,33 @@ import torch
 import isaaclab.sim as sim
 from isaaclab.utils.math import quat_apply, quat_from_euler_xyz
 
-from .auto_jump import CONTRACT, FIELDS, STANDING, JumpLatch, current_distance, obstacle, riser_coordinates, support_geometry
+from .auto_jump import CONTRACT, FIELDS, MAX_DEPTH_AGE_S, JumpLatch, current_distance, obstacle, riser_coordinates, support_geometry
+from .auto_jump_landing import LandingMonitor
 from .depth_camera import DepthCameraConfig
 from .environment import WheelbipePortEnv
 from .mixed_curriculum import flat_jump_reference
 from .motion import PolicyHistory
+from .tof_array import rolling_twist
+from .tof_trigger import ToFJumpLatch, tof_riser_coordinates
 
 
 class AutoJumpEnv(WheelbipePortEnv):
-    def __init__(self, cfg, cases, mode, *, model=None, window=None, render_mode=None):
+    def __init__(self, cfg, cases, mode, *, model=None, window=None, tof=None, render_mode=None):
         self.cases, self.mode = cases, mode
         self.trigger_model = model
+        self.tof = tof
         self.sensor = None
         self._building_observation = False
         self.last_decision = -1
         super().__init__(cfg, render_mode=render_mode)
-        self.lens = torch.tensor(DepthCameraConfig().position_m, device=self.device)
+        range_cfg = self.tof if self.tof is not None else DepthCameraConfig()
+        self.lens = torch.tensor(range_cfg.position_m, device=self.device)
         self.commands = torch.tensor([[case.speed, 0., 0.] for case in cases], device=self.device)
         self.crossing_speed = self.commands.new_tensor([case.speed if case.crossing_speed is None else
                                                         case.crossing_speed for case in cases])
         self.crossing_start = self.commands.new_tensor([case.crossing_start_s for case in cases])
+        self.approach_height = self.commands.new_tensor([case.approach_height for case in cases])
+        self.clock_lead = self.commands.new_tensor([case.jump_clock_lead_s for case in cases])
         self.request_distance = torch.tensor([case.request_distance for case in cases], device=self.device)
         self.rise = torch.tensor([case.terrain_height for case in cases], device=self.device)
         self.up = torch.tensor([case.surface == "up" for case in cases], device=self.device)
@@ -41,17 +48,24 @@ class AutoJumpEnv(WheelbipePortEnv):
         self.entered_air = torch.zeros_like(self.up)
         self.air_ticks = torch.zeros_like(self.request_count)
         self.airborne_s = torch.full_like(self.rise, torch.nan)
-        self.landed_s = torch.full_like(self.rise, torch.nan)
-        self.landing_x = torch.full_like(self.rise, torch.nan)
-        self.stable_time = torch.zeros_like(self.rise)
-        self.edge_clearance = torch.full_like(self.rise, torch.inf)
+        self.airborne_vx = torch.full_like(self.rise, torch.nan)
+        self.first_visible_s = torch.full_like(self.rise, torch.nan)
+        self.first_visible_m = torch.full_like(self.rise, torch.nan)
+        self.first_visible_vx = torch.full_like(self.rise, torch.nan)
+        self.first_visible_est_m = torch.full_like(self.rise, torch.nan)
+        self.first_visible_age_s = torch.full_like(self.rise, torch.nan)
+        self.landing = LandingMonitor(self.num_envs, self.device, self.physics_dt,
+                                      CONTRACT["platform_depth_m"], CONTRACT["platform_width_m"])
         self.max_wheel_x_above_top = torch.full_like(self.rise, -torch.inf)
         self.min_lens_distance = torch.full_like(self.rise, torch.inf)
         self.body_strike_s = torch.full_like(self.rise, torch.nan)
         self.peak_bottom = torch.zeros_like(self.rise)
         self.history = PolicyHistory(self.num_envs, 5, 35, self.device)
-        self.latch = JumpLatch(self.num_envs, self.device)
+        latch_type = ToFJumpLatch if self.tof is not None else JumpLatch
+        self.latch = latch_type(self.num_envs, self.device)
         self.encoder = self.asset.encoder_geometry(self.device)
+        self.encoder_hip_axes = torch.stack((self.encoder.side0_hip_axis_b, self.encoder.side1_hip_axis_b))
+        self.encoder_wheel_axes = torch.stack((self.encoder.side0_wheel_axis_b, self.encoder.side1_wheel_axis_b))
         self.encoder_joint_ids = [self.motor_ids[i] for i in (0, 1, 3, 4)]
         self.wheel_obs_ids = [4+i for i in self.wheel_target_order]
         axes = {joint["name"]: joint["axis"] for joint in self.asset.spec["joints"]}
@@ -96,8 +110,8 @@ class AutoJumpEnv(WheelbipePortEnv):
         super()._custom_reset_random(ids)
         if not hasattr(self, "history"):
             return
-        positions = self.reset_lookup.sample(self.rise.new_full((len(ids), 2), STANDING-.06),
-                                              self.rise.new_zeros((len(ids), 2)))
+        length = self.approach_height[ids, None].expand(-1, 2)-.06
+        positions = self.reset_lookup.sample(length, self.rise.new_zeros((len(ids), 2)))
         rows = [self.cases[i] for i in ids.tolist()]
         root = self.robot.data.default_root_state[ids].clone()
         root[:, :3] = self.terrain.env_origins[ids]
@@ -126,7 +140,7 @@ class AutoJumpEnv(WheelbipePortEnv):
 
     def _reference(self, physics=False):
         age = self._age(physics)
-        return flat_jump_reference(age, self.request_s, self.apex, torch.isfinite(self.request_s),
+        return flat_jump_reference(age, self.request_s-self.clock_lead, self.apex, torch.isfinite(self.request_s),
                                    torch.zeros_like(self.up), self.cfg.port_mixed_spec["jump"])
 
     def _tuck_compensation_eligible(self):
@@ -149,7 +163,7 @@ class AutoJumpEnv(WheelbipePortEnv):
         raw[requested] = 0.
         raw[requested, 4] = 1.
         raw[requested, 5] = self.apex[requested]
-        raw[requested, 6] = (age-self.request_s)[requested].clamp(0., 6.)
+        raw[requested, 6] = (age-self.request_s+self.clock_lead)[requested].clamp(0., 6.)
         return raw
 
     def _get_observations(self):
@@ -178,7 +192,8 @@ class AutoJumpEnv(WheelbipePortEnv):
         if self._building_observation and self.last_decision != self.common_step_counter:
             self.last_decision = self.common_step_counter
             self._decide()
-        self.height_cmd.copy_(self._reference()["height"])
+        reference = self._reference()
+        self.height_cmd.copy_(torch.where(reference["requested"], reference["height"], self.approach_height))
 
     def _lens_distance_truth(self):
         data = self.robot.data
@@ -192,38 +207,73 @@ class AutoJumpEnv(WheelbipePortEnv):
         gyro = self.obs_root_ang_vel_b
         gravity, h, dh = support_geometry(self.obs_projected_gravity_b, geo["wheel_body_m"],
                                           geo["wheel_body_velocity_m_s"], gyro, self.radius)
-        speed = self.obs_joint_vel[:, self.wheel_obs_ids]*self.wheel_sign*self.radius
-        age = (torch.zeros_like(dh) if self.sensor is None else self.sensor.age(self._sim_step_counter))
+        wheel_rates = self.obs_joint_vel[:, self.wheel_obs_ids]
+        speed = wheel_rates*self.wheel_sign*self.radius
         state = torch.cat((speed, h.mean(-1, keepdim=True), dh[:, None], gravity, gyro,
                            geo["wheel_body_m"][:, :, 0], (h[:, 0]-h[:, 1])[:, None],
-                           self.command[:, (0, 2)], age[:, None]), dim=-1)
-        return state, geo["valid"].all(-1)
+                           self.command[:, (0, 2)], torch.zeros_like(dh)[:, None]), dim=-1)
+        valid = geo["valid"].all(-1) & (gravity[:, 2] < -.6)
+        if self.tof is None:
+            return state, valid, None
+        twist = rolling_twist(geo, gravity, gyro, self.encoder_hip_axes, self.encoder_wheel_axes, dq, wheel_rates, self.radius)
+        return state, valid, twist
+
+    def _measure_terrain(self, age):
+        state, geometry_ok, twist = self._proprioception()
+        if self.tof is not None:
+            tick = self.common_step_counter
+            self.sensor.sample(tick, self, state, twist, geometry_ok)
+            state[:, -1] = self.sensor.age(tick)
+        else:
+            self.sensor.capture(self._sim_step_counter, self)
+            state[:, -1] = self.sensor.age(self._sim_step_counter)
+        images, depth_ok = self.sensor.read(state)
+        if self.tof is not None:
+            distance, _, points = tof_riser_coordinates(images)
+            usable = (state[:, -1] < self.tof.max_age_s-1e-5) & depth_ok & geometry_ok
+            visible = usable & (points >= 3)
+        else:
+            distance, points = riser_coordinates(images, state)
+            distance = current_distance(distance, state)
+            usable = (state[:, -1] < MAX_DEPTH_AGE_S) & depth_ok & geometry_ok
+            visible = usable & (points >= 6)
+        first_view = visible & ~self.finished & torch.isnan(self.first_visible_s)
+        self.first_visible_s[first_view] = age[first_view]
+        self.first_visible_m[first_view] = self._lens_distance_truth()[first_view]
+        self.first_visible_vx[first_view] = self.robot.data.root_lin_vel_w[first_view, 0]
+        self.first_visible_est_m[first_view] = distance[first_view]
+        self.first_visible_age_s[first_view] = state[first_view, -1]
+        return images, state, usable, visible
 
     def _decide(self):
         age = self._age()
         ready = (age >= .40) & ~self.finished & ~torch.isfinite(self.request_s)
+        state = None
+        if self.sensor is not None:
+            images, state, usable, visible = self._measure_terrain(age)
         if self.mode == "oracle":
             fire = ready & self.up & (self._lens_distance_truth() <= self.request_distance)
-            if fire.any():
-                state, _ = self._proprioception()
-                self.request_state[fire] = state[fire]
-        elif self.sensor is not None:
-            self.sensor.capture(self._sim_step_counter, self)
-            state, geometry_ok = self._proprioception()
-            images, depth_ok = self.sensor.read(state)
-            if self.mode == "collect":
-                self.samples.append((images.cpu().half(), state.cpu(), self._lens_distance_truth().cpu(),
-                                     (ready & geometry_ok & depth_ok).cpu()))
-                return
-            terrain, distance, timing = self.trigger_model(images, state)
-            probability, timing = terrain.sigmoid(), timing.sigmoid()
-            self.perception = (probability, current_distance(distance, state), timing)
-            _, riser_pixels = riser_coordinates(images, state)
-            fire = self.latch.update(probability, timing, distance, state,
-                                     depth_ok & geometry_ok & (riser_pixels >= 6), ready, self.window)
-            self.request_state[fire] = state[fire]
+            if state is None and fire.any():
+                state, _, _ = self._proprioception()
+        elif self.mode == "collect":
+            self.samples.append((images.cpu().half(), state.cpu(), self._lens_distance_truth().cpu(),
+                                 (ready & usable).cpu()))
+            return
+        elif self.mode == "auto":
+            net_state = torch.nan_to_num(state, nan=0., posinf=1., neginf=-1.)
+            logit, distance, auxiliary = self.trigger_model(images, net_state)
+            probability = logit.sigmoid()
+            if self.tof is not None:
+                self.perception = (probability, distance, auxiliary)
+                fire = self.latch.update(probability, distance, auxiliary, state, visible, ready, self.window)
+            else:
+                timing = auxiliary.sigmoid()
+                self.perception = (probability, current_distance(distance, state), timing)
+                fire = self.latch.update(probability, timing, distance, state, visible, ready, self.window)
         else:
             return
+        if state is not None:
+            self.request_state[fire] = state[fire]
         self.request_s[fire] = age[fire]
         self.first_request_s[fire] = age[fire]
         self.request_dx[fire] = self._lens_distance_truth()[fire]
@@ -231,7 +281,7 @@ class AutoJumpEnv(WheelbipePortEnv):
         self.request_count += fire.int()
 
     def _apply_action(self):
-        if self.sensor is not None:
+        if self.sensor is not None and self.tof is None:
             self.sensor.capture(self._sim_step_counter-1, self)
         super()._apply_action()
         if hasattr(self, "request_s"):
@@ -245,19 +295,14 @@ class AutoJumpEnv(WheelbipePortEnv):
                    + quat_apply(q, self.wheel_offset.expand(*size)))
         axis = quat_apply(q, self.wheel_axis.expand(*size))
         extent = self.radius[:, None]*(1.-axis.square()).clamp_min(0.).sqrt()+self.half_width[:, None]*axis.abs()
-        x, y = centers[..., 0], centers[..., 1]
+        x = centers[..., 0]
         bottom = centers[..., 2]-extent[..., 2]
         z_force = self.contact_sensor.data.net_forces_w[:, self.wheel_sensor_ids, 2]
         body_force = self.contact_sensor.data.net_forces_w[:, self.body_sensor_ids].norm(dim=-1).amax(-1)
         alive = ~self.finished
-        north = x + extent[..., 0] >= 0.
+        reaches_front_edge = x + extent[..., 0] >= 0.
         clearance = bottom-self.rise[:, None]
-        before_platform = north & (x <= .015) & self.up[:, None] & alive[:, None]
-        # At centre crossing the wheel bottom must clear the deck. At first
-        # overlap the circular nose can pass above the edge with a lower bottom.
-        at_center_edge = (x.abs() < .008) & self.up[:, None] & alive[:, None]
-        candidate = clearance.masked_fill(~at_center_edge, torch.inf).amin(-1)
-        self.edge_clearance = torch.minimum(self.edge_clearance, candidate)
+        before_platform = reaches_front_edge & (x <= .015) & self.up[:, None] & alive[:, None]
         self.peak_bottom = torch.where(alive, torch.maximum(self.peak_bottom, bottom.amin(-1)), self.peak_bottom)
         distance = self._lens_distance_truth()
         self.min_lens_distance = torch.where(alive, torch.minimum(self.min_lens_distance, distance), self.min_lens_distance)
@@ -274,20 +319,18 @@ class AutoJumpEnv(WheelbipePortEnv):
         air = alive & requested & (z_force < 3.).all(-1) & (data.root_lin_vel_w[:, 2] > .10)
         self.air_ticks = torch.where(air, self.air_ticks+1, 0)
         new_air = (self.air_ticks >= 3) & ~self.entered_air
-        self.airborne_s[new_air] = self._age(True)[new_air]-2.*self.physics_dt
+        self.airborne_s[new_air] = self._age(True)[new_air]
+        self.airborne_vx[new_air] = data.root_lin_vel_w[new_air, 0]
         self.entered_air |= new_air
-        stable = (alive & self.up & self.entered_air & (x >= .015).all(-1)
-                  & (x < CONTRACT["platform_depth_m"]-.03).all(-1)
-                  & (y.abs() < CONTRACT["platform_width_m"]/2-.035).all(-1)
-                  & (clearance.abs() < .016).all(-1) & (z_force > 4.).all(-1)
-                  & (data.projected_gravity_b[:, 2] < -.975) & (data.root_lin_vel_w[:, 2].abs() < .25))
-        new_landing = stable & torch.isnan(self.landed_s)
-        self.landed_s[new_landing] = self._age(True)[new_landing]
-        self.landing_x[new_landing] = x.mean(-1)[new_landing]
-        self.stable_time = torch.where(stable, self.stable_time+self.physics_dt, 0.)
-        self.succeeded |= ((self.stable_time >= .25) & ~self.struck_body & ~self.struck_wheel
-                           & (self.edge_clearance >= -.005) & torch.isfinite(self.edge_clearance))
-        self.finished |= self.succeeded
+        calm = (data.projected_gravity_b[:, 2] < -.975) & (data.root_lin_vel_w[:, 2].abs() < .25)
+        self.landing.observe(age=self._age(True), active=alive & self.up, airborne=self.entered_air,
+                             wheel_xy=centers[..., :2], extent_xy=extent[..., :2], height_error=clearance,
+                             force_z=z_force, calm=calm)
+        successful = (self.landing.stable_inside & self.landing.safe_touchdown
+                      & self.landing.clears_edge & ~self.struck_body & ~self.struck_wheel)
+        self.succeeded |= successful
+        safe = self.landing.safe_touchdown & self.landing.clears_edge & ~self.struck_body & ~self.struck_wheel
+        self.finished |= successful | (self.landing.stable_on_deck & ~safe)
 
     def _get_dones(self):
         terminate, timeout = super()._get_dones()

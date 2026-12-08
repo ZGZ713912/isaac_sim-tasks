@@ -8,6 +8,7 @@ import warp as wp
 from .auto_jump import COLS, CONTRACT, HISTORY, ROWS, advance_depth_history, obstacle
 from .depth_camera import DepthCameraConfig, triangle_mesh
 from .model import BUNDLE
+from .tof_array import ToFTransport, measured_ranges, register_tof_points, rotate_planar
 
 STL = np.dtype([("normal", "<f4", 3), ("vertices", "<f4", (3, 3)), ("attribute", "<u2")])
 
@@ -62,6 +63,54 @@ def _depth_frame(rays: wp.array(dtype=wp.vec3), terrain_id: wp.array(dtype=wp.ui
                 depth[lane, pixel] = value
 
 
+class ArticulatedRangeRays:
+    def __init__(self, env, cfg, rays, *, terrain=None):
+        self.cfg = cfg
+        self.device = torch.device(env.device)
+        self.meshes = {}
+        ids = []
+        geometries, mesh = ((map(obstacle, env.cases), local_terrain) if terrain is None else terrain)
+        for geometry in geometries:
+            if geometry not in self.meshes:
+                self.meshes[geometry] = triangle_mesh(*mesh(geometry), env.device)
+            ids.append(self.meshes[geometry].id)
+        self.terrain = wp.array(ids, dtype=wp.uint64, device=env.device)
+        self.parts = []
+        self.cad_meshes = []
+        for body in env.asset.spec["bodies"]:
+            # Load the same authored visual STL and local origin as the USD.
+            # Each mesh is intersected in its current link frame.
+            vertices = np.fromfile(BUNDLE/body["mesh"], dtype=STL, offset=84)["vertices"].reshape(-1, 3)
+            origin = np.asarray(body["mesh_origin"])
+            points = np.ascontiguousarray(vertices @ origin[:3, :3].T+origin[:3, 3], dtype=np.float32)
+            self.cad_meshes.append(triangle_mesh(points, np.arange(len(points), dtype=np.int32), env.device))
+            self.parts.append(env.robot.cad_body_names.index(body["name"]))
+        self.cad = wp.array([m.id for m in self.cad_meshes], dtype=wp.uint64, device=env.device)
+        self.rays = wp.array(rays.reshape(-1, 3), dtype=wp.vec3, device=env.device)
+        self.measured = torch.empty((env.num_envs, self.rays.size), device=env.device)
+        self.ideal = torch.empty_like(self.measured)
+        self._output = wp.from_torch(self.measured)
+        self._ideal = wp.from_torch(self.ideal)
+
+    def sample(self, env, seed, frame, relative_noise=0.):
+        root = env.robot.data.root_link_pose_w
+        body = env.robot.data.body_link_pose_w[:, self.parts]
+        base = (root[:, :3]-env.terrain.env_origins).contiguous()
+        rotation = root[:, [4,5,6,3]].contiguous()
+        positions = (body[..., :3]-env.terrain.env_origins[:, None]).contiguous()
+        quat = body[..., [4,5,6,3]].contiguous()
+        stream = (wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream(self.device)))
+                  if self.device.type == "cuda" else nullcontext())
+        with stream:
+            wp.launch(_depth_frame, dim=self.measured.shape, device=env.device,
+                      inputs=[self.rays, self.terrain, self.cad, wp.vec3(*self.cfg.position_m),
+                              wp.from_torch(base, dtype=wp.vec3), wp.from_torch(rotation, dtype=wp.quat),
+                              wp.from_torch(positions, dtype=wp.vec3), wp.from_torch(quat, dtype=wp.quat),
+                              self.cfg.near_m, self.cfg.far_m, relative_noise, seed, frame],
+                      outputs=[self._output, self._ideal])
+        return root
+
+
 class JumpDepthStream:
     def __init__(self, env, seed, *, dense=False, dropout=0.):
         self.cfg = DepthCameraConfig()
@@ -74,25 +123,6 @@ class JumpDepthStream:
         self.capture_period = self.cfg.rate_hz
         self.next_frame = 0
         self.captures = 0
-        self.meshes = {}
-        self.ids = []
-        for case in env.cases:
-            geometry = obstacle(case)
-            if geometry not in self.meshes:
-                self.meshes[geometry] = triangle_mesh(*local_terrain(geometry), env.device)
-            self.ids.append(self.meshes[geometry].id)
-        self.terrain = wp.array(self.ids, dtype=wp.uint64, device=env.device)
-        self.parts = []
-        self.cad_meshes = []
-        for body in env.asset.spec["bodies"]:
-            # Load the same authored visual STL and local origin as the USD.
-            # Each mesh is intersected in its current link frame.
-            vertices = np.fromfile(BUNDLE/body["mesh"], dtype=STL, offset=84)["vertices"].reshape(-1, 3)
-            origin = np.asarray(body["mesh_origin"])
-            points = np.ascontiguousarray(vertices @ origin[:3, :3].T+origin[:3, 3], dtype=np.float32)
-            self.cad_meshes.append(triangle_mesh(points, np.arange(len(points), dtype=np.int32), env.device))
-            self.parts.append(env.robot.cad_body_names.index(body["name"]))
-        self.cad = wp.array([m.id for m in self.cad_meshes], dtype=wp.uint64, device=env.device)
         self.raster = self.cfg.rays()
         rows, cols = native_pixel_centres(self.cfg)
         self.rows = torch.as_tensor(rows, device=self.device)
@@ -103,12 +133,9 @@ class JumpDepthStream:
             active_rays = self.raster.reshape(-1, 3)
         else:
             active_rays = calibration_grid.reshape(-1, 3)
-        self.rays = wp.array(active_rays, dtype=wp.vec3, device=env.device)
-        shape = (self.count, len(active_rays))
-        self.depth_buffer = torch.full(shape, torch.inf, device=self.device)
-        self.ideal_buffer = torch.full_like(self.depth_buffer, torch.inf)
-        self.output = wp.from_torch(self.depth_buffer)
-        self.ideal = wp.from_torch(self.ideal_buffer)
+        self.raycaster = ArticulatedRangeRays(env, self.cfg, active_rays)
+        self.depth_buffer = self.raycaster.measured
+        self.ideal_buffer = self.raycaster.ideal
         self.history = torch.full((self.count, HISTORY, ROWS, COLS), torch.inf, device=self.device)
         self.newest = torch.full((self.count,), -10_000, device=self.device, dtype=torch.long)
         self.received = torch.zeros_like(self.newest)
@@ -127,21 +154,7 @@ class JumpDepthStream:
         frame = self.next_frame
         self.next_frame += 1
         self.captures += 1
-        root = env.robot.data.root_link_pose_w
-        body = env.robot.data.body_link_pose_w[:, self.parts]
-        base = (root[:, :3]-env.terrain.env_origins).contiguous()
-        rotation = root[:, [4,5,6,3]].contiguous()
-        positions = (body[..., :3]-env.terrain.env_origins[:, None]).contiguous()
-        quat = body[..., [4,5,6,3]].contiguous()
-        stream = (wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream(self.device)))
-                  if self.device.type == "cuda" else nullcontext())
-        with stream:
-            wp.launch(_depth_frame, dim=self.depth_buffer.shape, device=env.device,
-                      inputs=[self.rays, self.terrain, self.cad, wp.vec3(*self.cfg.position_m),
-                              wp.from_torch(base, dtype=wp.vec3), wp.from_torch(rotation, dtype=wp.quat),
-                              wp.from_torch(positions, dtype=wp.vec3), wp.from_torch(quat, dtype=wp.quat),
-                              self.cfg.near_m, self.cfg.far_m, self.cfg.relative_noise, self.seed, frame],
-                      outputs=[self.output, self.ideal])
+        root = self.raycaster.sample(env, self.seed, frame, self.cfg.relative_noise)
         self.position = root[:, :3].clone()
         self.rotation = root[:, 3:].clone()
         if self.dense:
@@ -184,3 +197,80 @@ class JumpDepthStream:
         direction = quat_apply(rotation, rays)
         points = self.position[0]+quat_apply(rotation, lens.expand_as(rays))+direction*(exact[valid][:, None]-.003)
         return points.cpu().numpy(), measured[valid].cpu().numpy()
+
+
+class JumpToFStream:
+    """Replay 50 Hz exposures with delayed delivery and encoder/IMU registration."""
+    def __init__(self, env, cfg, seed, dropout=0., *, terrain=None):
+        self.cfg = cfg
+        self.device = torch.device(env.device)
+        self.seed, self.dropout = seed, dropout
+        self.generator = torch.Generator(device=self.device).manual_seed(seed+60873)
+        rays = cfg.rays()
+        self.raycaster = ArticulatedRangeRays(env, cfg, rays, terrain=terrain)
+        self.grid = torch.from_numpy(rays).to(self.device)
+        self.lens = self.grid.new_tensor(cfg.position_m)
+        self.transport = ToFTransport(env.num_envs, env.device, CONTRACT["policy_hz"], cfg)
+        self.odom = self.grid.new_zeros((env.num_envs, 3))
+        self.prev_twist = torch.zeros_like(self.odom)
+        self.odom_valid = torch.ones(env.num_envs, dtype=torch.bool, device=self.device)
+        self.last_tick = None
+        self.captures = 0
+
+    def reset(self, ids):
+        self.transport.reset(ids)
+        self.odom[ids] = 0.
+        self.prev_twist[ids] = 0.
+        self.odom_valid[ids] = True
+
+    def sample(self, tick, env, state, twist, geometry_ok):
+        valid = geometry_ok & torch.isfinite(state[:, :13]).all(-1) & torch.isfinite(twist).all(-1)
+        twist = torch.where(valid[:, None], twist, torch.zeros_like(twist))
+        if self.last_tick is not None:
+            dt = (tick-self.last_tick)/self.cfg.rate_hz
+            motion = .5*(self.prev_twist+twist)*dt
+            yaw = self.odom[:, 2]+.5*motion[:, 2]
+            self.odom[:, :2] += rotate_planar(motion[:, :2], yaw)
+            self.odom[:, 2] += motion[:, 2]
+        self.prev_twist = twist
+        # A missing odometry sample invalidates poses across that interval.
+        # Clear that lane's buffered exposures before accepting a fresh track.
+        self.transport.reset((~valid).nonzero(as_tuple=True)[0])
+        self.odom_valid = valid
+        self.last_tick = tick
+        root = self.raycaster.sample(env, self.seed, self.captures)
+        self.captures += 1
+        radial = self.raycaster.ideal.reshape(-1, self.cfg.height, self.cfg.width)
+        measured = measured_ranges(radial, self.cfg, self.generator)
+        pose = torch.cat((self.odom, state[:, 2:3], state[:, 4:7]), dim=-1)
+        delivered = torch.rand(len(state), device=self.device, generator=self.generator) >= self.dropout
+        self.transport.sample(tick, measured, pose, root, delivered & valid)
+
+    def age(self, tick):
+        return self.transport.age(tick)
+
+    def point_history(self, gravity):
+        return register_tof_points(self.transport.history, self.grid, self.lens,
+                                   self.transport.pose_history, self.odom, gravity)
+
+    def read(self, state):
+        history = self.transport.history
+        xy, z, valid = self.point_history(state[:, 4:7])
+        data = torch.stack((history.masked_fill(~valid, 0.)/self.cfg.far_m, valid.float(),
+                            xy[..., 0].masked_fill(~valid, 0.)/self.cfg.far_m,
+                            xy[..., 1].masked_fill(~valid, 0.)/self.cfg.far_m,
+                            z.masked_fill(~valid, 0.)/.25), dim=2)
+        enough = (self.transport.received >= self.cfg.history_frames) & self.odom_valid & valid[:, 0].any((1, 2))
+        return data.flatten(1, 2), enough
+
+    def display_points(self):
+        """Show only the delivered 64-zone returns at their exposure locations."""
+        from isaaclab.utils.math import quat_apply
+
+        depth = self.transport.history[0, 0]
+        valid = torch.isfinite(depth)
+        measured = depth[valid]
+        origin = self.transport.view_pose[0]
+        rays = self.grid[valid]*measured[:, None]+self.lens
+        points = origin[:3]+quat_apply(origin[3:].expand(len(rays), -1), rays)
+        return points.cpu().numpy(), measured.cpu().numpy()

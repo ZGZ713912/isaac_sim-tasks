@@ -1,0 +1,33 @@
+{
+  "schema": "wheelbipe-tof-locomotion-v100-v1",
+  "plant_profile": "foundation-jump-v24",
+  "physics_hz": 200,
+  "policy_hz": 50,
+  "history_frames": 5,
+  "sensor_dropout": 0.02,
+  "standing_height_m": 0.305,
+  "landing_target_m": 0.12,
+  "terrain_width_m": 1.5,
+  "deck_depth_m": 1.6,
+  "ramp_length_m": 1.25,
+  "terrain": {
+    "flat": [0.0, 0.0],
+    "slope_up": [4.0, 10.0],
+    "slope_down": [4.0, 10.0],
+    "step_down": [0.06, 0.14],
+    "step_up": [0.15, 0.24]
+  },
+  "course": {
+    "unlock_fraction": {"flat": 0.0, "slope_up": 0.15, "slope_down": 0.15, "step_down": 0.35, "step_up": 0.50},
+    "approach_speed_m_s": {"flat": [0.0, 1.4], "slope_up": [0.4, 1.1], "slope_down": [0.4, 1.0], "step_down": [0.4, 0.9], "step_up": [0.7, 1.4]},
+    "start_distance_m": [0.95, 1.65],
+    "episode_seconds": 7.0
+  },
+  "continuous_weights": {
+    "tracking": 1.5, "heading": 0.5, "progress": 1.0, "posture": 1.0,
+    "action_rate": -0.05, "effort": -0.02, "projection": -0.5,
+    "clearance_progress": 2.0, "down_descent": -0.5, "slope_slip": -0.35, "flat_air": -0.4
+  },
+  "event_weights": {"touchdown_margin": 4.0, "edge_risk": -4.0, "success": 8.0, "collision": -4.0, "failure": -8.0},
+  "ppo": {"steps_per_env": 24, "epochs": 4, "mini_batches": 4, "initial_std": 0.6}
+}

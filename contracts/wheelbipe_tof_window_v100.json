@@ -1,0 +1,13 @@
+{
+  "approach_speed_m_s": [1.78, 1.82],
+  "reference_speed_m_s": 1.8,
+  "target_distance_m": 0.76,
+  "distance_per_m_s": 0.44,
+  "early_margin_m": 0.01,
+  "late_margin_m": 0.04,
+  "requested_apex_m": 0.52,
+  "crossing_speed_m_s": 1.8,
+  "crossing_start_s": 0.0,
+  "confidence": 0.8,
+  "consecutive_ticks": 1
+}

@@ -30,6 +30,8 @@ class Approach:
     apex: float = CONTRACT["requested_apex_m"]
     crossing_speed: float | None = None
     crossing_start_s: float = .28
+    approach_height: float = STANDING
+    jump_clock_lead_s: float = 0.
 
     @property
     def terrain_height(self):
@@ -120,8 +122,11 @@ class JumpLatch:
         candidate = (allowed & (probability >= window["confidence"]) & (timing >= window["timing_probability"])
                      & (distance >= target-window["late_margin_m"])
                      & (distance <= target+window["early_margin_m"]))
+        return self._confirm(candidate, window["consecutive_ticks"])
+
+    def _confirm(self, candidate, consecutive_ticks):
         self.confirmations = torch.where(candidate, self.confirmations+1, 0)
-        fire = candidate & (self.confirmations >= window["consecutive_ticks"])
+        fire = candidate & (self.confirmations >= consecutive_ticks)
         self.fired |= fire
         return fire
 

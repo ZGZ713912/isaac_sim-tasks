@@ -55,33 +55,38 @@ def _capture(env, viewport):
 
 
 class JumpViewer:
-    def __init__(self, env, output: Path, *, video=False):
+    def __init__(self, env, output: Path, *, video=False, locomotion=False):
         import omni.ui as ui
         from omni.kit.viewport.utility import get_active_viewport
         from pxr import UsdGeom
 
         self.env, self.output = env, output
+        self.locomotion = locomotion
         self.encoder, self.encoder_log = None, None
         self.frames = 0
         self.status = "APPROACH"
         self.detail = ""
+        self.range_label = (f"8 x 8 ToF | {env.tof.rate_hz} Hz | {env.tof.delay_s:.2f} s transport delay" if env.tof is not None
+                            else "Radial depth: 7 to 50 cm")
+        self.touchdown_label = ""
         stage = env.sim.stage
-        root = "/World/V100DepthDisplay"
+        root = "/World/V100RangeDisplay"
         self.cloud = UsdGeom.PointInstancer.Define(stage, root)
         targets = []
         for i, color in enumerate(PALETTE):
             point = UsdGeom.Sphere.Define(stage, f"{root}/Color{i}")
-            point.CreateRadiusAttr(.0028)
+            point.CreateRadiusAttr(.010 if env.tof is not None else .0028)
             point.CreateDisplayColorAttr([color])
             targets.append(point.GetPath())
         self.cloud.CreatePrototypesRel().SetTargets(targets)
         self.viewport = get_active_viewport()
         if self.viewport is None:
             raise RuntimeError("Isaac Sim has no active viewport")
-        camera = create_camera(stage, "/World/V100Overview", (1.25, -2.25, 1.30), (-.18, 0., .18))
+        eye, target = ((.3, -3.4, 1.65), (-.9, 0., .16)) if locomotion else ((1.25, -2.25, 1.30), (-.18, 0., .18))
+        camera = create_camera(stage, "/World/V100Overview", eye, target)
         self.viewport.set_active_camera(camera.GetPath())
         self.viewport.resolution = (960, 540)
-        self.panel = ui.Window("V100 automatic step jump", width=450, height=108)
+        self.panel = ui.Window("V100 ToF locomotion" if locomotion else "V100 automatic step jump", width=450, height=108)
         with self.panel.frame:
             with ui.VStack(spacing=4):
                 self.label = ui.Label("", word_wrap=True)
@@ -110,34 +115,52 @@ class JumpViewer:
 
         env = self.env
         points, ranges = env.sensor.display_points()
-        color_idx = np.clip(((ranges-.07)/.43*len(PALETTE)).astype(np.int32), 0, len(PALETTE)-1)
+        sensor_cfg = env.sensor.cfg
+        fraction = (ranges-sensor_cfg.near_m)/(sensor_cfg.far_m-sensor_cfg.near_m)
+        color_idx = np.clip((fraction*len(PALETTE)).astype(np.int32), 0, len(PALETTE)-1)
         self.cloud.GetPositionsAttr().Set(Vt.Vec3fArray.FromNumpy(points))
         self.cloud.GetProtoIndicesAttr().Set(Vt.IntArray.FromNumpy(color_idx))
+        if self.locomotion:
+            age = float(env.sensor.age(env.common_step_counter)[0])
+            self.status = env.surfaces[0].kind
+            self.detail = f"{len(points)} valid returns | frame age {age*1000:.0f} ms"
+            margins = env.landing.first_touchdown_margin[0].cpu().numpy()*100
+            self.touchdown_label = (f"First touchdown | L {margins[0]:.1f} cm | R {margins[1]:.1f} cm"
+                                    if np.isfinite(margins).all() else "")
+            self.label.text = "\n".join(filter(None, (self.status, self.detail, self.range_label, self.touchdown_label)))
+            return
         requested = int(env.request_count[0]) > 0
         if bool(env.succeeded[0]):
             self.status = "STABLE ON PLATFORM"
+        elif bool(env.landing.stable_on_deck[0]):
+            self.status = "DECK SUPPORT / MARGIN FAIL"
         elif bool(env.terminated[0]):
             self.status = "TERMINATED"
         elif bool(env.entered_air[0]):
             self.status = "FLIGHT / LANDING"
         elif requested:
             self.status = "JUMP REQUESTED"
-        self.detail = f"{env.common_step_counter*env.step_dt:.2f} s | valid display points {len(points)}"
+        self.detail = f"{env.common_step_counter*env.step_dt:.2f} s | {len(points)} valid returns"
         if requested:
             self.detail += f" | request at {float(env.request_dx[0])*100:.1f} cm (sim)"
         elif env.perception is not None:
-            step_prob, distance, request_prob = (float(t[0]) for t in env.perception)
+            step_prob, distance, auxiliary = (float(t[0]) for t in env.perception)
             if step_prob >= .5:
-                self.detail += f" | edge estimate {distance*100:.1f} cm | step {step_prob:.2f} | timing {request_prob:.2f}"
-        self.label.text = self.status+"\n"+self.detail+"\nRadial depth  7 cm (warm) to 50 cm (cool)"
+                self.detail += f" | edge {distance*100:.1f} cm | confidence {step_prob:.2f}"
+                self.detail += f" | rise {auxiliary*100:.1f} cm" if env.tof is not None else f" | timing {auxiliary:.2f}"
+        margins = env.landing.first_touchdown_margin[0].cpu().numpy()*100
+        if np.isfinite(margins).all():
+            self.touchdown_label = f"First touchdown clearance | L {margins[0]:.1f} cm | R {margins[1]:.1f} cm"
+        self.label.text = "\n".join(filter(None, (self.status, self.detail, self.range_label, self.touchdown_label)))
 
     def _frame(self):
         from PIL import ImageDraw
 
         image = _capture(self.env, self.viewport).resize((960, 540))
         draw = ImageDraw.Draw(image)
-        draw.rectangle((0, 475, 960, 540), fill=(19, 27, 38))
-        draw.text((14, 484), f"V100   {self.status}\n{self.detail}\nDepth: warm (7 cm) to cool (50 cm)", fill="white")
+        draw.rectangle((0, 466, 960, 540), fill=(19, 27, 38))
+        overlay = "\n".join(filter(None, (f"V100   {self.status}", self.detail, self.range_label, self.touchdown_label)))
+        draw.text((14, 473), overlay, fill="white")
         if self.encoder is not None:
             self.encoder.stdin.write(image.tobytes())
             self.frames += 1
