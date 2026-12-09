@@ -83,8 +83,9 @@ def map_initial_state(replay, q0, v0, joint_names):
 
 def point_world(pose_xyzw, local):
     pose, local = np.asarray(pose_xyzw), np.asarray(local)
-    uv = np.cross(pose[3:6], local)
-    return pose[:3] + local + 2 * (pose[6] * uv + np.cross(pose[3:6], uv))
+    vector = pose[..., 3:6]
+    uv = np.cross(vector, local)
+    return pose[..., :3] + local + 2 * (pose[..., 6:] * uv + np.cross(vector, uv))
 
 
 class IsaacReplay:

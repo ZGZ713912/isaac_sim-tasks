@@ -61,6 +61,15 @@ def test_pin_transform_uses_sim60_xyzw_quaternion_order():
     np.testing.assert_allclose(point, [1., 3., 3.], atol=1e-12)
 
 
+def test_pin_transform_broadcasts_anchor_coordinates_across_vehicles():
+    half = np.sqrt(.5)
+    poses = [[[1., 2., 3., 0., 0., half, half], [2., 1., 0., 0., 0., 0., 1.]],
+             [[0., 1., 2., 0., 0., 0., 1.], [0., 0., 1., 0., 0., half, half]]]
+    anchors = [[1., 0., 0.], [0., 1., 0.]]
+    expected = [[[1., 3., 3.], [2., 2., 0.]], [[1., 1., 2.], [-1., 0., 1.]]]
+    np.testing.assert_allclose(MODULE.point_world(poses, anchors), expected, atol=1e-12)
+
+
 def test_numpy_double_effort_is_written_to_native_float_tensor():
     torch = pytest.importorskip("torch")
     bench = MODULE.IsaacReplay.__new__(MODULE.IsaacReplay)

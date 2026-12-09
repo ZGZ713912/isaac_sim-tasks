@@ -1,0 +1,34 @@
+{
+  "schema": "v202-vertical-leg-sweep-profile-v1",
+  "joint_names": ["L_joint1", "LL_joint1", "R_joint1", "RR_joint1"],
+  "variants": {
+    "prior_calibrated": {
+      "armature_kg_m2": [0.026904, 0.014579, 0.018598, 0.014228],
+      "static_friction_nm": [2.4119, 2.0722, 2.3083, 1.8414],
+      "dynamic_friction_nm": [2.4119, 2.0722, 2.3083, 1.8414],
+      "viscous_friction_nm_s_per_rad": [0.0, 0.0, 0.0, 0.0],
+      "feedback_age_ms": [1.5, 1.5, 1.5, 1.5],
+      "velocity_filter_ms": [5.0, 5.0, 5.0, 5.0],
+      "actuation_delay_ms": [1.0, 1.0, 1.0, 1.0],
+      "torque_time_constant_ms": [0.0, 0.0, 0.0, 0.0],
+      "spring_force_scale": [1.00891, 1.04325],
+      "spring_force_offset_n": [0.0, 0.0],
+      "spring_slider_friction_n": [30.2482, 30.4129],
+      "spring_slider_damping_n_s_per_m": [0.0, 0.0]
+    },
+    "calibrated": {
+      "armature_kg_m2": [0.00967, 0.016724, 0.00967, 0.014293],
+      "static_friction_nm": [2.548, 2.5581, 2.379, 2.1355],
+      "dynamic_friction_nm": [2.4331, 2.4227, 2.1751, 1.9282],
+      "viscous_friction_nm_s_per_rad": [0.0015, 0.0031, 0.0023, 0.0014],
+      "feedback_age_ms": [1.5, 1.5, 1.5, 1.5],
+      "velocity_filter_ms": [5.0, 5.0, 5.0, 5.0],
+      "actuation_delay_ms": [1.0, 1.0, 1.0, 1.0],
+      "torque_time_constant_ms": [0.0214, 0.0214, 0.0008, 0.0008],
+      "spring_force_scale": [1.01509, 1.04674],
+      "spring_force_offset_n": [0.0, 0.0],
+      "spring_slider_friction_n": [15.9845, 16.6151],
+      "spring_slider_damping_n_s_per_m": [205.7, 196.19]
+    }
+  }
+}

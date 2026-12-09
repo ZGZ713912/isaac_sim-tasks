@@ -41,6 +41,21 @@
 
 测得的气簧力只覆盖原数据区间；端点趋势、右腿对称、轮胎接地及带载轮力矩曲线均不被本次迁移变成新的实测证据。
 
+## 竖直悬空扫频回放
+
+[扫频参数](vertical_leg_sweep_profile.json) 对应闭链整车的四个腿电机输出轴，顺序为左髋、左膝、右髋、右膝；`calibrated` 联合辨识电机附加惯量、静/动剥离摩擦与粘性阻尼以及气簧力缩放、库仑摩擦与轴向粘性阻尼（`prior_calibrated` 保留 2026-12-09 仅库仑基线以便对照）。回放使用 `friction_v1/isaac/robot.usda`，固定车身并保留重力、气簧和机械限位。脚本从 RMCS CSV 读取目标角及更新时刻，用相同的位置 PD、前馈和力矩约束在 1 kHz PhysX 中闭环运行。脚本通过 PhysX 设置并读回电机附加惯量、静/动/粘性关节摩擦和气簧滑动副库仑摩擦与粘性阻尼。
+
+在仓库根目录用本机 Isaac Sim 6 环境执行联合对比，输出目录须为新目录。
+
+```bash
+/home/noir/miniconda3/envs/isaacsim6/bin/python scripts/replay_wheel_leg_sweep_isaac.py \
+  --rmcs ../RMCS \
+  --profile model/wheel_leg_v2.0.2/vertical_leg_sweep_profile.json \
+  --output .codex/report/vertical_leg_sweep_replay
+```
+
+输出包含每个配置的逐毫秒记录和汇总，包括髋膝角度、速度、力矩及扫频增益和相位。三份多圈记录使用各自的平均 IMU 重力方向布置固定台架，控制器使用各时刻的 IMU 方向计算重力前馈。三份扫频记录采用竖直假设。该参数文件用于架空辨识回放。接地载荷和其他控制频率需要各自的验证。
+
 ## 生成与验证
 
 在仓库根目录，用 Isaac Sim 6 环境执行：
