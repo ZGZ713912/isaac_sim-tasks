@@ -1,7 +1,7 @@
 # isaac_wheeled_rl_train
 
 源码、正式合同和系统说明进入 Git；AI 报告、中间产物和导出包保存在仓库根目录的本地 AI 工作目录。
-目录和提交规则见[仓库文件归属](docs/REPOSITORY_LAYOUT.md)与[协作约定](AGENTS.md)。
+目录和提交规则见[仓库文件归属](docs/REPOSITORY_LAYOUT.md)与[协作约定](AGENTS.md)（`CLAUDE.md` 为其镜像）。
 
 轮腿机器人强化学习训练、闭链机构建模与仿真验证。
 

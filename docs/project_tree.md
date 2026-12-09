@@ -7,6 +7,7 @@
 ```text
 isaac_wheeled_rl_train/
 ├── AGENTS.md                         # TensorBoard and workflow conventions
+├── CLAUDE.md                         # Claude Code mirror of AGENTS.md
 ├── contracts/
 │   ├── v5_scut35_integrated_v1.json   # Seven integrated phases and reference budgets
 │   ├── v5_scut35_v3_full.json         # High-speed skill catalogue and motion envelope
