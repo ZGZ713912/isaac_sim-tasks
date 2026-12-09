@@ -8,7 +8,7 @@ import sys
 from pathlib import Path, PurePosixPath
 
 
-LOCAL_ROOTS = {".codex", ".opencode", ".tools", "report", "reports", "results", "models", "runs", "logs"}
+LOCAL_ROOTS = {".codex", ".opencode", ".gemini", ".tools", "report", "reports", "results", "models", "runs", "logs"}
 MARKDOWN_SUFFIXES = {".md", ".mdx", ".markdown"}
 NOTICES = {"LICENSE.md", "NOTICE.md", "THIRD_PARTY_NOTICES.md"}
 RUN_DOCUMENT = re.compile(
@@ -22,7 +22,7 @@ CONVENTION_FILES = ("AGENTS.md", "CLAUDE.md")
 def violation(filename: str) -> str | None:
     path = PurePosixPath(filename)
     if path.parts[0] in LOCAL_ROOTS or path.parts[0].startswith("_cleanup_"):
-        return "local output belongs in .codex/ or .opencode/"
+        return "local output belongs in .codex/, .opencode/ or .gemini/"
     if path.parts[0] == "model" and len(path.parts) > 1 and re.search(r"_u\d", path.parts[1]):
         return "exported policy packages belong in the local artifacts/ directory"
     if path.suffix.lower() in GENERATED_SUFFIXES or filename.endswith(".tar.gz"):
@@ -83,7 +83,7 @@ def main() -> int:
     if mirror:
         print(f"conventions: {mirror}", file=sys.stderr)
     if failures or mirror:
-        print("Keep AI reports in .codex/report/ or .opencode/report/ and unstage them.", file=sys.stderr)
+        print("Keep AI reports in .codex/report/, .opencode/report/ or .gemini/report/ and unstage them.", file=sys.stderr)
         return 1
     print("Repository hygiene: no local AI output is tracked.")
     return 0
