@@ -1,0 +1,20 @@
+{
+  "schema": "wheelbipe-keyboard-play-v1",
+  "training_profile": "foundation-jump-v8",
+  "purpose": "interactive unscored inference; no PPO, optimizer or hardware IO",
+  "actor_observation_dim": 35,
+  "action_dim": 6,
+  "policy_hz": 50,
+  "physics_hz": 200,
+  "solver": {"type": "tgs", "position_iterations": 64, "velocity_iterations": 32},
+  "command_source": "held operator keys; jump request parameters and elapsed simulation time only",
+  "jump_reference": "TaskSchedule._staged_reference and step_profile from the V8 course",
+  "jump_slots": ["normal", "declared_step_rise_m", "slope", "recover", "jump_request", "requested_apex_m", "request_clock_s"],
+  "physical_contact_or_terrain_in_actor": false,
+  "idle_forward_bias": {"velocity_m_s": 0.4, "condition": "no W/A/S/D held; applies also during Q/E spin and jump requests", "scope": "playback only"},
+  "default_scene": {"step_height_m": 0.2, "step_length_m": 1.2, "step_width_m": 2.0, "near_edge_x_m": 2.0},
+  "default_commands": {"speed_m_s": 0.75, "yaw_rad_s": 1.5, "spin_rpm": 80.0, "height_m": 0.305, "flat_jump_apex_m": 0.5},
+  "keys": {"W": "forward", "S": "reverse", "A": "turn_left", "D": "turn_right", "Q": "spin_left", "E": "spin_right", "SPACE": "jump", "J": "toggle_flat_step_jump", "T": "raise", "G": "lower", "X": "stop", "P": "pause", "R": "reset", "ESCAPE": "close"},
+  "request_retrigger": "ignored until the V8 outcome deadline expires; reset clears the request",
+  "capability_qualification": false
+}
