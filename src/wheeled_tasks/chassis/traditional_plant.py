@@ -224,6 +224,8 @@ class FullRobotTraditionalPlant:
         self.previous_velocity = np.zeros(3)
         self.specific_force = 9.81
         self.tick = 0
+        self.encoder_previous = None
+        self.encoder_position = None
         self.effort = torch.zeros_like(self.robot.data.joint_pos.torch)
         self.motor_effort = torch.zeros(1, 6, device=device)
 
@@ -274,6 +276,8 @@ class FullRobotTraditionalPlant:
         self.previous_velocity.fill(0.)
         self.specific_force = 9.81
         self.tick = 0
+        self.encoder_previous = None
+        self.encoder_position = None
         return self.observe()
 
     def observe(self):
@@ -283,6 +287,15 @@ class FullRobotTraditionalPlant:
         roll, pitch, yaw = rotation.as_euler("xyz")
         angular = rotation.inv().apply(data.root_com_vel_w.torch[0, 3:].detach().cpu().numpy())
         q = data.joint_pos.torch[0, self.canonical_ids].detach().cpu().numpy().astype(np.float64)
+        # PhysX may wrap continuous DOF coordinates at its rotation boundary.
+        # DM/DJI feedback is multi-turn: integrate the nearest physical encoder
+        # increment, without writing or changing the native articulation state.
+        if self.encoder_previous is None:
+            self.encoder_position = q.copy()
+        else:
+            self.encoder_position += (q-self.encoder_previous+np.pi) % (2*np.pi)-np.pi
+        self.encoder_previous = q.copy()
+        q = self.encoder_position.copy()
         dq = data.joint_vel.torch[0, self.canonical_ids].detach().cpu().numpy().astype(np.float64)
         # The controller packet contains only motor encoders and synthetic IMU.
         packet = np.r_[q, dq, pitch, angular[1], yaw, angular[2], self.specific_force]
