@@ -83,8 +83,8 @@
 
 ## 10. 文件归属与 Git
 
-- 仓库根目录固定使用 `.codex/` 和 `.opencode/` 作为相应 AI 工具的本地工作目录；两者整体忽略，不提交内容，不添加 `.gitignore` 例外，不使用 `git add -f` 绕过。
-- Codex 报告使用 `.codex/report/<主题>/`，OpenCode 报告使用 `.opencode/report/<主题>/`。图表、原始评测、日志、回执、临时计划、审查记录、运行流水及其 JSON/CSV/NPZ 等关联数据随报告保存；临时脚本放各自 `scratch/`，导出包与检查点放各自 `artifacts/`，缓存与外部工具放各自 `cache/` 或 `tools/`。
+- 仓库根目录固定使用 `.codex/`、`.opencode/` 和 `.gemini/` 作为相应 AI 工具的本地工作目录；三者整体忽略，不提交内容，不添加 `.gitignore` 例外，不使用 `git add -f` 绕过。
+- Codex 报告使用 `.codex/report/<主题>/`，OpenCode 报告使用 `.opencode/report/<主题>/`，Gemini/Antigravity 报告使用 `.gemini/report/<主题>/`。图表、原始评测、日志、回执、临时计划、审查记录、运行流水及其 JSON/CSV/NPZ 等关联数据随报告保存；临时脚本放各自 `scratch/`，导出包与检查点放各自 `artifacts/`，缓存与外部工具放各自 `cache/` 或 `tools/`。
 - `docs/` 只接收经过整理、长期维护的系统说明、架构、接口、使用指南和正式验收要求；一次运行的结果、调查、计划与交接报告即使也是 Markdown，也留在本地 AI 目录，README 不链接这些本地报告。
 - 根目录 `README.md` 是项目入口；`AGENTS.md` 与 `CLAUDE.md` 只保存长期协作规则。许可证和第三方声明按来源保留；源码/模型旁长期维护的 README、正式资产认证必需的说明及第三方声明按来源保留，其他 Markdown 说明归入 `docs/`。
 - `src/`、`scripts/`、`tests/`、`contracts/` 与机械源模型继续保存可维护源码、测试、正式合同及运行必需的模型参数/认证元数据。AI 生成身份本身不决定是否提交；用途是报告、过程记录或生成输出的内容必须留在本地。
@@ -111,3 +111,4 @@
 - 2026-11-02：所有训练须支持 `trainctl` 原进程暂停/继续。
 - 2026-11-04：确定文件归属、本地 AI 目录与提交卫生规则。
 - 2026-11-14：新版本分支统一 `dev/V<版本号>-<用途后缀>`（`dev/` 前缀不可省略），并新增 `CLAUDE.md` 镜像。
+- 2026-12-10：新增 `.gemini/` 作为 Gemini/Antigravity 的本地工作目录并纳入 `.gitignore` 与仓库卫生检查。
