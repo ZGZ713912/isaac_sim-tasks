@@ -695,6 +695,7 @@
     }
   },
   "balls": {
+    "defer_simulation_until_unlock": true,
     "diameter_m": 0.017,
     "mass_kg": 0.003,
     "coverage_final": 0.3,

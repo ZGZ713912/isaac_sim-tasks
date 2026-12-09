@@ -20,7 +20,7 @@ def check_ball_diagnostics(diagnostic, *, initial_second=False):
     balls kicked by an untrained actor. It is not a behavior acceptance limit
     and is never used to stop a learner or alter its curriculum.
     """
-    if diagnostic.get("disabled_diagnostic"):
+    if diagnostic.get("disabled_diagnostic") or diagnostic.get("simulated_bodies") == 0:
         return
     if not diagnostic["finite_native_states"]:
         raise ValueError("Nonfinite native ball transform or velocity")
@@ -75,6 +75,7 @@ class BallField:
         self.parked = torch.as_tensor(parked_positions(self.cfg), device=schedule.device)
         self.view = None
         self.disabled = False
+        self.simulation_suspended = False
         self.spawn_seconds = 0.
 
     def spawn(self, stage, env_paths, terrain_origins):
@@ -129,7 +130,7 @@ class BallField:
                 raise RuntimeError("Ball generation exceeded 300 s; reduce patch size under the V9 performance contract")
         self.spawn_seconds = time.monotonic()-started
 
-    def bind(self, sim):
+    def bind(self, sim, *, course_update=0):
         if self.disabled:
             return
         self.view = sim.physics_sim_view.create_rigid_body_view("/World/envs/env_*/Balls/b_*")
@@ -153,6 +154,17 @@ class BallField:
         self.transforms = torch.zeros(self.view.count,7,device=self.s.device)
         self.transforms[:,6] = 1.  # Native tensor API uses xyzw, unlike the USD spawner.
         self.velocities = torch.zeros(self.view.count,6,device=self.s.device)
+        if self.cfg.get("defer_simulation_until_unlock", False) and course_update < self.cfg["coverage_ramp"][0]:
+            self._set_simulation_enabled(False)
+
+    def _set_simulation_enabled(self, enabled):
+        # Keep the PhysX views intact when this course changes at runtime.
+        flags = self.view.get_disable_simulations()
+        indices = torch.arange(self.view.count, device=flags.device, dtype=torch.int32)
+        self.view.set_disable_simulations(flags.fill_(not enabled), indices)
+        if enabled:
+            self.view.wake_up(indices)
+        self.simulation_suspended = not enabled
 
     def reset(self, env_ids, terrain_origins):
         if self.view is None:
@@ -163,6 +175,11 @@ class BallField:
         n = len(ids)
         choice = (self.s.random(n)*len(self.layouts)).long().clamp_max(len(self.layouts)-1)
         turns = (self.s.random(n)*4).long().clamp_max(3)
+        # Preserve the course RNG stream even when the bodies are suspended.
+        if self.simulation_suspended:
+            if self.s.update < self.cfg["coverage_ramp"][0]:
+                return
+            self._set_simulation_enabled(True)
         angle = turns*math.pi/2
         cos,sin = angle.cos()[:,None],angle.sin()[:,None]
         p = self.layouts[choice]
@@ -185,11 +202,15 @@ class BallField:
 
     def diagnostics(self, terrain_origins, *, initial_lanes=None):
         if self.disabled:
-            return dict(disabled_diagnostic=True)
+            return dict(disabled_diagnostic=True, count=0, simulated_bodies=0)
+        result = dict(count=self.view.count, balls_per_lane=self.count, spawn_seconds=self.spawn_seconds,
+                      simulated_bodies=0 if self.simulation_suspended else self.view.count)
+        if self.simulation_suspended:
+            return result
         transform = self.view.get_transforms()
         velocity = self.view.get_velocities()
         ids = self.indices[self.lanes]
-        result = dict(count=self.view.count,balls_per_lane=self.count,spawn_seconds=self.spawn_seconds,
+        result.update(
             minimum_z_m=float((transform[ids,2]-terrain_origins[self.lanes,2,None]).min()),
             maximum_speed_m_s=float(velocity[:,:3].norm(dim=-1).max()),
             finite_native_states=bool(torch.isfinite(transform).all() & torch.isfinite(velocity).all()))

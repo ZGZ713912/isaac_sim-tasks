@@ -215,14 +215,16 @@ def main():
                     initial_lanes = (env.task_schedule.terrain.active
                         & (env.episode_length_buf*env.step_dt <= 1.))
                     diagnostic = env.ball_field.diagnostics(env.terrain.env_origins,initial_lanes=initial_lanes)
-                    ball_speed_peak = max(ball_speed_peak,diagnostic["maximum_speed_m_s"])
-                    ball_minimum_z = min(ball_minimum_z,diagnostic["minimum_z_m"])
                     receipt["ball_field_latest"] = dict(step=step+1,**diagnostic)
-                    receipt["ball_field_peak_speed_m_s"] = ball_speed_peak
-                    receipt["ball_field_minimum_z_m"] = ball_minimum_z
-                    writer.add_scalar("BallField/maximum_speed_m_s",diagnostic["maximum_speed_m_s"],step+1)
-                    writer.add_scalar("BallField/minimum_z_m",diagnostic["minimum_z_m"],step+1)
-                    check_ball_diagnostics(diagnostic,initial_second=step<50)
+                    writer.add_scalar("BallField/simulated_bodies",diagnostic["simulated_bodies"],step+1)
+                    if diagnostic["simulated_bodies"]:
+                        ball_speed_peak = max(ball_speed_peak,diagnostic["maximum_speed_m_s"])
+                        ball_minimum_z = min(ball_minimum_z,diagnostic["minimum_z_m"])
+                        receipt["ball_field_peak_speed_m_s"] = ball_speed_peak
+                        receipt["ball_field_minimum_z_m"] = ball_minimum_z
+                        writer.add_scalar("BallField/maximum_speed_m_s",diagnostic["maximum_speed_m_s"],step+1)
+                        writer.add_scalar("BallField/minimum_z_m",diagnostic["minimum_z_m"],step+1)
+                        check_ball_diagnostics(diagnostic,initial_second=step<50)
                 if env.terrain_objectives is not None and step == 24:
                     lane = env.task_schedule.mask("slope") & env.task_schedule.terrain.active
                     force = env.contact_sensor.data.net_forces_w[:,env._mixed_sensor_wheel_ids,2]
