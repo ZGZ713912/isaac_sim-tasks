@@ -1,5 +1,5 @@
 {
-  "schema": "wheelbipe-tof-locomotion-v100-v1",
+  "schema": "wheelbipe-tof-locomotion-v100-v2",
   "plant_profile": "foundation-jump-v24",
   "physics_hz": 200,
   "policy_hz": 50,
@@ -18,10 +18,22 @@
     "step_up": [0.15, 0.24]
   },
   "course": {
-    "unlock_fraction": {"flat": 0.0, "slope_up": 0.15, "slope_down": 0.15, "step_down": 0.35, "step_up": 0.50},
+    "unlock_fraction": {"flat": 0.0, "slope_up": 0.15, "slope_down": 0.15, "step_down": 0.25, "step_up": 0.30},
     "approach_speed_m_s": {"flat": [0.0, 1.4], "slope_up": [0.4, 1.1], "slope_down": [0.4, 1.0], "step_down": [0.4, 0.9], "step_up": [0.7, 1.4]},
     "start_distance_m": [0.95, 1.65],
     "episode_seconds": 7.0
+  },
+  "step_jump": {
+    "spawn_yaw_deg": 12.0,
+    "confirm_frames": 3,
+    "minimum_speed_m_s": 0.65,
+    "maximum_speed_m_s": 1.45,
+    "alignment_deg": 7.0,
+    "max_yaw_rate_rad_s": 0.55,
+    "request_offset_m": 0.18,
+    "request_lead_s": 0.24,
+    "request_window_m": 0.09,
+    "request_duration_s": 0.9
   },
   "continuous_weights": {
     "tracking": 1.5, "heading": 0.5, "progress": 1.0, "posture": 1.0,

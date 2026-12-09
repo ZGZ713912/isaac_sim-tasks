@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 import isaaclab.sim as sim
-from isaaclab.utils.math import quat_apply
+from isaaclab.utils.math import quat_apply, quat_from_euler_xyz
 import torch
 
 from .auto_jump import support_geometry
@@ -10,6 +10,7 @@ from .auto_jump_landing import LANDING, LandingMonitor
 from .auto_jump_sensor import JumpToFStream
 from .environment import WheelbipePortEnv
 from .motion import PolicyHistory
+from .step_jump_fsm import StepJumpFSM, estimate_step
 from .terrain_perception import FRAMES, SPEC, TERRAINS, TOF_FRAME_DIM, sensor_observation, surface_mesh
 from .tof_array import ToFConfig, rolling_twist
 
@@ -30,6 +31,7 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         self.episodes = [] if record_episodes else None
         self.sensor = None
         self.last_tof_tick = None
+        self.building_observation = False
         super().__init__(cfg, render_mode=render_mode)
         self.tof = LocomotionToF()
         self.history = PolicyHistory(self.num_envs, 5, 35, self.device)
@@ -69,6 +71,9 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         self.clearance_delta = torch.zeros_like(self.rise)
         self.sensor = JumpToFStream(self, self.tof, cfg.seed, dropout=cfg.port_tof_dropout,
                                     terrain=(surfaces, surface_mesh))
+        self.jump_fsm = StepJumpFSM(self.num_envs, self.device, self.step_dt)
+        self.step_visible = torch.zeros_like(self.succeeded)
+        self.ever_step_visible = torch.zeros_like(self.succeeded)
 
     def _spawn_task_terrain(self):
         from pxr import Gf, Usd, UsdGeom, UsdPhysics, Vt
@@ -98,15 +103,20 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         super()._on_command_updated()
         if self.sensor is None:
             return
+        if self.building_observation and self.common_step_counter != self.last_tof_tick:
+            self._measure_tof()
         self.command.zero_()
-        self.command[:, 0] = self.speed
+        self.command[:, 0] = self.speed*self.jump_fsm.speed_scale
+        self.command[:, 2] = self.jump_fsm.yaw
         self.height_cmd.fill_(SPEC["standing_height_m"])
-        self.command_generator.is_standing_env.copy_(self.speed == 0.)
+        self.command_generator.is_standing_env.copy_(self.command[:, 0] == 0.)
         self.command_generator.is_heading_env.zero_()
         self.command_generator.special_mode_id.fill_(-1)
 
     def _get_ctrl_mode_obs_raw(self):
-        return torch.zeros((self.num_envs, 7), device=self.device)
+        if self.sensor is None:
+            return torch.zeros((self.num_envs, 7), device=self.device)
+        return self.jump_fsm.slots.clone()
 
     def _custom_reset_random(self, ids):
         super()._custom_reset_random(ids)
@@ -117,7 +127,7 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         unlocked = self.unlock_all | (update >= self.required_updates[kind])
         role = torch.where(unlocked, kind, FLAT)
         self.role[ids] = role
-        random = torch.rand((len(ids), 3), device=self.device, generator=self.generator)
+        random = torch.rand((len(ids), 4), device=self.device, generator=self.generator)
         low, high = self.speed_ranges[role].unbind(-1)
         self.speed[ids] = torch.lerp(low, high, random[:, 0])
         self.speed[ids] = self.speed[ids].masked_fill((role == FLAT) & (random[:, 0] < .12), 0.)
@@ -131,6 +141,8 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         root[:, :3] = self.terrain.env_origins[ids]
         root[:, 0] += x
         root[:, 1] += y
+        yaw = (2.*random[:, 3]-1.)*torch.deg2rad(x.new_tensor(SPEC["step_jump"]["spawn_yaw_deg"]))*(role == STEP)
+        root[:, 3:7] = quat_from_euler_xyz(torch.zeros_like(yaw), torch.zeros_like(yaw), yaw)
         raised_start = (role == DOWNHILL) | (role == DROP)
         root[:, 2] += torch.where(raised_start, self.rise[ids], 0.)-self.collision_support.minimum_z(joints, root[:, 3:7])+.002
         root[:, 7:] = 0.
@@ -139,6 +151,9 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         self.predefined_reset_ground_zero_torque_until_time[ids] = 0.
         self.history.reset(ids)
         self.sensor.reset(ids)
+        self.jump_fsm.reset(ids)
+        self.step_visible[ids] = False
+        self.ever_step_visible[ids] = False
         self.landing.reset(ids)
         for name in ("air_ticks", "support_ticks", "best_clearance", "landing_force", "airborne", "collision",
                      "succeeded", "paid_touchdown", "paid_collision", "paid_success", "clearance_delta",
@@ -146,10 +161,7 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
             getattr(self, name)[ids] = 0
         self._on_command_updated()
 
-    def _get_observations(self):
-        obs = super()._get_observations()
-        if self.sensor is None:
-            return obs
+    def _measure_tof(self):
         tick = self.common_step_counter
         q = self.obs_joint_pos[:, self.leg_target_order]+self.default_joint_pos[:, self.encoder_ids]
         dq = self.obs_joint_vel[:, self.leg_target_order]
@@ -157,18 +169,37 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         gyro = self.obs_root_ang_vel_b
         gravity, height, _ = support_geometry(self.obs_projected_gravity_b, geometry["wheel_body_m"],
                                                geometry["wheel_body_velocity_m_s"], gyro, self.radius)
-        if tick != self.last_tof_tick:
-            valid = geometry["valid"].all(-1) & (gravity[:, 2] < -.6)
-            twist = rolling_twist(geometry, gravity, gyro, self.hip_axes, self.wheel_axes, dq,
-                                  self.obs_joint_vel[:, self.wheel_obs_ids], self.radius)
-            state = q.new_zeros((self.num_envs, 16))
-            state[:, 2] = height.mean(-1)
-            state[:, 4:7] = gravity
-            self.sensor.sample(tick, self, state, twist, valid)
-            self.last_tof_tick = tick
-        xy, z, _ = self.sensor.point_history(gravity)
+        valid = geometry["valid"].all(-1) & (gravity[:, 2] < -.6)
+        twist = rolling_twist(geometry, gravity, gyro, self.hip_axes, self.wheel_axes, dq,
+                              self.obs_joint_vel[:, self.wheel_obs_ids], self.radius)
+        state = q.new_zeros((self.num_envs, 16))
+        state[:, 2] = height.mean(-1)
+        state[:, 4:7] = gravity
+        self.sensor.sample(tick, self, state, twist, valid)
+        self.last_tof_tick = tick
+        xy, z, returns = self.sensor.point_history(gravity)
         transport = self.sensor.transport
-        tof = sensor_observation(transport.history, xy, z, transport.history_ticks, tick, self.tof)
+        age = (tick-transport.history_ticks)/self.tof.rate_hz
+        fresh = (transport.history_ticks >= 0) & (age < self.tof.max_age_s+.04-1e-5)
+        visible, distance, angle, rise = estimate_step(xy, z, returns & fresh[..., None, None])
+        self.step_visible.copy_(visible & (transport.age(tick) < self.tof.max_age_s-1e-5))
+        self.ever_step_visible |= self.step_visible
+        self.jump_fsm.update(visible=self.step_visible, distance=distance, angle=angle, rise=rise,
+            frame=transport.newest, speed=twist[:, 0], gyro=gyro[:, 2], command=self.speed,
+            upright=valid & (gravity[:, :2].norm(dim=-1) < .24))
+        self.tof_xy, self.tof_z = xy, z
+
+    def _get_observations(self):
+        self.building_observation = True
+        try:
+            obs = super()._get_observations()
+        finally:
+            self.building_observation = False
+        if self.sensor is None:
+            return obs
+        tick = self.common_step_counter
+        transport = self.sensor.transport
+        tof = sensor_observation(transport.history, self.tof_xy, self.tof_z, transport.history_ticks, tick, self.tof)
         obs["policy"] = torch.cat((self.history.update(obs["policy"], tick), tof), dim=-1)
         root_x = (self.robot.data.root_link_pos_w-self.terrain.env_origins)[:, 0]
         privileged = torch.column_stack((root_x.clamp(-3., 3.), self.rise*(self.role != FLAT),
@@ -177,7 +208,10 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         obs["critic"] = torch.cat((obs["critic"], torch.nn.functional.one_hot(self.role, len(TERRAINS)), privileged), dim=-1)
         frames = tof.reshape(self.num_envs, FRAMES, TOF_FRAME_DIM)
         self.extras.setdefault("log", {}).update({"V100/ToF/usable_frame_fraction": frames[..., -1].mean(),
-            "V100/ToF/valid_zone_fraction": frames[..., 64:128].mean()})
+            "V100/ToF/valid_zone_fraction": frames[..., 64:128].mean(),
+            "V100/Jump/visible_fraction": self.step_visible.float().mean(),
+            "V100/Jump/aligning_fraction": self.jump_fsm.slots[:, 1].mean(),
+            "V100/Jump/request_active_fraction": self.jump_fsm.slots[:, 4].mean()})
         return obs
 
     def _apply_action(self):
@@ -233,7 +267,7 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         boundary = (y.abs() > SPEC["terrain_width_m"]/2.-.12) | (x < self.spawn_x-1.1)
         finished_lane = torch.where(self.role == FLAT, x >= -6.8, x >= 3.3)
         # A timed end of the lane is separate from falling or leaving the corridor.
-        return terminated | boundary, timed_out | finished_lane
+        return terminated | boundary, timed_out | finished_lane | ((self.role == STEP) & self.succeeded)
 
     def _postprocess_reward_terms(self, terms):
         terms = super()._postprocess_reward_terms(terms)
@@ -248,9 +282,10 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
         ground = (self.wheel_force > 4.).all(-1)
         step, drop = self.role == STEP, self.role == DROP
         traversal = ((step | drop) & (x > -.75) & ~self.succeeded)
-        speed_error = data.root_lin_vel_b[:, 0]-self.speed
-        movement = torch.where(self.speed > 0., (data.root_lin_vel_b[:, 0]/.25).clamp(0., 1.), 1.)
-        yaw = data.heading_w
+        speed_error = data.root_lin_vel_b[:, 0]-self.command[:, 0]
+        movement = torch.where(self.command[:, 0] > 0., (data.root_lin_vel_b[:, 0]/.25).clamp(0., 1.), 1.)
+        yaw = torch.where(self.jump_fsm.slots[:, 1].bool(),
+                          data.root_ang_vel_b[:, 2]-self.jump_fsm.yaw, data.heading_w)
         action_rate = (self._actions-self._previous_actions).square().mean(-1).clamp(max=1.)
         brake = traversal & (self.speed > 0.)
         grounded_posture = (-data.projected_gravity_b[:, 2]-.85).clamp(0., .15)/.15
@@ -302,13 +337,16 @@ class TerrainPerceptionEnv(WheelbipePortEnv):
                                                                    self.travel[lanes] >= .6*target_travel)
                     logs[prefix+"unexpected_jump_rate"] = self.airborne[lanes].float().mean()
                 logs[prefix+"success_rate"] = (success & safe).float().mean()
+                logs[prefix+"step_detected_rate"] = self.ever_step_visible[lanes].float().mean()
+                logs[prefix+"jump_request_rate"] = self.jump_fsm.fired[lanes].float().mean()
                 if self.episodes is not None:
                     margins = self.landing.first_touchdown_margin[lanes].tolist()
-                    for lane, speed, distance, passed, hit, pair in zip(
+                    for lane, speed, distance, passed, hit, requested, pair in zip(
                             lanes.tolist(), self.speed[lanes].tolist(), self.travel[lanes].tolist(),
-                            (success & safe).tolist(), self.collision[lanes].tolist(), margins, strict=True):
+                            (success & safe).tolist(), self.collision[lanes].tolist(),
+                            self.jump_fsm.fired[lanes].tolist(), margins, strict=True):
                         self.episodes.append(dict(lane=lane, terrain=name, difficulty=self.surfaces[lane].difficulty,
-                            command_m_s=speed, travel_m=distance, success=passed, collision=hit,
+                            command_m_s=speed, travel_m=distance, success=passed, collision=hit, jump_requested=requested,
                             first_touchdown_margin_m=[v if v == v else None for v in pair]))
                 if index == DROP:
                     logs[prefix+"lower_landing_force_peak_N"] = self.landing_force[lanes].mean()
