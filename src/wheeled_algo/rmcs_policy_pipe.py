@@ -41,6 +41,10 @@ def feedback_to_interfaces(feedback):
     if type(feedback["enabled"]) is not bool:
         raise ValueError("enabled must be a bool")
     result["/chassis/control_enable"] = feedback["enabled"]
+    if "acceleration_body" in feedback:
+        result["/wheel_leg/imu/acceleration"] = _vector(feedback["acceleration_body"],3,"acceleration_body")
+    if "gimbal_yaw" in feedback:
+        result["/gimbal/yaw/angle"] = _vector([feedback["gimbal_yaw"]],1,"gimbal_yaw")[0]
     for field, path in (("reset_count", "/chassis/reset_count"),
                         ("jump_request_count", "/chassis/jump/request_count"),
                         ("mode", "/chassis/control_mode")):
@@ -86,7 +90,7 @@ def profile_identity(rmcs_root, config=None):
     digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
     return dict(profile="RMCS:" + relative.as_posix(), profile_sha256=digest(path),
                 policy_sha256=digest(policy), policy_hz=params["policy_rate"],
-                physics_hz=executor["update_rate"])
+                executor_hz=executor["update_rate"])
 
 
 class PolicyHost:
@@ -119,7 +123,10 @@ class PolicyHost:
     def step(self, feedback):
         self.process.stdin.write(json.dumps(feedback_to_interfaces(feedback), allow_nan=False) + "\n")
         self.process.stdin.flush()
-        return interfaces_to_result(self.receive())
+        values = self.receive()
+        result = interfaces_to_result(values)
+        result["interfaces"] = values
+        return result
 
     def close(self):
         if self.process.stdin and not self.process.stdin.closed:

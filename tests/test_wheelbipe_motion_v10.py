@@ -6,7 +6,7 @@ import torch
 
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule, quota_counts, validate
 from wheeled_tasks.wheelbipe_port.motion import (
-    PolicyHistory, actor_from_state_dict, motion_statistics, motion_terms, observation_contract, replace_motion_terms,
+    PolicyHistory, actor_from_state_dict, motion_statistics, motion_terms, observation_contract, replace_motion_terms, rmcs_actor,
 )
 from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid,scenario_override
 from wheeled_tasks.wheelbipe_port.training_profile import configure_profile,phase_for_update,specification
@@ -44,6 +44,33 @@ def test_opt_in_dimensions_reward_units_and_nonzero_low_speed_commands():
     scaled = specification("foundation-jump-v10",10000)
     assert scaled["motion"] == specification("foundation-jump-v10")["motion"]
     assert scaled["slope"]["unlock"]["full_update"] == 4250
+
+
+def test_deployment_jump_context_preserves_the_training_height_scale_per_frame():
+    for profile in ("foundation-jump-v8","foundation-jump-v10"):
+        contract = observation_contract(specification(profile))
+        scales = torch.tensor(contract["frame_scales"])
+        assert scales.shape == (35,)
+        frame = torch.zeros(35)
+        frame[3],frame[32],frame[33],frame[34] = .305,1.,.46,.5
+        actual = frame*scales
+        torch.testing.assert_close(actual[[3,32,33,34]],torch.tensor([1.525,1.,2.3,.5]))
+        history = PolicyHistory(1,contract["history_frames"],35,"cpu")
+        torch.testing.assert_close(history.update(actual[None],0).reshape(-1,35),
+                                  actual.expand(contract["history_frames"],-1))
+
+
+def test_rmcs_export_adapts_the_history_order_exactly_once():
+    class ReadNewest(torch.nn.Module):
+        def forward(self,value):
+            return value[:,:6]
+    actor=ReadNewest()
+    adapter=rmcs_actor(actor,dict(history_frames=5,history_order="oldest_first",training_history_order="newest_first"))
+    frames=torch.arange(5,dtype=torch.float32).repeat_interleave(35)[None]
+    torch.testing.assert_close(adapter(frames),torch.full((1,6),4.))
+    assert rmcs_actor(actor,dict(history_frames=1)) is actor
+    with pytest.raises(ValueError):
+        rmcs_actor(actor,dict(history_frames=5,history_order="newest_first"))
 
 
 def paid(speed,cmd,eligible=None):

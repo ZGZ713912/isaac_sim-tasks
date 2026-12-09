@@ -66,7 +66,7 @@ def main():
         raise ValueError("Checkpoint differs from the completed training receipt")
     data = torch.load(source,map_location="cpu",weights_only=False)
     state = data["model_state_dict"]
-    from wheeled_tasks.wheelbipe_port.motion import observation_contract,actor_from_state_dict
+    from wheeled_tasks.wheelbipe_port.motion import observation_contract,actor_from_state_dict,rmcs_actor
     from wheeled_tasks.wheelbipe_port.training_profile import specification
     profile = receipt.get("arguments",{}).get("training_profile","legacy")
     observation_abi = observation_contract(None if profile == "legacy" else specification(profile))
@@ -83,6 +83,9 @@ def main():
     rmcs_contract = json.loads(args.rmcs_contract.read_text()) if args.rmcs_contract else None
     header = None
     if rmcs_contract is not None:
+        if rmcs_contract["observation"].get("scales") != observation_abi["frame_scales"]:
+            raise ValueError("Deployment contract must declare the training frame scales, including jump apex x5")
+        actor=rmcs_actor(actor,rmcs_contract["observation"])
         from generate_jump_policy_header import generate
         header = generate(rmcs_contract, args.gas_model.read_bytes())
         path_name(args.rmcs_contract)
@@ -117,10 +120,13 @@ def main():
             "leg_target_model_spec_sha256": rmcs_contract["model_spec_sha256"],
             "rmcs_observation_version": rmcs_contract["observation_version"],
             "rmcs_obs_normalization": "none",
+            "rmcs_observation_scales": ",".join(format(v,"g") for v in observation_abi["frame_scales"]),
             "policy_hz": str(int(policy_hz)),
             "pilot": "true" if args.allow_pilot else "false",
             "rmcs_checkpoint_sha256": hashlib.sha256(content).hexdigest(),
         })
+        if rmcs_contract["observation"]["history_frames"]>1:
+            metadata.update(rmcs_history_order="oldest_first",training_history_order="newest_first")
         onnx.helper.set_model_props(model, metadata)
         onnx.checker.check_model(model)
         onnx.save(model, str(target))
@@ -144,7 +150,8 @@ def main():
         constraint_gap_hard_limit_enabled=gap_limit is not None,
         diagnostic_sampling_scope=receipt.get("diagnostic_sampling_scope","all physics steps; historical receipt"),
         behavior_qualified=False,hardware_mapping_verified=False,
-        observation_order="each 35D frame: source V14 command(3), height(1), gyro(3), gravity(3), leg-relative-position(4), muted-wheel-position(2), joint-velocity(6), previous-action(6), control-mode(7); flatten frames newest first",
+        observation_order="each 35D frame: command(3), height(1), gyro(3), gravity(3), position(6), velocity(6), previous-action(6), control-mode(7)",
+        deployment_history_order="oldest_first" if rmcs_contract is not None else observation_abi["history_order"],
         preprocessing="original V14 clip/scale and v2 sensor model, then observation_contract history; repeat first frame on reset and append once per 20ms policy tick; see params/env.yaml",
         postprocessing="leg defaults + 0.5*action; wheels 10*action rad/s; v202 PD, physical spring, limits and measured wheel response required; cancellation FF is selected by native.gas_cancellation_feedforward",
         gas_cancellation_feedforward=receipt["native"].get("gas_cancellation_feedforward",True),
@@ -158,8 +165,6 @@ def main():
             header_sha256=header_sha, metadata=metadata, metadata_graph_unchanged=True,
             metadata_bitwise_parity_samples=len(sample), pilot=bool(args.allow_pilot))
     contract = generic_values(contract)
-    # The textual order above is checked against dimensions rather than being
-    # used as executable preprocessing; exact per-field scales remain in YAML.
     (args.output/"contract.json").write_text(json.dumps(contract,indent=2)+"\n")
     print(json.dumps(dict(path=str(target),max_absolute_error=error,completed_updates=receipt["completed_updates"]),indent=2))
 

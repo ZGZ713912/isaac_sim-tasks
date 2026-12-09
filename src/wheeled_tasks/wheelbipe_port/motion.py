@@ -35,7 +35,27 @@ def observation_contract(spec=None):
     return dict(frame_dim=35, history_frames=frames, history_order=c.get("history_order", "newest_first"),
         actor_dim=35*frames, critic_dim=78, action_dim=6,
         frame_period_s=.02, oldest_frame_age_s=(frames-1)*.02,
-        reset_fill="repeat first sensor frame", privileged_actor_inputs=False)
+        reset_fill="repeat first sensor frame", privileged_actor_inputs=False,
+        frame_scales=[1.]*3+[5.]+[.5]*3+[1.]*9+[.1]*6+[1.]*6+[1.,1.,1.,1.,1.,5.,1.])
+
+
+def rmcs_actor(actor, observation):
+    frames=observation["history_frames"]
+    if frames==1:
+        return actor
+    if (observation.get("history_order")!="oldest_first"
+            or observation.get("training_history_order")!="newest_first"):
+        raise ValueError("RMCS history adapter requires explicit oldest-first to newest-first order")
+
+    class OldestFirstActor(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.actor=actor
+
+        def forward(self,value):
+            return self.actor(value.reshape(-1,frames,35).flip(1).flatten(1))
+
+    return OldestFirstActor()
 
 
 class PolicyHistory:

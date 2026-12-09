@@ -1,0 +1,153 @@
+{
+  "schema": "wheelbipe-jump-v4-deployment-v2",
+  "training_source_commit": "9bd713ecc0c795c28701b59a891d69b80a6dacbd",
+  "training_profile": "foundation-jump-v8",
+  "source_files_sha256": {
+    "contracts/wheelbipe_foundation_jump_v8.json": "e61b8fd4e73219018189147a4d406d513090052fbaa61a63ddf0e91d222e466d",
+    "model/wheel_leg_v2.0.2/friction_v1/isaac/gas_spring_model.json": "13db9ada6fa0e111a51406fc950ca0b970d1fd3de0d9ceeac07b22053a952aa6",
+    "model/wheel_leg_v2.0.2/friction_v1/isaac/model_spec.json": "67f824bc29b05647e381f8584528d686955c2cfd99fd783ba40f382279bf2284",
+    "model/wheel_leg_v2.0.2/friction_v1/isaac/manifest.json": "6f6c8ec5b4ec6b4345670a272a1e162111b369013a8f07dd1ed17254a5edb9b2"
+  },
+  "model_spec_sha256": "67f824bc29b05647e381f8584528d686955c2cfd99fd783ba40f382279bf2284",
+  "gas_model_sha256": "13db9ada6fa0e111a51406fc950ca0b970d1fd3de0d9ceeac07b22053a952aa6",
+  "policy_hz": 50,
+  "feedback_pd_hz": 200,
+  "control": {
+    "leg_kp_nm_per_rad": 80.0,
+    "leg_kd_nm_s_per_rad": 1.5,
+    "virtual_pair_overtravel_rad": 0.2,
+    "tuck_spring_compensation": {
+      "mode": "model",
+      "gain": 0.75,
+      "cap_nm": 16.0,
+      "error_on_rad": 0.02,
+      "error_full_rad": 0.1,
+      "inward_pd_full_nm": 2.0
+    },
+    "virtual_pair_overtravel_scope": "jump-request"
+  },
+  "request": {
+    "standing_height_m": 0.305,
+    "crouch_height_m": 0.25,
+    "release_height_m": 0.39,
+    "crouch_seconds": 0.35,
+    "apex_range_m": [
+      0.42,
+      0.54
+    ],
+    "nominal_request_delay_s": 0.8,
+    "outcome_seconds": 4.5,
+    "moving_vx_max_m_s": 1.0,
+    "forward_command": "live, bounded by moving_vx_max_m_s",
+    "forward_rate_limit_m_s2": 2.0
+  },
+  "nominal_position": [
+    -0.42,
+    0.13722330866417465,
+    0.42,
+    -0.13721605817245947,
+    0.0,
+    0.0
+  ],
+  "winding_bounds_rad": [
+    [
+      -0.1408932677945942,
+      1.4282761689185115
+    ],
+    [
+      -0.14084732125908495,
+      1.4283102010168576
+    ]
+  ],
+  "real_state_soft_limits_rad": [
+    -0.14084732125908495,
+    1.4282761689185115
+  ],
+  "real_state_margin_rad": 0.03,
+  "leg_torque_cap_nm": 40.0,
+  "wheel_torque_cap_nm": 4.5,
+  "observation_version": "wheelbipe-v202-foundation-jump-v8",
+  "observation": {
+    "size": 35,
+    "action_size": 6,
+    "normalization": "none",
+    "joint_select": [
+      0,
+      2,
+      1,
+      3,
+      4,
+      5
+    ],
+    "order": [
+      "command",
+      "height",
+      "gyro",
+      "gravity",
+      "position",
+      "velocity",
+      "previous_action",
+      "auxiliary"
+    ],
+    "jump_context": "ordinary=[1,0,0,0,0,0,0]; request=[0,0,0,0,1,apex,elapsed_s]",
+    "command_inputs": "external request and elapsed time only; no contact or measured apex",
+    "history_frames": 1,
+    "scales": [
+      1.0,
+      1.0,
+      1.0,
+      5.0,
+      0.5,
+      0.5,
+      0.5,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      0.1,
+      0.1,
+      0.1,
+      0.1,
+      0.1,
+      0.1,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      5.0,
+      1.0
+    ],
+    "scale_scope": "each 35D sensor frame before history stacking; exactly once"
+  },
+  "landing_buffer": {
+    "seconds": 0.3,
+    "scope": "training reward only; actor controls deployment landing"
+  },
+  "behavior_qualified": false,
+  "hardware_tested": false,
+  "command": {
+    "forward_limit_m_s": 2.7,
+    "yaw_limit_rad_s": 10.471975511965978,
+    "height_min_m": 0.23,
+    "height_max_m": 0.42,
+    "height_rate_m_s": 0.6666666666666666
+  },
+  "checkpoint_sha256": "0c96602175b12b646d32b4865a9341a0b2feef1a0a74ad628f2208eceabfc466",
+  "completed_updates": 17500,
+  "pilot": true,
+  "observation_contract_sha256": "c6ba9dfa596eefb4237a4d692ff4ebd1f63f2f877dbe59464e768bc18e33c5e3",
+  "parent_deployment_contract_sha256": "4d06cb01df828b5a292284f6d1134006b97e5f06f7def4e811174b1a2523093b",
+  "deployment_contract_sha256": "243b5aa7d634a8a2b35bf7cda1f83439fcb04a45a0c1af42df437ae9adbff2c8"
+}

@@ -50,3 +50,14 @@ def test_legacy_tick_default():
     values = feedback()
     del values["ticks"]
     assert feedback_to_interfaces(values)["ticks"] == 5
+
+
+def test_recovery_imu_feedback_and_gimbal_alignment_are_explicit():
+    values=feedback()
+    values.update(acceleration_body=[0.,0.,9.81],gimbal_yaw=.12)
+    encoded=feedback_to_interfaces(values)
+    assert encoded["/wheel_leg/imu/acceleration"] == [0.,0.,9.81]
+    assert encoded["/gimbal/yaw/angle"] == .12
+    values["acceleration_body"]=[0.,math.nan,9.81]
+    with pytest.raises(ValueError):
+        feedback_to_interfaces(values)
