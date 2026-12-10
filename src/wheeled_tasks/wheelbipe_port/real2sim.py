@@ -13,7 +13,11 @@ CONTRACT = "contracts/wheelbipe_real2sim_v3_20261110.json"
 V11_RIGID_SCHEMA = "wheelbipe-real2sim-v11-v1"
 V11_SCHEMA = "wheelbipe-real2sim-v11-v2"
 V20_RIGID_SCHEMA = "wheelbipe-real2sim-v20-v1"
+V25_COUPLED_SCHEMA = "wheelbipe-real2sim-v25-v1"
 MAX_FEEDBACK_TICKS = 2.
+MAX_ACTUATION_TICKS = 4.
+MAX_POLICY_ACTION_TICKS = 5
+MAX_WHEEL_GROUND_DELAY_TICKS = 4
 
 
 def digest(path):
@@ -27,6 +31,8 @@ def load(path=CONTRACT, root=ROOT):
     spec["contract_file_sha256"] = digest(root/path)
     if spec.get("schema") in (V11_RIGID_SCHEMA, V11_SCHEMA, V20_RIGID_SCHEMA):
         return _load_v11(spec, root)
+    if spec.get("schema") == V25_COUPLED_SCHEMA:
+        return _load_v25(spec, root)
     if spec.get("schema") != "wheelbipe-real2sim-v3":
         raise ValueError("Unsupported real2sim contract")
     for name in ("leg_friction", "gas_spring_plant"):
@@ -46,19 +52,13 @@ def load(path=CONTRACT, root=ROOT):
     return spec
 
 
-def _load_v11(spec, root):
+def _load_wheel_and_encoders(spec, root):
     from wheeled_tasks.chassis.identified_wheel_response_v210 import load_wheel_response, validate_wheel_model
     from .model import BUNDLE
 
-    link = spec["leg_plant"]
-    if digest(root/link["contract_path"]) != link["contract_sha256"]:
-        raise ValueError("V11 leg plant contract SHA differs")
-    leg = load(link["contract_path"], root)
-    if leg["schema"] != "wheelbipe-real2sim-v3" or leg.get("version") != "3.2.0":
-        raise ValueError("V11 requires the identified v3.2 leg plant")
     wheel_cfg, wheel = load_wheel_response(spec["wheel_response"], root)
     if not wheel_cfg["enabled"] or not wheel_cfg["apply_aggregate_delay"]:
-        raise ValueError("V11 requires the identified wheel response and its aggregate delay")
+        raise ValueError("Real2sim requires the identified wheel response and its aggregate delay")
     validate_wheel_model(wheel)
     model_spec = root/BUNDLE.relative_to(ROOT)/"model_spec.json"
     if (wheel["asset_rebinding"]["model_spec_sha256"] != digest(model_spec)
@@ -66,20 +66,31 @@ def _load_v11(spec, root):
             or wheel["identification_revision"]["source_csv_sha256"] != spec["wheel_source"]["raw_sweep_sha256"]
             or not all("moving_friction_positive_nm" in row for row in wheel["axes"].values())
             or wheel["controller_velocity_p_nm_per_rad_s"] != .5 or wheel["software_torque_cap_nm"] != 4.5):
-        raise ValueError("V11 wheel fit differs from the CAD binding or the RMCS wheel control contract")
+        raise ValueError("Wheel fit differs from the CAD binding or the RMCS wheel control contract")
     encoder = spec["dm_feedback"]
     if (any(type(encoder[key]) is not int for key in ("position_bits", "velocity_bits"))
             or encoder["position_bits"] != 16 or encoder["velocity_bits"] != 12
             or not math.isclose(encoder["position_range_rad"], math.pi, rel_tol=0., abs_tol=1.e-12)
             or encoder["velocity_range_rad_s"] != 45):
-        raise ValueError("V11 DM feedback encoding differs from the RMCS DM8009 decoder")
+        raise ValueError("DM feedback encoding differs from the RMCS DM8009 decoder")
     wheel_rpm_step = spec["wheel_feedback"]["motor_velocity_quantum_rpm"]
     if wheel_rpm_step != 1:
-        raise ValueError("V11 C620 velocity feedback requires the one-RPM rotor grid")
+        raise ValueError("C620 velocity feedback requires the one-RPM rotor grid")
+    return wheel_cfg, encoder, wheel_rpm_step*math.tau/(60.*wheel["gear_ratio"])
+
+
+def _load_v11(spec, root):
+    link = spec["leg_plant"]
+    if digest(root/link["contract_path"]) != link["contract_sha256"]:
+        raise ValueError("V11 leg plant contract SHA differs")
+    leg = load(link["contract_path"], root)
+    if leg["schema"] != "wheelbipe-real2sim-v3" or leg.get("version") != "3.2.0":
+        raise ValueError("V11 requires the identified v3.2 leg plant")
+    wheel_cfg, encoder, wheel_quantum = _load_wheel_and_encoders(spec, root)
     result = dict(leg, schema=spec["schema"], contract_path=spec["contract_path"],
                 contract_file_sha256=spec["contract_file_sha256"], leg_plant=link,
                 wheel_response=wheel_cfg, dm_feedback=encoder,
-                wheel_speed_quantum_rad_s=wheel_rpm_step*math.tau/(60.*wheel["gear_ratio"]))
+                wheel_speed_quantum_rad_s=wheel_quantum)
     if spec["schema"] == V11_SCHEMA:
         transmission = spec.get("leg_transmission", {})
         if (transmission.get("model") != "series_elastic_1to1"
@@ -93,6 +104,177 @@ def _load_v11(spec, root):
         result["leg_transmission"] = transmission
     elif spec["schema"] == V20_RIGID_SCHEMA and "leg_transmission" in spec:
         raise ValueError("V20 requires a rigid leg drive with native armature")
+    return result
+
+
+def _validate_unit_scale_range(bounds, name):
+    if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in bounds)
+            or not 0. < bounds[0] <= 1. <= bounds[1]):
+        raise ValueError(f"Invalid scale range for {name}: {bounds}")
+
+
+def _validate_float_array(values, length, name, *, allow_signed_bound=None, positive=False):
+    if (not isinstance(values, (list, tuple)) or len(values) != length
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)):
+        raise ValueError(f"Invalid numeric array for {name}")
+    if allow_signed_bound is not None:
+        if any(abs(v) > allow_signed_bound for v in values):
+            raise ValueError(f"Value exceeds +/-{allow_signed_bound} for {name}")
+    elif positive:
+        if any(v <= 0. for v in values):
+            raise ValueError(f"Values must be positive for {name}")
+    elif any(v < 0. for v in values):
+        raise ValueError(f"Values must be nonnegative for {name}")
+
+
+def _load_v25(spec, root):
+    from .model import BUNDLE
+
+    if "leg_transmission" in spec:
+        raise ValueError("V25 requires a rigid leg drive with native armature")
+    if not math.isclose(spec.get("physics_dt_s", 0.), .005, abs_tol=1.e-9, rel_tol=0.):
+        raise ValueError("V25 requires a 200 Hz (0.005 s) native plant and feedback PD clock")
+    plant_cfg = spec["coupled_leg_plant"]
+    model_path = (root/plant_cfg["model_path"]).resolve()
+    if not model_path.is_file() or digest(model_path) != plant_cfg["model_sha256"]:
+        raise ValueError("real2sim coupled_leg_plant model differs from its contract hash")
+    model = json.loads(model_path.read_text())
+    model_spec = root/BUNDLE.relative_to(ROOT)/"model_spec.json"
+    if (model.get("schema") != "wheel-leg-coupled-plant-v1"
+            or model.get("joint_names") != ["L_joint1", "LL_joint1", "R_joint1", "RR_joint1"]
+            or model.get("motor_names") != ["left_hip", "left_knee", "right_hip", "right_knee"]
+            or model.get("spring_joint_names") != ["L_spring_slide", "R_spring_slide"]
+            or model.get("model_spec_sha256") != digest(model_spec)
+            or model.get("controller_compensation") is not False
+            or model.get("leg_friction_implementation") != "physx_native_static_dynamic_viscous"
+            or model.get("spring_slider_friction_implementation") != "physx_native_coulomb"
+            or model.get("spring_slider_damping_implementation") != "virtual_work_motor_projection_v1"):
+        raise ValueError("Unsupported or unaligned coupled leg plant model")
+    files_sha = model.get("files_sha256", {})
+    if not files_sha:
+        raise ValueError("Coupled leg plant must pin its source metadata files")
+    for rel, expected in files_sha.items():
+        target = (model_path.parent/rel).resolve()
+        if not target.is_relative_to(model_path.parent.resolve()) or not target.is_file() or digest(target) != expected:
+            raise ValueError("Coupled leg plant source changed: "+rel)
+    for key in ("armature_kg_m2", "static_friction_nm", "dynamic_friction_nm",
+                "viscous_friction_nm_s_per_rad", "torque_time_constant_ms"):
+        _validate_float_array(model.get(key), 4, key)
+    if any(s < d for s, d in zip(model["static_friction_nm"], model["dynamic_friction_nm"])):
+        raise ValueError("Coupled leg plant static friction must be at least dynamic friction")
+    if any(tc > 30. for tc in model["torque_time_constant_ms"]):
+        raise ValueError("Coupled leg plant torque time constant exceeds 30 ms")
+    _validate_float_array(model.get("spring_force_scale"), 2, "spring_force_scale", positive=True)
+    _validate_float_array(model.get("spring_force_offset_n"), 2, "spring_force_offset_n", allow_signed_bound=200.)
+    _validate_float_array(model.get("spring_slider_friction_n"), 2, "spring_slider_friction_n")
+    _validate_float_array(model.get("spring_slider_damping_n_s_per_m"), 2, "spring_slider_damping_n_s_per_m")
+    limit_nm = model.get("native_effort_limit_nm")
+    if not isinstance(limit_nm, (int, float)) or not math.isfinite(limit_nm) or limit_nm < 40.:
+        raise ValueError("Coupled leg plant native effort limit must be at least 40 Nm")
+
+    gas = spec["gas_spring_plant"]
+    if digest(root/gas["model_path"]) != gas["model_sha256"]:
+        raise ValueError("real2sim gas_spring_plant model differs from its contract hash")
+    if (gas.get("force_scale") != model["spring_force_scale"]
+            or gas.get("force_offset_n") != model["spring_force_offset_n"]
+            or gas.get("damping_implementation") != model["spring_slider_damping_implementation"]):
+        raise ValueError("V25 gas_spring_plant settings disagree with coupled leg plant")
+    _validate_unit_scale_range(gas.get("slider_friction_scale_range"), "slider_friction_scale_range")
+    _validate_unit_scale_range(gas.get("slider_damping_scale_range"), "slider_damping_scale_range")
+
+    arm = spec["leg_armature"]
+    if (arm.get("nominal_kg_m2") != model["armature_kg_m2"]
+            or any(not isinstance(arm.get(k), (int, float)) or not math.isfinite(arm[k]) or not 0. <= arm[k] < 1.
+                   for k in ("hip_fraction", "knee_fraction"))):
+        raise ValueError("V25 leg_armature disagrees with coupled leg plant")
+
+    fric = spec["leg_friction"]
+    if (fric.get("mode") != "native_physx_scaled"
+            or fric.get("native_effort_limit_nm") != limit_nm):
+        raise ValueError("V25 leg_friction requires native_physx_scaled matching model effort limit")
+    _validate_unit_scale_range(fric.get("scale_range"), "leg_friction.scale_range")
+
+    params = spec["leg_feedback"]["real_parameters"]
+    for name in ("velocity_filter_tau_ms", "feedback_age_ms", "actuation_delay_ms"):
+        row = params[name]
+        low, high = row["range"]
+        if not (math.isfinite(low) and 0. <= low <= row["nominal"] <= high):
+            raise ValueError("Invalid real2sim range: "+name)
+    tc_cfg = params.get("torque_time_constant_ms")
+    ground_cal = spec.get("ground_calibration")
+    if isinstance(tc_cfg, dict):
+        if not isinstance(ground_cal, dict) or not ground_cal.get("basis"):
+            raise ValueError("V25 dict torque_time_constant_ms requires ground_calibration provenance")
+        low, high = tc_cfg.get("range", (None, None))
+        nom = tc_cfg.get("nominal")
+        if isinstance(nom, (int, float)):
+            nom = [float(nom)] * 4
+        _validate_float_array(nom, 4, "torque_time_constant_ms.nominal")
+        if (not isinstance(low, (int, float)) or not isinstance(high, (int, float))
+                or not math.isfinite(low) or not math.isfinite(high)
+                or low < 0. or high > 30. or any(not low <= v <= high for v in nom)):
+            raise ValueError("Invalid V25 torque_time_constant_ms nominal/range bounds")
+    elif tc_cfg != model["torque_time_constant_ms"]:
+        raise ValueError("V25 torque_time_constant_ms disagrees with coupled leg plant")
+
+    if (pad := params.get("policy_action_delay_ms")) is not None:
+        if not isinstance(pad, dict) or "nominal" not in pad or "range" not in pad:
+            raise ValueError("Invalid policy_action_delay_ms configuration")
+        low, high = pad["range"]
+        nom = pad["nominal"]
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (low, nom, high)) or not 0. <= low <= nom <= high <= 25.:
+            raise ValueError("Invalid policy_action_delay_ms range")
+    if (replaces := params.get("policy_action_delay_replaces_frame_age")) is not None and not isinstance(replaces, bool):
+        raise ValueError("policy_action_delay_replaces_frame_age must be boolean")
+
+    loaded_eff = spec.get("loaded_torque_efficiency")
+    if loaded_eff is not None:
+        if not isinstance(loaded_eff, dict):
+            raise ValueError("Invalid loaded_torque_efficiency configuration")
+        _validate_float_array(loaded_eff.get("leg_nominal"), 4, "loaded_torque_efficiency.leg_nominal", positive=True)
+        _validate_float_array(loaded_eff.get("wheel_nominal"), 2, "loaded_torque_efficiency.wheel_nominal", positive=True)
+        if any(not 0.5 <= v <= 1.1 for v in [*loaded_eff["leg_nominal"], *loaded_eff["wheel_nominal"]]):
+            raise ValueError("loaded_torque_efficiency nominal values must stay within [0.5, 1.1]")
+
+    wheel_ground = spec.get("wheel_ground_dynamics")
+    if wheel_ground is not None:
+        if not isinstance(wheel_ground, dict):
+            raise ValueError("Invalid wheel_ground_dynamics configuration")
+        for key, max_hi in (("extra_actuation_delay_ms", 20.), ("torque_deadband_nm", 1.)):
+            row = wheel_ground.get(key)
+            if not isinstance(row, dict) or "nominal" not in row or "range" not in row:
+                raise ValueError(f"Invalid wheel_ground_dynamics.{key} configuration")
+            low, high = row["range"]
+            nom = row["nominal"]
+            if (not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (low, nom, high))
+                    or not 0. <= low <= nom <= high <= max_hi):
+                raise ValueError(f"Invalid wheel_ground_dynamics.{key} range")
+
+    wheel_cfg, encoder, wheel_quantum = _load_wheel_and_encoders(spec, root)
+    result = dict(
+        schema=spec["schema"],
+        contract_path=spec["contract_path"],
+        contract_file_sha256=spec["contract_file_sha256"],
+        physics_dt_s=spec["physics_dt_s"],
+        coupled_leg_plant=plant_cfg,
+        coupled_leg_model=model,
+        leg_feedback=spec["leg_feedback"],
+        leg_armature=arm,
+        leg_friction=fric,
+        gas_spring_plant=gas,
+        wheel_response=wheel_cfg,
+        wheel_source=spec["wheel_source"],
+        dm_feedback=encoder,
+        wheel_feedback=spec["wheel_feedback"],
+        wheel_speed_quantum_rad_s=wheel_quantum,
+    )
+    if loaded_eff is not None:
+        result["loaded_torque_efficiency"] = loaded_eff
+    if wheel_ground is not None:
+        result["wheel_ground_dynamics"] = wheel_ground
+    if ground_cal is not None:
+        result["ground_calibration"] = ground_cal
     return result
 
 
@@ -148,8 +330,128 @@ def sample_armature_scale(spec, count, amplitude, device):
     return 1.+amplitude*bound*torch.empty(count, 4, device=device).uniform_(-1., 1.)
 
 
+def sample_armature(spec, count, amplitude, device, default_base):
+    row = spec["leg_armature"]
+    if "nominal_kg_m2" in row:
+        base = torch.tensor(row["nominal_kg_m2"], device=device, dtype=torch.float32)
+    else:
+        base = float(default_base)
+    return base*sample_armature_scale(spec, count, amplitude, device)
+
+
+def sample_native_leg_friction(spec, count, amplitude, device):
+    """Per-env (static, dynamic, viscous) tensors of shape (count, 4) for PhysX."""
+    model = spec["coupled_leg_model"]
+    low, high = spec["leg_friction"]["scale_range"]
+    scale = sample((count, 4), 1., low, high, amplitude, device)
+    static = torch.tensor(model["static_friction_nm"], device=device, dtype=torch.float32) * scale
+    dynamic = torch.tensor(model["dynamic_friction_nm"], device=device, dtype=torch.float32) * scale
+    viscous = torch.tensor(model["viscous_friction_nm_s_per_rad"], device=device, dtype=torch.float32).expand(count, -1).clone()
+    return static, dynamic, viscous
+
+
+def sample_spring_dissipation(spec, count, amplitude, device):
+    """Per-env (slider_coulomb_n, slider_damping_n_s_per_m) tensors of shape (count, 2)."""
+    model = spec["coupled_leg_model"]
+    gas = spec["gas_spring_plant"]
+    f_lo, f_hi = gas["slider_friction_scale_range"]
+    d_lo, d_hi = gas["slider_damping_scale_range"]
+    f_scale = sample((count, 2), 1., f_lo, f_hi, amplitude, device)
+    d_scale = sample((count, 2), 1., d_lo, d_hi, amplitude, device)
+    friction = torch.tensor(model["spring_slider_friction_n"], device=device, dtype=torch.float32) * f_scale
+    damping = torch.tensor(model["spring_slider_damping_n_s_per_m"], device=device, dtype=torch.float32) * d_scale
+    return friction, damping
+
+
 def quantize_uniform(value, quantum):
     return torch.round(value/quantum)*quantum
+
+
+def loaded_torque_efficiency_nominal(spec, device):
+    """Return (1, 6) nominal motor efficiency in [LH, LK, LW, RH, RK, RW] ACTIVE order."""
+    eff = (spec or {}).get("loaded_torque_efficiency")
+    if not eff:
+        return torch.ones(1, 6, device=device, dtype=torch.float32)
+    leg = eff["leg_nominal"]
+    wheel = eff["wheel_nominal"]
+    return torch.tensor([[leg[0], leg[1], wheel[0], leg[2], leg[3], wheel[1]]], device=device, dtype=torch.float32)
+
+
+class PolicyActionDelay:
+    """Discrete 200 Hz queueing delay between policy submission and PD target consumption."""
+
+    def __init__(self, spec, count, device, physics_dt, amplitude):
+        if abs(physics_dt - spec["physics_dt_s"]) > 1.e-9:
+            raise ValueError("PolicyActionDelay requires aligned 200 Hz feedback clock")
+        params = spec["leg_feedback"]["real_parameters"]
+        row = params["policy_action_delay_ms"]
+        self.delay_ms = sample((count, 1), row["nominal"], *row["range"], amplitude, device)
+        self.delay_ticks = torch.round(self.delay_ms * 1.e-3 / physics_dt).long().clamp(0, MAX_POLICY_ACTION_TICKS).squeeze(-1)
+        self.replaces_policy_frame_age = bool(params.get("policy_action_delay_replaces_frame_age", False))
+        self.history_leg = torch.zeros(MAX_POLICY_ACTION_TICKS + 1, count, 4, device=device)
+        self.history_wheel = torch.zeros(MAX_POLICY_ACTION_TICKS + 1, count, 2, device=device)
+        self.pending = torch.ones(count, dtype=torch.bool, device=device)
+        self._env_ids = torch.arange(count, device=device, dtype=torch.long)
+
+    def reset(self, env_ids):
+        self.pending[env_ids] = True
+        self.history_leg[:, env_ids] = 0.
+        self.history_wheel[:, env_ids] = 0.
+
+    def apply(self, leg_actions, wheel_actions):
+        pend = self.pending.nonzero().flatten()
+        if len(pend):
+            self.history_leg[:, pend] = leg_actions[pend]
+            self.history_wheel[:, pend] = wheel_actions[pend]
+            self.pending[pend] = False
+        self.history_leg = torch.cat((leg_actions[None], self.history_leg[:-1]))
+        self.history_wheel = torch.cat((wheel_actions[None], self.history_wheel[:-1]))
+        return self.history_leg[self.delay_ticks, self._env_ids], self.history_wheel[self.delay_ticks, self._env_ids]
+
+    def summary(self):
+        stats = lambda x: [float(x.min()), float(x.mean()), float(x.max())]
+        return dict(
+            delay_ms=stats(self.delay_ms),
+            delay_ticks=stats(self.delay_ticks.float()),
+            replaces_policy_frame_age=self.replaces_policy_frame_age,
+        )
+
+
+class WheelGroundDynamics:
+    """Loaded ground wheel actuation lag and backlash/stiction deadband on L/R wheel torque."""
+
+    def __init__(self, spec, count, device, physics_dt, amplitude):
+        if abs(physics_dt - spec["physics_dt_s"]) > 1.e-9:
+            raise ValueError("WheelGroundDynamics requires aligned 200 Hz feedback clock")
+        cfg = spec["wheel_ground_dynamics"]
+        d_row = cfg["extra_actuation_delay_ms"]
+        b_row = cfg["torque_deadband_nm"]
+        self.delay_ms = sample((count, 2), d_row["nominal"], *d_row["range"], amplitude, device)
+        self.deadband_nm = sample((count, 2), b_row["nominal"], *b_row["range"], amplitude, device)
+        self.delay_ticks = (self.delay_ms * 1.e-3 / physics_dt).clamp(0., float(MAX_WHEEL_GROUND_DELAY_TICKS))
+        self.history = torch.zeros(MAX_WHEEL_GROUND_DELAY_TICKS + 2, count, 2, device=device)
+        self._env_ids = torch.arange(count, device=device, dtype=torch.long)[:, None]
+        self._axis_ids = torch.arange(2, device=device, dtype=torch.long)[None, :]
+
+    def reset(self, env_ids):
+        self.history[:, env_ids] = 0.
+
+    def apply(self, torque):
+        self.history = torch.cat((torque[None], self.history[:-1]))
+        idx0 = self.delay_ticks.floor().long().clamp(0, MAX_WHEEL_GROUND_DELAY_TICKS)
+        weight = self.delay_ticks - idx0.to(self.delay_ticks.dtype)
+        first = self.history[idx0, self._env_ids, self._axis_ids]
+        second = self.history[idx0 + 1, self._env_ids, self._axis_ids]
+        delayed = (1. - weight) * first + weight * second
+        return delayed.sign() * (delayed.abs() - self.deadband_nm).clamp_min(0.)
+
+    def summary(self):
+        stats = lambda x: [float(x.min()), float(x.mean()), float(x.max())]
+        return dict(
+            extra_actuation_delay_ms=stats(self.delay_ms),
+            extra_delay_ticks=stats(self.delay_ticks),
+            torque_deadband_nm=stats(self.deadband_nm),
+        )
 
 
 class LegFeedbackTiming:
@@ -172,23 +474,45 @@ class LegFeedbackTiming:
         self.alpha = 1.-torch.exp(-physics_dt/tau)
         self.feedback_ticks = ((self.age_ms+m["zoh_equivalent_ms"])*1e-3/physics_dt).clamp(0., MAX_FEEDBACK_TICKS)
         self.observation_ticks = (self.age_ms*1e-3/physics_dt).clamp(0., 1.)
-        self.actuation_ticks = (self.act_ms*1e-3/physics_dt).clamp(0., 1.)
+        self.actuation_ticks = (self.act_ms*1e-3/physics_dt).clamp(0., MAX_ACTUATION_TICKS)
         self.quantum = float(p["velocity_quantum_rad_s"])
         self.position_quantum = self.velocity_limit = None
         if (encoder := spec.get("dm_feedback")) is not None:
             self.position_quantum = 2.*encoder["position_range_rad"]/((1 << encoder["position_bits"])-1)
             self.velocity_limit = float(encoder["velocity_range_rad_s"])
             self.quantum = 2.*self.velocity_limit/((1 << encoder["velocity_bits"])-1)
+        self.torque_tc_cfg = p.get("torque_time_constant_ms")
+        self.torque_tc_ms = None
+        self.torque_decay = None
+        if isinstance(self.torque_tc_cfg, dict):
+            nom = self.torque_tc_cfg["nominal"]
+            if isinstance(nom, (int, float)):
+                nom = [float(nom)] * 4
+            lo, hi = self.torque_tc_cfg["range"]
+            self.torque_tc_ms = sample((count, 4), nom, [lo] * 4, [hi] * 4, amplitude, device)
+            tau_s = self.torque_tc_ms * 1.e-3
+            decay = torch.where(tau_s > 0., torch.exp(-physics_dt / tau_s.clamp_min(1.e-9)), torch.zeros_like(tau_s))
+            if bool((decay > 0.).any()):
+                self.torque_decay = decay
+        elif self.torque_tc_cfg is not None:
+            self.torque_tc_ms = list(self.torque_tc_cfg)
+            tau_s = torch.tensor(self.torque_tc_ms, device=device, dtype=torch.float32).unsqueeze(0) * 1.e-3
+            decay = torch.where(tau_s > 0., torch.exp(-physics_dt / tau_s.clamp_min(1.e-9)), torch.zeros_like(tau_s))
+            if bool((decay > 0.).any()):
+                self.torque_decay = decay
         self.filtered = torch.zeros(count, 4, device=device)
         self.history_q = torch.zeros(3, count, 4, device=device)  # index 0 newest
         self.history_v = torch.zeros_like(self.history_q)
-        self.previous_torque = torch.zeros(count, 4, device=device)
+        self.history_torque = torch.zeros(int(MAX_ACTUATION_TICKS) + 1, count, 4, device=device)
+        self.filtered_torque = torch.zeros(count, 4, device=device)
         self.pending = torch.ones(count, dtype=torch.bool, device=device)
 
     def reset(self, env_ids):
         # State is re-seeded lazily from the first post-reset sample, after
         # every subclass has finished writing its reset pose.
         self.pending[env_ids] = True
+        self.history_torque[:, env_ids] = 0.
+        self.filtered_torque[env_ids] = 0.
 
     def quantize(self, value):
         if self.velocity_limit is not None:
@@ -203,11 +527,15 @@ class LegFeedbackTiming:
 
     @staticmethod
     def interpolate(history, ticks):
-        index = ticks.floor().clamp(0., MAX_FEEDBACK_TICKS-1.)
-        weight = ticks-index
-        first = torch.where(index < .5, history[0], history[1])
-        second = torch.where(index < .5, history[1], history[2])
-        return (1.-weight)*first+weight*second
+        max_idx = float(history.shape[0] - 2)
+        index = ticks.floor().clamp(0., max_idx)
+        weight = ticks - index
+        idx0 = index.reshape(-1).long()
+        idx1 = idx0 + 1
+        batch = torch.arange(history.shape[1], device=history.device, dtype=torch.long)
+        first = history[idx0, batch]
+        second = history[idx1, batch]
+        return (1. - weight) * first + weight * second
 
     def _seed(self, q, dq):
         ids = self.pending.nonzero().flatten()
@@ -215,7 +543,8 @@ class LegFeedbackTiming:
             self.filtered[ids] = dq[ids]
             self.history_q[:, ids] = q[ids]
             self.history_v[:, ids] = dq[ids]
-            self.previous_torque[ids] = 0.
+            self.history_torque[:, ids] = 0.
+            self.filtered_torque[ids] = 0.
             self.pending[ids] = False
 
     def update(self, q, dq):
@@ -242,9 +571,11 @@ class LegFeedbackTiming:
         return torch.where(self.pending[:, None], current, sample)
 
     def actuate(self, torque):
-        b = self.actuation_ticks
-        applied = (1.-b)*torque+b*self.previous_torque
-        self.previous_torque = torque.clone()
+        self.history_torque = torch.cat((torque[None], self.history_torque[:-1]))
+        applied = self.interpolate(self.history_torque, self.actuation_ticks)
+        if self.torque_decay is not None:
+            self.filtered_torque = self.torque_decay*self.filtered_torque + (1.-self.torque_decay)*applied
+            return self.filtered_torque
         return applied
 
     def summary(self):
@@ -252,6 +583,10 @@ class LegFeedbackTiming:
         result = dict(velocity_filter_tau_ms=stats(self.tau_ms), feedback_age_ms=stats(self.age_ms),
                       actuation_delay_ms=stats(self.act_ms), feedback_delay_ticks=stats(self.feedback_ticks),
                       actuation_delay_ticks=stats(self.actuation_ticks), velocity_quantum_rad_s=self.quantum)
+        if isinstance(self.torque_tc_ms, torch.Tensor):
+            result["torque_time_constant_ms"] = stats(self.torque_tc_ms)
+        elif self.torque_tc_ms is not None:
+            result["torque_time_constant_ms"] = list(self.torque_tc_ms)
         if self.position_quantum is not None:
             result.update(position_quantum_rad=self.position_quantum, velocity_full_scale_rad_s=self.velocity_limit)
         return result

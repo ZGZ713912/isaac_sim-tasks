@@ -132,6 +132,17 @@ class GasSpringCompensation:
             force_n=self.last["axial_force_n"]*valid, weight=self.gain*valid.to(q.dtype),
             extrapolated=self.last["outside_identified"] & valid)
 
+    def slider_jacobian(self, q):
+        """Return (..., 2, 2) spring length Jacobian d(length)/dq for left/right (hip, aux)."""
+        if q.shape[-1] != 4:
+            raise ValueError("Slider Jacobian requires four active model angles")
+        deltas = (q[..., 1] - q[..., 0], q[..., 2] - q[..., 3])
+        jacobians = [self.interpolate(row["delta_rad"], row["length_jacobian_m_per_rad"], delta)
+                     for delta, row in zip(deltas, self.sides)]
+        stacked = torch.stack(jacobians, dim=-2)
+        finite = torch.isfinite(q).all(-1, keepdim=True).unsqueeze(-1)
+        return torch.where(finite, stacked, float("nan"))
+
     def _evaluate(self, q):
         deltas = (q[..., 1] - q[..., 0], q[..., 2] - q[..., 3])
         efforts, betas, forces, compressions, jacobians, validities, extrapolated = [], [], [], [], [], [], []
