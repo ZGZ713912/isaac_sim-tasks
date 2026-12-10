@@ -111,10 +111,8 @@ def main():
     rigid_course = args.training_profile in RIGID_PROFILES
     step_up_course = args.training_profile in (STEP_UP_PROFILE, FULL_CURRICULUM_PROFILE)
     from wheeled_tasks.wheelbipe_port.training_contract import (
-        constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,CONSTRAINT_DIAGNOSTIC_SCOPE,
-        projection_penalty,
-        resolve_leg_pd_gains,
-        target_overtravel_rad,
+        DEFAULT_LEG_ARMATURE_KG_M2, constraint_limit_m, check_constraint_gap, leg_armature_kg_m2,
+        CONSTRAINT_DIAGNOSTIC_SCOPE, projection_penalty, resolve_leg_pd_gains, target_overtravel_rad,
     )
     try:
         step_up = dict(step_up_fraction=args.step_up_fraction, step_up_noise_std=args.step_up_noise_std)
@@ -158,6 +156,13 @@ def main():
             args.leg_target_overtravel_rad = target_overtravel_rad(args.leg_target_overtravel_rad)
         gap_limit = constraint_limit_m(args.max_constraint_gap_mm)
         args.leg_armature = leg_armature_kg_m2(args.leg_armature)
+        if "real2sim" in profile:
+            from wheeled_tasks.wheelbipe_port.real2sim import V25_COUPLED_SCHEMA, load as load_real2sim
+            contract = load_real2sim(profile["real2sim"])
+            if (contract.get("schema") == V25_COUPLED_SCHEMA
+                    and "nominal_kg_m2" in contract.get("leg_armature", {})
+                    and args.leg_armature != DEFAULT_LEG_ARMATURE_KG_M2):
+                raise ValueError("Per-axis leg armature is pinned by the V25 real2sim contract; omit --leg-armature")
         args.leg_target_projection_penalty = projection_penalty(args.leg_target_projection_penalty)
         args.leg_kp,args.leg_kd = resolve_leg_pd_gains(args.leg_kp,args.leg_kd)
         solver = solver_settings(profile,solver_type=args.solver_type,position_iterations=args.solver_position_iterations,
@@ -340,7 +345,10 @@ def main():
             default_joint_pos=env.robot.data.default_joint_pos[0].cpu().tolist(),
             leg_action_scale=env.leg_action_scale,wheel_action_scale=env.wheel_action_scale,
             policy_dt_s=env.step_dt,physics_dt_s=env.physics_dt,feedback_dt_s=env.feedback_dt,domain=env.domain_receipt,
-            leg_armature_kg_m2=args.leg_armature,leg_armature_joint_names=[ACTIVE[i] for i in (0,1,3,4)],
+            leg_armature_kg_m2=(cfg.port_real2sim["leg_armature"]["nominal_kg_m2"]
+                if cfg.port_real2sim and "nominal_kg_m2" in cfg.port_real2sim.get("leg_armature", {})
+                else args.leg_armature),
+            leg_armature_joint_names=[ACTIVE[i] for i in (0,1,3,4)],
             leg_kp_Nm_per_rad=env.control.settings["leg_kp"],
             leg_kd_Nm_per_rad_s=env.control.settings["leg_kd"],
             leg_armature_native_readback_kg_m2=leg_armatures[0].cpu().tolist(),
@@ -361,7 +369,8 @@ def main():
             joint_velocity_guard_scope="asset solver guard; not an identified motor-speed limit",
             spring_model_sha256=env.control.gas_compensation.cfg["model_sha256"],
             wheel_model_sha256=env.wheel_response.cfg["model_sha256"],
-            friction_model_sha256=env.leg_friction.cfg["model_sha256"],
+            friction_model_sha256=(env.leg_friction.cfg["model_sha256"] if env.leg_friction.enabled
+                else cfg.port_real2sim["coupled_leg_plant"]["model_sha256"]),
             gimbal="CAD mass retained; both joints fixed at zero",
             training_profile=args.training_profile,
             training_profile_sha256=getattr(cfg,"port_profile_sha256",None),

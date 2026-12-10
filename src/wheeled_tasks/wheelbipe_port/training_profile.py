@@ -12,7 +12,8 @@ STEP_UP_PROFILE = "foundation-jump-v15"
 FULL_CURRICULUM_PROFILE = "foundation-jump-v20"
 MOTION_JUMP_PROFILE = "foundation-jump-v23"
 ZERO_HOLD_PROFILE = "foundation-jump-v24"
-FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE)
+REAL2SIM_V25_PROFILE = "foundation-jump-v25"
+FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE, REAL2SIM_V25_PROFILE)
 RIGID_PROFILES = (FULL_CURRICULUM_PROFILE, *FLAT_MOTION_PROFILES)
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
@@ -32,7 +33,8 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  STEP_UP_PROFILE: PROFILE_PATH.with_name("wheelbipe_foundation_jump_v15.json"),
                  FULL_CURRICULUM_PROFILE: PROFILE_PATH.with_name("wheelbipe_full_curriculum_v20.json"),
                  MOTION_JUMP_PROFILE: PROFILE_PATH.with_name("wheelbipe_motion_jump_v23.json"),
-                 ZERO_HOLD_PROFILE: PROFILE_PATH.with_name("wheelbipe_zero_hold_v24.json")}
+                 ZERO_HOLD_PROFILE: PROFILE_PATH.with_name("wheelbipe_zero_hold_v24.json"),
+                 REAL2SIM_V25_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v25.json")}
 SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE, *FLAT_MOTION_PROFILES)
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
@@ -143,6 +145,12 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             terrain["terrain_reward_weights"].items() if key.startswith("step_down_")})
         spec["tasks"].append("step_down")
         spec.update(overlay, status="zero_hold_unqualified")
+    if name == REAL2SIM_V25_PROFILE:
+        overlay = spec
+        if overlay["schema"] != "wheelbipe-coupled-real2sim-v25" or overlay["base_profile"] != ZERO_HOLD_PROFILE:
+            raise ValueError("V25 requires the V24 zero-hold and step-down course as its base")
+        spec = specification(ZERO_HOLD_PROFILE)
+        spec.update(overlay, status="real2sim_v25_unqualified")
     if course_updates is None:
         return spec
     if name not in SCALABLE or type(course_updates) is not int or course_updates <= 0:
@@ -278,12 +286,13 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
                 or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
             raise ValueError(f"{name} requires the complete V11 real2sim calibration contract")
     elif name in RIGID_PROFILES:
-        from .real2sim import V20_RIGID_SCHEMA
+        from .real2sim import V20_RIGID_SCHEMA, V25_COUPLED_SCHEMA
+        expected_schema = V25_COUPLED_SCHEMA if name == REAL2SIM_V25_PROFILE else V20_RIGID_SCHEMA
         calibration = cfg.port_real2sim or {}
-        if (calibration.get("schema") != V20_RIGID_SCHEMA
+        if (calibration.get("schema") != expected_schema
                 or spec["native_physics_hz"] != spec["feedback_pd_hz"]
                 or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
-            raise ValueError(f"{name} requires the rigid identified drivetrain at its 200 Hz feedback clock")
+            raise ValueError(f"{name} requires its declared rigid identified drivetrain at its 200 Hz feedback clock")
     cfg.port_ppo_overrides = dict(spec.get("ppo_overrides", {}))
     if set(cfg.port_ppo_overrides) - {"init_noise_std"}:
         raise ValueError("Only the declared PPO init_noise_std override is supported")
