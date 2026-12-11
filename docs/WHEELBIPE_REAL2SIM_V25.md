@@ -31,7 +31,8 @@
 1. **电机惯量与摩擦原生写入 PhysX**：训练初始化时直接写入 `robot.write_joint_armature_to_sim` 与 `robot.write_joint_friction_coefficient_to_sim`（并在初始化阶段读回校验），关闭 Python 侧 `LegMotorFriction` 以避免重复叠加阻力。`legs_act` 原生力矩上限设为 `60.0 N·m`，策略与 PD 出口电控力矩仍严格限幅在 `±40.0 N·m`。
 2. **气簧库仑与粘性阻尼分离建模**：`*_spring_slide` 写入原生库仑摩擦 `[15.9845, 16.6151]` N（`viscous_friction = 0`），而轴向粘性阻尼通过经认证 CAD 闭链雅可比 `GasSpringCompensation.slider_jacobian(q)` 精确投影到四主动轴（$\tau_{\text{damp}} = -c_s J_s^T (J_s \dot{q}_{\text{leg}})$）。该方式在 1 kHz 下与滑块阻尼动力学等价，同时在 200 Hz TGS 64/0 GPU 训练环境下保持数值无条件稳定；TensorBoard 记录 `Port/spring_damping_abs_mean_Nm`。
 3. **域随机化与兼容性**：`nominal` 车道或 `--randomization-strength 0` 保持上述标定名义值；`requested` 车道按合同对电机摩擦（`[0.85, 1.2]`）、滑块库仑摩擦（`[0.8, 1.2]`）、滑块粘性阻尼（`[0.85, 1.15]`）和分轴惯量（髋 ±6%、膝 ±20%）做独立缩放，并保持 `static_friction_nm >= dynamic_friction_nm`。历史 `v1`–`v24` 课程与合同完全保持原样。
-4. **后续版本复用**：V25 之后的课程配置只要在 JSON 中声明 `"real2sim": "contracts/wheelbipe_real2sim_v25.json"`（并在 `training_profile.py` 按同类规则校验 `V25_COUPLED_SCHEMA`），即可直接继承该辨识模型与物理管线，无需指定 `--leg-armature`。
+4. **V25 滞后兼容重整定 PD 参数（Phase 2 锁定）**：`foundation-jump-v25` 通过 [wheelbipe_coupled_real2sim_v25.json](../contracts/wheelbipe_coupled_real2sim_v25.json) 将 `200 Hz` 关节 PD 由 V24 的 `(hip: 90/3.0, knee: 28/0.95)` 调整为 **`(hip: 65.0/2.2, knee: 60.0/1.8)`**：膝关节刚度提升 114% 以压缩摩擦死区与着地冲击下陷，同时结合 `5 ms` 速度 EMA 滤波、反馈/下发滞后及 `6–10 ms` 电机力矩滞后压低 `Kd` 避开 `10–15 Hz` 负阻尼自激，并下调轻惯量髋轴 `Kp` 以消除 `8.6–11.4 Hz` 振颤。注意：**旧 V24 检查点（基于 `90/28` 训练）不可直接加载本组新 PD 上车，须随 Phase 4 从零重训。**
+5. **后续版本复用**：V25 之后的课程配置只要在 JSON 中声明 `"real2sim": "contracts/wheelbipe_real2sim_v25.json"`（并在 `training_profile.py` 按同类规则校验 `V25_COUPLED_SCHEMA`），即可直接继承该辨识模型与物理管线，无需指定 `--leg-armature`。
 
 ## 启动与评测示例
 

@@ -290,8 +290,15 @@ def test_v25_profile_inherits_v24_and_leaves_v24_untouched():
     v25 = specification(REAL2SIM_V25_PROFILE)
     assert v24["real2sim"] == "contracts/wheelbipe_real2sim_v20.json"
     assert v25["real2sim"] == V25_CONTRACT
-    for key in ("tasks", "task_fractions", "phases", "step_down", "control", "motion", "jump", "advantage_normalization"):
+    assert v24["control"]["leg_kp_nm_per_rad"] == {"hip": 90.0, "knee": 28.0}
+    assert v24["control"]["leg_kd_nm_s_per_rad"] == {"hip": 3.0, "knee": 0.95}
+    assert v25["control"]["leg_kp_nm_per_rad"] == {"hip": 65.0, "knee": 60.0}
+    assert v25["control"]["leg_kd_nm_s_per_rad"] == {"hip": 2.2, "knee": 1.8}
+    for key in ("tasks", "task_fractions", "phases", "step_down", "motion", "jump", "advantage_normalization"):
         assert v25[key] == v24[key], key
+    for key in v24["control"]:
+        if key not in ("leg_kp_nm_per_rad", "leg_kd_nm_s_per_rad"):
+            assert v25["control"][key] == v24["control"][key], key
 
     v25_scaled = specification(REAL2SIM_V25_PROFILE, 1200)
     v24_scaled = specification(ZERO_HOLD_PROFILE, 1200)
