@@ -2,10 +2,21 @@
   "schema": "wheelbipe-coupled-real2sim-v25",
   "base_profile": "foundation-jump-v24",
   "real2sim": "contracts/wheelbipe_real2sim_v25.json",
+  "control_overrides": {
+    "leg_kp_nm_per_rad": {
+      "hip": 65.0,
+      "knee": 60.0
+    },
+    "leg_kd_nm_s_per_rad": {
+      "hip": 2.2,
+      "knee": 1.8
+    }
+  },
   "changes": [
     "Replace the historical v3.2 leg plant with contracts/wheelbipe_real2sim_v25.json (2026-12-10 coupled vertical-stand identification).",
     "Apply identified per-axis leg armature, static/dynamic/viscous joint friction, and spring slider Coulomb friction natively in PhysX, and disable Python residual leg Coulomb friction.",
     "Apply identified gas-spring force scaling (left 1.01509, right 1.04674) and virtual-work CAD-Jacobian slider viscous damping (left 205.7, right 196.19 N*s/m) for stability at 200 Hz TGS 64/0.",
-    "Preserve V24 task quotas, split PD gains, zero-speed tracking, step-down curriculum, and per-task advantage normalization as the baseline for V25 and future profiles."
+    "Retune split PD gains to delay/filter-compatible (hip: Kp=65.0, Kd=2.2; knee: Kp=60.0, Kd=1.8), more than doubling knee stiffness (+114%) while avoiding 5 ms velocity-EMA + 6-10 ms torque-lag chatter.",
+    "Preserve V24 task quotas, zero-speed tracking, step-down curriculum, and per-task advantage normalization as the baseline for V25 and future profiles."
   ]
 }

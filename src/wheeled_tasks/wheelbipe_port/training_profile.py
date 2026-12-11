@@ -150,6 +150,8 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         if overlay["schema"] != "wheelbipe-coupled-real2sim-v25" or overlay["base_profile"] != ZERO_HOLD_PROFILE:
             raise ValueError("V25 requires the V24 zero-hold and step-down course as its base")
         spec = specification(ZERO_HOLD_PROFILE)
+        if "control_overrides" in overlay:
+            spec["control"].update(overlay.pop("control_overrides"))
         spec.update(overlay, status="real2sim_v25_unqualified")
     if course_updates is None:
         return spec
