@@ -1,0 +1,101 @@
+{
+  "schema": "wheelbipe-perceptive-locomotion-v101-v1",
+  "plant_profile": "foundation-jump-v24",
+  "physics_hz": 200,
+  "policy_hz": 50,
+  "proprio_frame_dim": 35,
+  "proprio_history_frames": 10,
+  "tof_history_frames": 16,
+  "sensor_dropout": 0.02,
+  "standing_height_m": 0.305,
+  "landing_target_m": 0.12,
+  "rollable_step_limit_m": 0.08,
+  "terrain_width_m": 1.6,
+  "deck_depth_m": 1.6,
+  "ramp_length_m": 1.25,
+  "curriculum_levels": 10,
+  "elevation_map": {
+    "x_range_m": [-0.40, 1.40],
+    "y_range_m": [-0.30, 0.30],
+    "resolution_m": 0.04,
+    "confidence_half_life_s": 1.5,
+    "slip_decay_rate": 0.5,
+    "airborne_decay_rate": 2.0,
+    "height_ema_alpha": 0.65,
+    "max_age_s": 3.0,
+    "wheel_y_m": [0.22, -0.22],
+    "profile_x_range_m": [-0.15, 0.90],
+    "profile_step_m": 0.03
+  },
+  "terrain": {
+    "flat": [0.0, 0.0],
+    "flat_jump": [0.0, 0.0],
+    "slope_up": [2.0, 15.0],
+    "slope_down": [2.0, 15.0],
+    "step_down": [0.03, 0.20],
+    "step_up": [0.03, 0.24]
+  },
+  "course": {
+    "approach_speed_m_s": {
+      "flat": [0.0, 1.5],
+      "flat_jump": [0.0, 1.2],
+      "slope_up": [0.35, 1.2],
+      "slope_down": [0.35, 1.1],
+      "step_down": [0.35, 1.0],
+      "step_up": [0.45, 1.4]
+    },
+    "start_distance_m": [1.05, 1.85],
+    "spawn_yaw_deg": 12.0,
+    "no_permit_step_fraction": 0.20,
+    "episode_seconds": 7.0,
+    "level_up_threshold": 0.70,
+    "level_down_threshold": 0.30
+  },
+  "safety_guard": {
+    "max_joint_speed_rad_s": 120.0,
+    "max_slider_speed_m_s": 25.0,
+    "max_body_ang_vel_rad_s": 40.0,
+    "max_constraint_gap_m": 0.05
+  },
+  "continuous_weights": {
+    "tracking": 1.6,
+    "heading": 0.6,
+    "progress": 1.0,
+    "posture": 1.0,
+    "height_tracking": 0.6,
+    "action_rate": -0.05,
+    "effort": -0.02,
+    "projection": -0.5,
+    "clearance_progress": 2.5,
+    "flat_jump_air": 1.8,
+    "down_descent": -0.6,
+    "down_impact": -0.4,
+    "slope_slip": -0.35,
+    "unwanted_air": -0.5
+  },
+  "event_weights": {
+    "touchdown_margin": 4.5,
+    "edge_risk": -4.0,
+    "safe_stop": 5.0,
+    "flat_jump_success": 6.0,
+    "success": 8.0,
+    "collision": -4.0,
+    "failure": -8.0
+  },
+  "ppo": {
+    "steps_per_env": 24,
+    "epochs": 4,
+    "mini_batches": 4,
+    "learning_rate": 0.0003,
+    "desired_kl": 0.01,
+    "gamma": 0.99,
+    "lam": 0.95,
+    "value_loss_coef": 2.0,
+    "entropy_coef_start": 0.005,
+    "entropy_coef_end": 0.0005,
+    "aux_loss_coef": 0.5,
+    "initial_std": 0.5,
+    "min_std": 0.05,
+    "max_std": 0.80
+  }
+}

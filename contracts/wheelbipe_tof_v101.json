@@ -1,0 +1,18 @@
+{
+  "schema": "wheelbipe-tof-array-v101-v1",
+  "rows": 8,
+  "columns": 8,
+  "horizontal_fov_deg": 45.0,
+  "vertical_fov_deg": 45.0,
+  "nominal_diagonal_fov_deg": 63.0,
+  "projection": "rectilinear_zone_centers_from_horizontal_and_vertical_fov",
+  "radial_range_m": [0.015, 2.5],
+  "additive_uniform_error_m": 0.015,
+  "sample_hz": 15.0,
+  "transport_delay_s": 0.001,
+  "delay_jitter_s": 0.0,
+  "max_additional_frame_age_s": 0.10,
+  "history_frames": 16,
+  "position_m": [0.267, 0.0, -0.123],
+  "pitch_down_deg": -6.0
+}
