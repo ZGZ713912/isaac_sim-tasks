@@ -294,8 +294,15 @@ def test_v25_profile_inherits_v24_and_leaves_v24_untouched():
     assert v24["control"]["leg_kd_nm_s_per_rad"] == {"hip": 3.0, "knee": 0.95}
     assert v25["control"]["leg_kp_nm_per_rad"] == {"hip": 65.0, "knee": 60.0}
     assert v25["control"]["leg_kd_nm_s_per_rad"] == {"hip": 2.2, "knee": 1.8}
-    for key in ("tasks", "task_fractions", "phases", "step_down", "motion", "jump", "advantage_normalization"):
+    for key in ("tasks", "task_fractions", "step_down", "advantage_normalization"):
         assert v25[key] == v24[key], key
+    assert v25["phases"][1]["height_range_m"] == [0.23, 0.42]
+    assert v25["level"]["roll_deadband_deg"] == 1.5
+    assert v25["position_hold"]["hold_sigma_m"] == 0.05
+    assert v25["motion"]["zero_speed_tracking"]["tracking_sigma_m_s"] == 0.06
+    assert v25["jump"]["air_alignment_scale"] == 0.5
+    assert v25["body_ringing"]["bands_hz"] == [[1.0, 5.5], [5.5, 14.0]]
+    assert v25["body_ringing"]["reward_weights"]["chassis_pitch_ringing"] == -0.85
     for key in v24["control"]:
         if key not in ("leg_kp_nm_per_rad", "leg_kd_nm_s_per_rad"):
             assert v25["control"][key] == v24["control"][key], key
@@ -311,6 +318,9 @@ def test_v25_profile_inherits_v24_and_leaves_v24_untouched():
     configure_profile(cfg_v25, REAL2SIM_V25_PROFILE)
     assert cfg_v24.port_real2sim["schema"] == real2sim.V20_RIGID_SCHEMA
     assert cfg_v25.port_real2sim["schema"] == real2sim.V25_COUPLED_SCHEMA
+    assert cfg_v25.port_real2sim["ground_friction_range"] == [0.2, 0.55]
+    assert cfg_v25.rewards["chassis_pitch_ringing"] == -0.85
+    assert cfg_v25.rewards["level_roll"] == -1.0
 
     grid = scenario_grid("step_down", tasks=v25["tasks"], step_down_cfg=v25["step_down"])
     assert len(grid) == 7 * 3 * 9

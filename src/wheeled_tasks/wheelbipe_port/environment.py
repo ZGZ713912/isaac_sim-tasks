@@ -266,7 +266,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self.wheel_response.inertia = self.wheel_response.inertia*scale
         materials = view.get_material_properties().clone()
         wheel_shapes = self._get_material_indices([".*_wheel_link"])
-        low,high = ref["ground_friction_range"]
+        low,high = calibration.get("ground_friction_range") or ref["ground_friction_range"]
         if profile["ground_friction"] and strength>0.:
             midpoint = .5*(low+high)
             coefficient = midpoint+torch.empty(self.num_envs,1).uniform_(low-midpoint,high-midpoint)*strength
@@ -393,6 +393,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 policy_age_replaced_by_subframe_delay=bool(self.policy_action_delay is not None and self.policy_action_delay.replaces_policy_frame_age),
                 loaded_torque_efficiency=spec.get("loaded_torque_efficiency"),
                 chassis_calibration=getattr(self, "_chassis_calibration_receipt", None),
+                ground_friction_range=spec.get("ground_friction_range"),
                 ground_calibration=spec.get("ground_calibration"),
                 leg_static_friction_nm={name:stats(stat[:,i]) for i,name in enumerate(("left_hip","left_knee","right_hip","right_knee"))},
                 leg_dynamic_friction_nm={name:stats(dyn[:,i]) for i,name in enumerate(("left_hip","left_knee","right_hip","right_knee"))},

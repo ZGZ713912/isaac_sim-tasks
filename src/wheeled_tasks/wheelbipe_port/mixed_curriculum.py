@@ -37,13 +37,14 @@ def reward_names(spec):
     if "supported_push_tracking" in spec["jump"]:
         sequence += ("jump_push_tracking",)
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
+    body_ringing = tuple(spec.get("body_ringing", {}).get("reward_weights", {}))
     cornering = tuple(spec.get("cornering", {}).get("reward_weights", {}))
     platform = PLATFORM_REWARD_NAMES if "platform" in tasks_for(spec) else ()
     if "step_up" in spec.get("platform", {}):
         from .step_up import STEP_UP_REWARD_NAMES
         platform = STEP_UP_REWARD_NAMES
     return (REWARD_NAMES+sequence+platform
-        +tuple(spec.get("terrain_reward_weights", {}))+tuple(spec.get("motion_reward_weights", {}))+oscillation+cornering)
+        +tuple(spec.get("terrain_reward_weights", {}))+tuple(spec.get("motion_reward_weights", {}))+oscillation+body_ringing+cornering)
 
 
 def _validate_extensions(spec):
@@ -129,6 +130,9 @@ def validate(spec):
     if "oscillation" in spec:
         from .oscillation import validate_oscillation
         validate_oscillation(spec["oscillation"])
+    if "body_ringing" in spec:
+        from .body_ringing import validate_body_ringing
+        validate_body_ringing(spec["body_ringing"], 1. / spec["feedback_pd_hz"])
     if "cornering" in spec:
         from .cornering import validate_cornering
         validate_cornering(spec)

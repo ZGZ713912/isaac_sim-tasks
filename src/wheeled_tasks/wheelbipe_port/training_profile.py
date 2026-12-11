@@ -146,12 +146,39 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         spec["tasks"].append("step_down")
         spec.update(overlay, status="zero_hold_unqualified")
     if name == REAL2SIM_V25_PROFILE:
-        overlay = spec
+        overlay = deepcopy(spec)
         if overlay["schema"] != "wheelbipe-coupled-real2sim-v25" or overlay["base_profile"] != ZERO_HOLD_PROFILE:
             raise ValueError("V25 requires the V24 zero-hold and step-down course as its base")
         spec = specification(ZERO_HOLD_PROFILE)
         if "control_overrides" in overlay:
             spec["control"].update(overlay.pop("control_overrides"))
+        if "reward_overrides" in overlay:
+            spec["reward_overrides"].update(overlay.pop("reward_overrides"))
+        if "terrain_reward_weights_overrides" in overlay:
+            spec["terrain_reward_weights"].update(overlay.pop("terrain_reward_weights_overrides"))
+        if "level_overrides" in overlay:
+            spec["level"].update(overlay.pop("level_overrides"))
+        if "position_hold_overrides" in overlay:
+            hold_ov = overlay.pop("position_hold_overrides")
+            if "lane_scale" in hold_ov:
+                spec["position_hold"]["lane_scale"].update(hold_ov.pop("lane_scale"))
+            spec["position_hold"].update(hold_ov)
+        if "motion_overrides" in overlay:
+            mot_ov = overlay.pop("motion_overrides")
+            if "zero_speed_tracking" in mot_ov and "zero_speed_tracking" in spec["motion"]:
+                spec["motion"]["zero_speed_tracking"].update(mot_ov.pop("zero_speed_tracking"))
+            spec["motion"].update(mot_ov)
+        if "jump_overrides" in overlay:
+            jmp_ov = overlay.pop("jump_overrides")
+            for nested in ("sequence_objective", "moving_jump", "supported_push_tracking"):
+                if nested in jmp_ov and isinstance(spec["jump"].get(nested), dict):
+                    spec["jump"][nested].update(jmp_ov.pop(nested))
+            spec["jump"].update(jmp_ov)
+        if "phase_height_range_overrides" in overlay:
+            for phase_name, hr in overlay.pop("phase_height_range_overrides").items():
+                for phase_row in spec["phases"]:
+                    if phase_row["name"] == phase_name:
+                        phase_row["height_range_m"] = list(hr)
         spec.update(overlay, status="real2sim_v25_unqualified")
     if course_updates is None:
         return spec
@@ -182,7 +209,7 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
                 spec[name]["unlock"][key] = scale(spec[name]["unlock"][key])
     if "step_down" in spec:
         spec["step_down"]["speed_ramp"] = list(map(scale, spec["step_down"]["speed_ramp"]))
-        if "heading_ramp" in spec["step_down"]:
+        if spec["step_down"].get("heading_ramp") is not None:
             spec["step_down"]["heading_ramp"] = list(map(scale, spec["step_down"]["heading_ramp"]))
     if "slope" in spec:
         spec["slope"]["spin"]["rpm_ramp"] = list(map(scale, spec["slope"]["spin"]["rpm_ramp"]))
@@ -334,6 +361,7 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
         cfg.rewards.update({key: 1. for key in reward_names(spec)})
         cfg.rewards.update(spec.get("terrain_reward_weights", {}))
         cfg.rewards.update(spec.get("oscillation", {}).get("reward_weights", {}))
+        cfg.rewards.update(spec.get("body_ringing", {}).get("reward_weights", {}))
         cfg.rewards.update(spec.get("cornering", {}).get("reward_weights", {}))
         if "motion" in spec:
             from .motion import observation_contract
