@@ -104,6 +104,15 @@
     },
     "basis": "Loaded ground C620 current deadzone + 15.62 gearbox backlash + tire scrub stiction/lag added on top of the airborne wheel_response_v210 fit (5.5/7.5 ms) without altering 1 kHz unloaded leg dynamics (leg tau remains 6.0 ms)."
   },
+  "chassis_calibration": {
+    "target_total_mass_kg": 23.0,
+    "base_com_offset_m": [
+      -0.02,
+      0.0,
+      0.0
+    ],
+    "basis": "Measured full-vehicle weight is 23.0 kg (+1.5583 kg on base_link over the 21.4417 kg CAD URDF) with the chassis CoM shifted ~2.0 cm rearward relative to CAD (corroborated by standstill CSV static pitch/wheel equilibrium in rc01/rc04/rc05), applied before wheel_leg_randomization_study_v2 mass/CoM perturbations so jump impulse and nominal balance match the real vehicle."
+  },
   "leg_armature": {
     "nominal_kg_m2": [
       0.00967,

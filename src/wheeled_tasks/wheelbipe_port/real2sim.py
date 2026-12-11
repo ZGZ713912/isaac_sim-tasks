@@ -251,6 +251,15 @@ def _load_v25(spec, root):
                     or not 0. <= low <= nom <= high <= max_hi):
                 raise ValueError(f"Invalid wheel_ground_dynamics.{key} range")
 
+    chassis_cal = spec.get("chassis_calibration")
+    if chassis_cal is not None:
+        if not isinstance(chassis_cal, dict):
+            raise ValueError("Invalid chassis_calibration configuration")
+        target_mass = chassis_cal.get("target_total_mass_kg")
+        if not isinstance(target_mass, (int, float)) or not math.isfinite(target_mass) or not 15. <= target_mass <= 35.:
+            raise ValueError("Invalid chassis_calibration.target_total_mass_kg")
+        _validate_float_array(chassis_cal.get("base_com_offset_m"), 3, "chassis_calibration.base_com_offset_m", allow_signed_bound=0.10)
+
     wheel_cfg, encoder, wheel_quantum = _load_wheel_and_encoders(spec, root)
     result = dict(
         schema=spec["schema"],
@@ -273,6 +282,8 @@ def _load_v25(spec, root):
         result["loaded_torque_efficiency"] = loaded_eff
     if wheel_ground is not None:
         result["wheel_ground_dynamics"] = wheel_ground
+    if chassis_cal is not None:
+        result["chassis_calibration"] = chassis_cal
     if ground_cal is not None:
         result["ground_calibration"] = ground_cal
     return result
@@ -375,6 +386,32 @@ def loaded_torque_efficiency_nominal(spec, device):
     leg = eff["leg_nominal"]
     wheel = eff["wheel_nominal"]
     return torch.tensor([[leg[0], leg[1], wheel[0], leg[2], leg[3], wheel[1]]], device=device, dtype=torch.float32)
+
+
+def apply_chassis_calibration(spec, masses, inertias, coms, body_names):
+    """Apply calibrated nominal total mass and base-link CoM offset before DR."""
+    cal = (spec or {}).get("chassis_calibration")
+    if not cal:
+        return None
+    base_id = body_names.index("base_link")
+    nominal_total = float(masses[0].sum())
+    base_mass = float(masses[0, base_id])
+    target_total = float(cal["target_total_mass_kg"])
+    target_base = target_total - (nominal_total - base_mass)
+    if target_base <= 0. or base_mass <= 0.:
+        raise ValueError("Invalid base mass when applying chassis_calibration")
+    base_scale = target_base / base_mass
+    masses[:, base_id] = masses[:, base_id] * base_scale
+    inertias[:, base_id] = inertias[:, base_id] * base_scale
+    com_offset = coms.new_tensor(cal["base_com_offset_m"])
+    coms[:, base_id, :3] = coms[:, base_id, :3] + com_offset
+    return dict(
+        cad_total_mass_kg=nominal_total,
+        target_total_mass_kg=target_total,
+        base_mass_scale=base_scale,
+        calibrated_base_mass_kg=float(masses[0, base_id]),
+        base_com_offset_m=list(cal["base_com_offset_m"]),
+    )
 
 
 class PolicyActionDelay:

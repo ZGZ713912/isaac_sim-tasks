@@ -314,3 +314,19 @@ def test_v25_profile_inherits_v24_and_leaves_v24_untouched():
 
     grid = scenario_grid("step_down", tasks=v25["tasks"], step_down_cfg=v25["step_down"])
     assert len(grid) == 7 * 3 * 9
+
+
+def test_chassis_calibration_sets_23kg_and_rearward_com():
+    spec = real2sim.load(V25_CONTRACT, ROOT)
+    masses = torch.tensor([[16.904, 2.2738, 2.26394]]).repeat(2, 1)
+    inertias = torch.ones(2, 3, 9)
+    coms = torch.zeros(2, 3, 7)
+    coms[:, 0, 0] = 0.0034106
+    body_names = ["base_link", "gimbal", "legs"]
+    receipt = real2sim.apply_chassis_calibration(spec, masses, inertias, coms, body_names)
+    assert receipt is not None
+    assert float(masses[0].sum()) == pytest.approx(23.0, abs=1e-4)
+    assert float(masses[0, 1]) == pytest.approx(2.2738)
+    assert float(inertias[0, 0, 0]) == pytest.approx(receipt["base_mass_scale"])
+    assert float(coms[0, 0, 0]) == pytest.approx(0.0034106 - 0.020)
+    assert real2sim.apply_chassis_calibration(None, masses, inertias, coms, body_names) is None

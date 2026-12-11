@@ -249,6 +249,9 @@ class WheelbipePortEnv(WheelbipeV14Env):
         mass_scale = 1.+uniform((self.num_envs,body_count),ref["mass_fraction"],"mass_com")
         inertia_scale = 1.+uniform((self.num_envs,body_count),ref["independent_inertia_fraction"],"independent_inertia")
         masses, inertias, coms = view.get_masses().clone(),view.get_inertias().clone(),view.get_coms().clone()
+        from . import real2sim as _real2sim
+        self._chassis_calibration_receipt = _real2sim.apply_chassis_calibration(
+            calibration or None, masses, inertias, coms, list(self.robot.body_names))
         view.set_masses(masses*mass_scale.cpu(),env_ids)
         view.set_inertias(inertias*(mass_scale*inertia_scale).cpu().unsqueeze(-1),env_ids)
         base = self.robot.body_names.index("base_link")
@@ -389,6 +392,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 wheel_ground_dynamics=(self.wheel_ground_dynamics.summary() if self.wheel_ground_dynamics is not None else None),
                 policy_age_replaced_by_subframe_delay=bool(self.policy_action_delay is not None and self.policy_action_delay.replaces_policy_frame_age),
                 loaded_torque_efficiency=spec.get("loaded_torque_efficiency"),
+                chassis_calibration=getattr(self, "_chassis_calibration_receipt", None),
                 ground_calibration=spec.get("ground_calibration"),
                 leg_static_friction_nm={name:stats(stat[:,i]) for i,name in enumerate(("left_hip","left_knee","right_hip","right_knee"))},
                 leg_dynamic_friction_nm={name:stats(dyn[:,i]) for i,name in enumerate(("left_hip","left_knee","right_hip","right_knee"))},
