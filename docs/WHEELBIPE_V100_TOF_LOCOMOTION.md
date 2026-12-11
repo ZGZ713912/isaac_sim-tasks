@@ -1,5 +1,7 @@
 # V100 第一代 ToF 融合运动策略
 
+第一代结果评估与去状态机的下一代感知架构计划见 [V100 感知一体化策略](WHEELBIPE_V100_PERCEPTIVE_ARCHITECTURE.md)。
+
 Actor 以期望前进速度和车高为命令，直接输出原六轴控制接口。平地、上坡、下坡、下台阶和上台阶共用一个策略。网络与 Adam 从头初始化，车体、力矩控制与机械保护使用 v2.0.2 V24 标定。物理与反馈 200 Hz，策略与测距 50 Hz。[训练合同](../contracts/wheelbipe_tof_locomotion_v100.json)
 
 ## 观测
