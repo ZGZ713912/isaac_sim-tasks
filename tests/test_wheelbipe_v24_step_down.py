@@ -58,6 +58,12 @@ def test_readonly_grid_covers_full_height_direction_domain():
         assert count >= 16
         assert patch["step_down"]["lane_heights_m"] == [cell["rise"]]
         assert "heading_ramp" not in patch["step_down"]
+        from copy import deepcopy
+        merged = deepcopy(spec)
+        merged["step_down"].update(patch["step_down"])
+        if "heading_ramp" not in patch["step_down"]:
+            merged["step_down"].pop("heading_ramp", None)
+        validate(merged)
 
 
 @pytest.mark.parametrize("first", (0, 1))

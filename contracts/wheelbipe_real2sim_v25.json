@@ -113,6 +113,10 @@
     ],
     "basis": "Measured full-vehicle weight is 23.0 kg (+1.5583 kg on base_link over the 21.4417 kg CAD URDF) with the chassis CoM shifted ~2.0 cm rearward relative to CAD (corroborated by standstill CSV static pitch/wheel equilibrium in rc01/rc04/rc05), applied before wheel_leg_randomization_study_v2 mass/CoM perturbations so jump impulse and nominal balance match the real vehicle."
   },
+  "ground_friction_range": [
+    0.2,
+    0.55
+  ],
   "leg_armature": {
     "nominal_kg_m2": [
       0.00967,

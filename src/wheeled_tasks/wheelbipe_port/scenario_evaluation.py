@@ -127,7 +127,9 @@ def scenario_override(spec, cell, target_envs):
                 moving_fraction=float(cell.get("speed",0.) > 0),moving_speed_m_s=[max(cell.get("speed",0.),.3)]*2)
         elif task == "step_down":
             rise = cell["rise"]
-            cfg.update(lane_heights_m=[rise],speed_min_m_s=cell["speed"],speed_max_start_m_s=cell["speed"],speed_max_final_m_s=cell["speed"],heading_offset_deg=0.)
+            yaw = abs(float(cell.get("yaw_deg", 0.)))
+            cfg.update(lane_heights_m=[rise],speed_min_m_s=cell["speed"],speed_max_start_m_s=cell["speed"],
+                speed_max_final_m_s=cell["speed"],heading_start_deg=0.,heading_offset_deg=yaw)
             cfg["unlock"] = dict(start_update=0,full_update=0,start_height_m=rise,final_height_m=rise)
             cfg.pop("heading_ramp", None)
         elif task == "bump":

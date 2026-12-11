@@ -260,6 +260,12 @@ def _load_v25(spec, root):
             raise ValueError("Invalid chassis_calibration.target_total_mass_kg")
         _validate_float_array(chassis_cal.get("base_com_offset_m"), 3, "chassis_calibration.base_com_offset_m", allow_signed_bound=0.10)
 
+    ground_friction = spec.get("ground_friction_range")
+    if ground_friction is not None:
+        _validate_float_array(ground_friction, 2, "ground_friction_range", positive=True)
+        if not 0.10 <= ground_friction[0] < ground_friction[1] <= 1.2:
+            raise ValueError("Invalid V25 ground_friction_range bounds")
+
     wheel_cfg, encoder, wheel_quantum = _load_wheel_and_encoders(spec, root)
     result = dict(
         schema=spec["schema"],
@@ -284,6 +290,8 @@ def _load_v25(spec, root):
         result["wheel_ground_dynamics"] = wheel_ground
     if chassis_cal is not None:
         result["chassis_calibration"] = chassis_cal
+    if ground_friction is not None:
+        result["ground_friction_range"] = list(ground_friction)
     if ground_cal is not None:
         result["ground_calibration"] = ground_cal
     return result
