@@ -11,7 +11,8 @@ import torch
 
 from wheeled_tasks.wheelbipe_port.elevation_map import EgocentricElevationMap, ElevationMapConfig
 from wheeled_tasks.wheelbipe_port.perceptive_curriculum import (
-    FLAT, STEP_UP, TERRAIN_KINDS, GameCurriculum, NumericalSafetyGuard, TerrainBank, patch_mesh,
+    FLAT, STEP_UP, TERRAIN_KINDS, GameCurriculum, NumericalSafetyGuard, TerrainBank,
+    corridor_motion_factors, patch_mesh,
 )
 from wheeled_tasks.wheelbipe_port.perceptive_networks import (
     ARCH_NAMES, PerceptiveActorCritic, PerceptiveObsLayout, build_perceptive_ppo,
@@ -263,6 +264,18 @@ def test_perceptive_ppo_full_rollout_and_update(arch):
     assert all(math.isfinite(v) for v in losses.values())
     assert "Aux/profile_rmse_m" in alg.last_aux_metrics
     assert float(policy.log_std.exp().max().item()) <= 0.8001
+    assert alg.min_learning_rate <= alg.learning_rate <= alg.max_learning_rate
+
+
+def test_corridor_motion_factors_block_spin_reward_hack():
+    corridor = torch.tensor([True, True, False])
+    heading = torch.tensor([0.05, 1.55, 1.55])
+    wz = torch.tensor([-0.075, 4.5, 0.3])
+    yaw_cmd = torch.tensor([0.0, 0.0, 0.3])
+    align, heading_factor, spin_pen = corridor_motion_factors(corridor, heading, wz, yaw_cmd)
+    assert align[0] > 0.99 and align[1] < 0.05 and align[2] == 1.0
+    assert heading_factor[0] > 0.95 and heading_factor[1] < 1e-4 and heading_factor[2] > 0.99
+    assert spin_pen[0] == 0.0 and spin_pen[1] > 0.8 and spin_pen[2] == 0.0
 
 
 def test_game_curriculum_and_safety_guard():

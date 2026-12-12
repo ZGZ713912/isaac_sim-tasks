@@ -71,7 +71,8 @@
     "down_descent": -0.6,
     "down_impact": -0.4,
     "slope_slip": -0.35,
-    "unwanted_air": -0.5
+    "unwanted_air": -0.5,
+    "yaw_rate_excess": -0.4
   },
   "event_weights": {
     "touchdown_margin": 4.5,
@@ -87,6 +88,8 @@
     "epochs": 4,
     "mini_batches": 4,
     "learning_rate": 0.0003,
+    "min_learning_rate": 3e-05,
+    "max_learning_rate": 0.001,
     "desired_kl": 0.01,
     "gamma": 0.99,
     "lam": 0.95,

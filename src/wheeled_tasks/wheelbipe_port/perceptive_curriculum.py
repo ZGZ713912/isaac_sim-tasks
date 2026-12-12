@@ -228,3 +228,23 @@ class NumericalSafetyGuard:
         )
         self.total_explosions += int(bad.sum().item())
         return bad
+
+
+def corridor_motion_factors(
+    is_corridor: torch.Tensor,
+    heading_w: torch.Tensor,
+    root_ang_vel_z: torch.Tensor,
+    yaw_cmd: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute corridor alignment gate, combined heading reward, and excess spin penalty."""
+    corridor_align = torch.where(is_corridor, torch.cos(heading_w).clamp(0.0, 1.0), torch.ones_like(heading_w))
+    desired_wz = torch.where(is_corridor, (-1.5 * heading_w).clamp(-1.0, 1.0), yaw_cmd)
+    wz_err = root_ang_vel_z - desired_wz
+    yaw_sq = torch.where(
+        is_corridor,
+        (heading_w / 0.35).square() + (wz_err / 0.65).square(),
+        (wz_err / 0.45).square(),
+    )
+    heading_factor = torch.exp(-yaw_sq)
+    yaw_rate_excess = ((wz_err.abs() - 0.5).clamp(0.0, 3.0) / 3.0).square()
+    return corridor_align, heading_factor, yaw_rate_excess

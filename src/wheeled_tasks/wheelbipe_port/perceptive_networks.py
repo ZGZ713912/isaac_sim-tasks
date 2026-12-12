@@ -581,6 +581,8 @@ def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: s
             self.aux_loss_coef = float(ppo_cfg.get("aux_loss_coef", 0.5))
             self.entropy_start = float(ppo_cfg["entropy_coef_start"])
             self.entropy_end = float(ppo_cfg["entropy_coef_end"])
+            self.min_learning_rate = float(ppo_cfg.get("min_learning_rate", 3e-5))
+            self.max_learning_rate = float(ppo_cfg.get("max_learning_rate", 1e-3))
             self.total_iterations = max(int(total_iterations), 1)
             self.update_count = 0
             self.last_aux_metrics: dict[str, float] = {}
@@ -591,6 +593,8 @@ def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: s
             mean_value_loss = 0.0
             mean_surrogate_loss = 0.0
             mean_entropy = 0.0
+            kl_sum = 0.0
+            kl_count = 0
             aux_accum: dict[str, float] = {}
             valid_updates = 0
 
@@ -630,13 +634,8 @@ def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: s
                             - 0.5,
                             dim=-1,
                         )
-                        kl_mean = torch.mean(kl)
-                        if kl_mean > self.desired_kl * 2.0:
-                            self.learning_rate = max(1e-5, self.learning_rate / 1.5)
-                        elif 0.0 < kl_mean < self.desired_kl / 2.0:
-                            self.learning_rate = min(1e-2, self.learning_rate * 1.5)
-                        for param_group in self.optimizer.param_groups:
-                            param_group["lr"] = self.learning_rate
+                        kl_sum += float(torch.mean(kl).item())
+                        kl_count += 1
 
                 ratio = torch.exp(actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch))
                 surrogate = -torch.squeeze(advantages_batch) * ratio
@@ -679,6 +678,15 @@ def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: s
                 mean_entropy += float(entropy_batch.mean().item())
                 for k, v in aux_metrics.items():
                     aux_accum[k] = aux_accum.get(k, 0.0) + v
+
+            if self.desired_kl is not None and self.schedule == "adaptive" and kl_count > 0:
+                kl_epoch_mean = kl_sum / kl_count
+                if kl_epoch_mean > self.desired_kl * 2.0:
+                    self.learning_rate = max(self.min_learning_rate, self.learning_rate / 1.5)
+                elif 0.0 < kl_epoch_mean < self.desired_kl / 2.0:
+                    self.learning_rate = min(self.max_learning_rate, self.learning_rate * 1.5)
+                for param_group in self.optimizer.param_groups:
+                    param_group["lr"] = self.learning_rate
 
             denom = max(valid_updates, 1)
             self.last_aux_metrics = {k: v / denom for k, v in aux_accum.items()}

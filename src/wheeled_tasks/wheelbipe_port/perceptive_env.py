@@ -16,7 +16,7 @@ from .environment import WheelbipePortEnv
 from .motion import PolicyHistory
 from .perceptive_curriculum import (
     FLAT, FLAT_JUMP, SLOPE_DOWN, SLOPE_UP, STEP_DOWN, STEP_UP, TERRAIN_KINDS,
-    GameCurriculum, NumericalSafetyGuard, TerrainBank, patch_mesh,
+    GameCurriculum, NumericalSafetyGuard, TerrainBank, corridor_motion_factors, patch_mesh,
 )
 from .perceptive_networks import PerceptiveObsLayout
 from .perceptive_tof import (
@@ -586,10 +586,13 @@ class PerceptiveTerrainEnv(WheelbipePortEnv):
         target_speed = torch.where(must_stop, torch.zeros_like(self.speed), self.speed)
         speed_error = data.root_lin_vel_b[:, 0] - target_speed
         movement = torch.where(target_speed > 0.05, (data.root_lin_vel_b[:, 0] / 0.25).clamp(0.0, 1.0), 1.0)
-        yaw_error = torch.where(kinds == FLAT, data.root_ang_vel_b[:, 2] - self.yaw_cmd, data.heading_w)
+        corridor_align, heading_factor, yaw_rate_excess = corridor_motion_factors(
+            kinds != FLAT, data.heading_w, data.root_ang_vel_b[:, 2], self.yaw_cmd,
+        )
         action_rate = (self._actions - self._previous_actions).square().mean(-1).clamp(max=1.0)
         grounded_posture = (-data.projected_gravity_b[:, 2] - 0.85).clamp(0.0, 0.15) / 0.15
-        rel_h = (self._get_observed_height() - self.wheel_xyz[..., 2].mean(-1) + self.radius.mean()).clamp(0.0, 1.0)
+        root_z_local = data.root_link_pos_w[:, 2] - self.terrain.env_origins[:, 2]
+        rel_h = (root_z_local - self.wheel_xyz[..., 2].mean(-1) + self.radius.mean()).clamp(0.0, 1.0)
         height_err = (rel_h - self.target_height).abs()
 
         wheel_speed = data.joint_vel[:, [self.motor_ids[i] for i in (2, 5)]] * self.radius * self.wheel_sign
@@ -613,14 +616,15 @@ class PerceptiveTerrainEnv(WheelbipePortEnv):
         no_air_lane = (kinds == FLAT) | (kinds == SLOPE_UP) | (kinds == SLOPE_DOWN)
         valid_step = (~self.exploded).float()
         terms.update(
-            tracking=valid_step * torch.exp(-(speed_error / 0.40).square()) * movement * torch.where(traversal, 0.35, 1.0),
-            heading=valid_step * torch.where(target_speed > 0.05, movement, 1.0) * torch.exp(-(yaw_error / 0.45).square()),
+            tracking=valid_step * torch.exp(-(speed_error / 0.40).square()) * movement * corridor_align * torch.where(traversal, 0.35, 1.0),
+            heading=valid_step * torch.where(target_speed > 0.05, movement, 1.0) * heading_factor,
             progress=valid_step * progress * ((target_speed > 0.05) & ~must_stop).float(),
-            posture=valid_step * grounded_posture * ground.float() * movement * (~traversal).float(),
+            posture=valid_step * grounded_posture * ground.float() * movement * corridor_align * (~traversal).float(),
             height_tracking=valid_step * torch.exp(-(height_err / 0.06).square()) * ground.float() * (~traversal).float(),
             action_rate=valid_step * action_rate,
             effort=valid_step * (self.motor_effort.square().mean(-1) / 36.0).clamp(max=1.0),
             projection=valid_step * self._leg_target_projection_cost().clamp(max=1.0),
+            yaw_rate_excess=valid_step * yaw_rate_excess,
             clearance_progress=valid_step * self.clearance_delta / self.step_dt,
             flat_jump_air=valid_step * self.flat_air_delta / self.step_dt,
             down_descent=valid_step * risk.float() * ((-vertical_speed - 0.45) / 0.6).clamp(0.0, 1.0),
