@@ -20,7 +20,7 @@ from .perceptive_curriculum import (
 )
 from .perceptive_networks import PerceptiveObsLayout
 from .perceptive_tof import (
-    AsyncToFTransport, PerceptiveToFConfig, measure_noisy_ranges, register_tof_frame,
+    AsyncToFTransport, PerceptiveToFConfig, measure_noisy_ranges, register_tof_frame, register_tof_origin,
 )
 from .tof_array import rolling_twist, rotate_planar
 
@@ -490,20 +490,25 @@ class PerceptiveTerrainEnv(WheelbipePortEnv):
                 self.transport.history[:, 0], self.rays_grid, self.lens_body,
                 self.transport.pose_history[:, 0], self.odom, gravity,
             )
+            ray_orig0 = register_tof_origin(self.lens_body, self.transport.pose_history[:, 0], self.odom)
             age0 = self.transport.newest_age(self.sim_time_s)
-            self.elevation_map.update_points(xy0, z0, val0, env_mask=fresh, point_age_s=age0)
+            self.elevation_map.update_points(
+                xy0, z0, val0, env_mask=fresh, point_age_s=age0, ray_origin=ray_orig0,
+            )
 
         proprio = self.proprio_history.update(obs["policy"], self.common_step_counter)
+        extero_parts: list[torch.Tensor] = []
         if self.layout.uses_map:
             if self.map_dropout_prob > 0.0 or self.map_shift_cells > 0:
-                extero = self.elevation_map.inject_map_perturbation(
+                extero_parts.append(self.elevation_map.inject_map_perturbation(
                     dropout_prob=self.map_dropout_prob, shift_cells=self.map_shift_cells,
                     generator=self.generator,
-                )
+                ))
             else:
-                extero = self.elevation_map.flatten_observation()
-        else:
-            extero = self._build_tof_history_obs(gravity)
+                extero_parts.append(self.elevation_map.flatten_observation())
+        if self.layout.active_tof_frames > 0:
+            extero_parts.append(self._build_tof_history_obs(gravity))
+        extero = torch.cat(extero_parts, dim=-1) if len(extero_parts) > 1 else extero_parts[0]
         if self.blind:
             extero = torch.zeros_like(extero)
         obs["policy"] = torch.cat((proprio, extero), dim=-1)

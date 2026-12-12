@@ -300,6 +300,18 @@ class AsyncToFTransport:
         return torch.where(self.newest_time >= 0.0, (sim_time_s - self.newest_time).clamp_min(0.0), torch.inf)
 
 
+def register_tof_origin(lens: torch.Tensor, exposure_pose: torch.Tensor,
+                        odom: torch.Tensor) -> torch.Tensor:
+    """Register ToF optical center at exposure into current base_link leveled [x, y, z_rel] frame."""
+    basis = leveled_axes(exposure_pose[..., 4:7])
+    point = torch.einsum("bij,j->bi", basis, lens)
+    xy_at_capture = rotate_planar(point[..., :2], exposure_pose[..., 2])
+    offset = exposure_pose[..., :2] - odom[:, :2]
+    xy_base = rotate_planar(xy_at_capture + offset, -odom[:, 2])
+    z_rel = point[..., 2:3] + exposure_pose[..., 3:4]
+    return torch.cat((xy_base, z_rel), dim=-1)
+
+
 def register_tof_frame(depth: torch.Tensor, rays: torch.Tensor, lens: torch.Tensor,
                        exposure_pose: torch.Tensor, odom: torch.Tensor,
                        gravity: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

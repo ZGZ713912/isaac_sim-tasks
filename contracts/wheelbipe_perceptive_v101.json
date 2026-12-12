@@ -15,17 +15,17 @@
   "ramp_length_m": 1.25,
   "curriculum_levels": 10,
   "elevation_map": {
-    "x_range_m": [-0.40, 1.40],
+    "x_range_m": [-0.40, 2.20],
     "y_range_m": [-0.30, 0.30],
     "resolution_m": 0.04,
-    "confidence_half_life_s": 1.5,
+    "confidence_half_life_s": 2.5,
     "slip_decay_rate": 0.5,
     "airborne_decay_rate": 2.0,
     "height_ema_alpha": 0.65,
-    "max_age_s": 3.0,
+    "max_age_s": 4.5,
     "wheel_y_m": [0.22, -0.22],
-    "profile_x_range_m": [-0.15, 0.90],
-    "profile_step_m": 0.03
+    "profile_x_range_m": [-0.15, 1.80],
+    "profile_step_m": 0.05
   },
   "terrain": {
     "flat": [0.0, 0.0],

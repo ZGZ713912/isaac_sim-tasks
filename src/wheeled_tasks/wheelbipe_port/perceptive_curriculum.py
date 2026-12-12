@@ -111,6 +111,11 @@ class TerrainBank:
             dtype=torch.float32, device=self.device,
         )
         self.rises = torch.tensor([p.rise_m for p in self.patches], dtype=torch.float32, device=self.device)
+        signed = [
+            (-p.rise_m if p.kind in ("slope_down", "step_down") else p.rise_m if p.has_edge else 0.0)
+            for p in self.patches
+        ]
+        self.signed_rises = torch.tensor(signed, dtype=torch.float32, device=self.device)
         self.difficulties = torch.tensor([p.difficulty for p in self.patches], dtype=torch.float32, device=self.device)
         self.has_edge = torch.tensor([p.has_edge for p in self.patches], dtype=torch.bool, device=self.device)
         self.edge_x = torch.tensor([p.edge_x_m for p in self.patches], dtype=torch.float32, device=self.device)
@@ -150,7 +155,7 @@ class TerrainBank:
         ex = self.edge_x[patch_ids][:, None]
         dist = ((ex - wheel_x_local) / 2.0).clamp(-1.5, 1.5)
         dist = torch.where(has[:, None], dist, torch.zeros_like(dist))
-        rise = (self.rises[patch_ids] / 0.5).clamp(-1.5, 1.5)
+        rise = (self.signed_rises[patch_ids] / 0.5).clamp(-1.5, 1.5)
         rise = torch.where(has, rise, torch.zeros_like(rise))
         return torch.cat((dist, rise[:, None], has.float()[:, None]), dim=-1)
 

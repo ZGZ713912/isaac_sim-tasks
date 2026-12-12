@@ -243,10 +243,12 @@ def run(args, spec):
 
 
 def main():
+    from wheeled_tasks.wheelbipe_port.perceptive_networks import ARCH_NAMES
+
     spec = json.loads(CONTRACT.read_text())
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=("preflight", "train", "evaluate"), required=True)
-    p.add_argument("--arch", choices=("map_mlp", "history_tcn", "map_gru", "frames_gru"), default="map_gru")
+    p.add_argument("--arch", choices=ARCH_NAMES, default="dual_gru")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--num-envs", type=int, required=True)
     p.add_argument("--physics-hz", type=int, choices=(spec["physics_hz"],), required=True)

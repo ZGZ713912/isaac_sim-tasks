@@ -20,7 +20,7 @@ from torch.distributions import Normal
 from .elevation_map import ElevationMapConfig
 
 
-ARCH_NAMES = ("map_mlp", "history_tcn", "map_gru", "frames_gru")
+ARCH_NAMES = ("map_mlp", "history_tcn", "map_gru", "frames_gru", "dual_gru")
 TOF_FRAME_CHANNELS = 5
 TOF_FRAME_META = 2
 
@@ -34,7 +34,8 @@ class PerceptiveObsLayout:
     map_cfg: ElevationMapConfig = ElevationMapConfig()
     tof_rows: int = 8
     tof_cols: int = 8
-    tof_history_frames: int = 16
+    tof_history_frames: int = 24
+    dual_tof_frames: int = 8
     base_critic_dim: int = 78
     num_terrains: int = 6
     extra_priv_dim: int = 9
@@ -45,11 +46,11 @@ class PerceptiveObsLayout:
 
     @property
     def is_recurrent(self) -> bool:
-        return self.arch in ("map_gru", "frames_gru")
+        return self.arch in ("map_gru", "frames_gru", "dual_gru")
 
     @property
     def uses_map(self) -> bool:
-        return self.arch in ("map_mlp", "map_gru")
+        return self.arch in ("map_mlp", "map_gru", "dual_gru")
 
     @property
     def proprio_dim(self) -> int:
@@ -61,6 +62,8 @@ class PerceptiveObsLayout:
 
     @property
     def active_tof_frames(self) -> int:
+        if self.arch == "dual_gru":
+            return min(self.dual_tof_frames, self.tof_history_frames)
         if self.arch == "history_tcn":
             return self.tof_history_frames
         if self.arch == "frames_gru":
@@ -69,9 +72,10 @@ class PerceptiveObsLayout:
 
     @property
     def extero_dim(self) -> int:
-        if self.uses_map:
-            return self.map_cfg.map_dim + self.map_cfg.profile_dim
-        return self.active_tof_frames * self.tof_frame_dim
+        dim = (self.map_cfg.map_dim + self.map_cfg.profile_dim) if self.uses_map else 0
+        if self.active_tof_frames > 0:
+            dim += self.active_tof_frames * self.tof_frame_dim
+        return dim
 
     @property
     def actor_dim(self) -> int:
@@ -173,28 +177,31 @@ class ProprioTCN(nn.Module):
 
 
 class MapAndProfileEncoder(nn.Module):
-    """3-layer CNN over `[B, 3, nx, ny]` heightmap + MLP over wheel-track profiles."""
+    """CoordConv CNN over `[B, 3, nx, ny]` heightmap + MLP over wheel-track profiles."""
 
     def __init__(self, cfg: ElevationMapConfig, map_dim: int = 64, profile_out_dim: int = 32):
         super().__init__()
         self.cfg = cfg
+        gx = torch.linspace(-1.0, 1.0, cfg.nx).view(1, 1, cfg.nx, 1).expand(1, 1, cfg.nx, cfg.ny)
+        gy = torch.linspace(-1.0, 1.0, cfg.ny).view(1, 1, 1, cfg.ny).expand(1, 1, cfg.nx, cfg.ny)
+        self.register_buffer("coords", torch.cat((gx, gy), dim=1))
         self.cnn = nn.Sequential(
-            nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1),
+            nn.Conv2d(5, 16, kernel_size=3, stride=1, padding=1),
             nn.SiLU(),
             nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
             nn.SiLU(),
-            nn.Conv2d(32, 32, kernel_size=3, stride=2, padding=1),
+            nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1),
             nn.SiLU(),
             nn.Flatten(),
         )
         with torch.no_grad():
-            dummy = torch.zeros(1, 3, cfg.nx, cfg.ny)
+            dummy = torch.zeros(1, 5, cfg.nx, cfg.ny)
             flat_dim = self.cnn(dummy).shape[1]
         self.map_proj = nn.Sequential(nn.Linear(flat_dim, map_dim), nn.SiLU())
         self.profile_mlp = nn.Sequential(
-            nn.Linear(cfg.profile_dim, 64),
+            nn.Linear(cfg.profile_dim, 96),
             nn.SiLU(),
-            nn.Linear(64, profile_out_dim),
+            nn.Linear(96, profile_out_dim),
             nn.SiLU(),
         )
         self.out_dim = map_dim + profile_out_dim
@@ -202,25 +209,34 @@ class MapAndProfileEncoder(nn.Module):
     def forward(self, extero: torch.Tensor) -> torch.Tensor:
         m_dim = self.cfg.map_dim
         grid = extero[:, :m_dim].reshape(-1, 3, self.cfg.nx, self.cfg.ny)
+        coords = self.coords.expand(grid.shape[0], -1, -1, -1)
         prof = extero[:, m_dim:]
-        return torch.cat((self.map_proj(self.cnn(grid)), self.profile_mlp(prof)), dim=-1)
+        return torch.cat((self.map_proj(self.cnn(torch.cat((grid, coords), dim=1))), self.profile_mlp(prof)), dim=-1)
 
 
 class ToFSpatialEncoder(nn.Module):
-    """Shared per-frame 2D CNN over `[N, 5, rows, cols]` registered ToF arrays."""
+    """Per-frame 2D CNN with learned beam positional embeddings + column summary."""
 
     def __init__(self, rows: int, cols: int, out_dim: int = 64):
         super().__init__()
         self.rows, self.cols = rows, cols
-        self.conv = nn.Sequential(
-            nn.Conv2d(TOF_FRAME_CHANNELS, 16, kernel_size=3, stride=1, padding=1),
+        self.stem = nn.Sequential(
+            nn.Conv2d(TOF_FRAME_CHANNELS, 24, kernel_size=3, stride=1, padding=1),
             nn.SiLU(),
-            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+        )
+        self.pos_emb = nn.Parameter(torch.zeros(1, 24, rows, cols))
+        self.mid = nn.Sequential(
+            nn.Conv2d(24, 32, kernel_size=3, stride=1, padding=1),
+            nn.SiLU(),
+        )
+        self.down = nn.Sequential(
+            nn.Conv2d(32, 40, kernel_size=3, stride=2, padding=1),
             nn.SiLU(),
             nn.Flatten(),
         )
         with torch.no_grad():
-            flat = self.conv(torch.zeros(1, TOF_FRAME_CHANNELS, rows, cols)).shape[1]
+            down_dim = self.down(torch.zeros(1, 32, rows, cols)).shape[1]
+        flat = down_dim + 64 * cols  # Strided spatial map + column-wise max/mean vertical profiles.
         self.proj = nn.Sequential(nn.Linear(flat, out_dim), nn.SiLU())
         self.out_dim = out_dim
 
@@ -230,12 +246,14 @@ class ToFSpatialEncoder(nn.Module):
         grid = frames_flat[..., :-TOF_FRAME_META].reshape(b * h, TOF_FRAME_CHANNELS, self.rows, self.cols)
         meta = frames_flat[..., -TOF_FRAME_META:]
         valid_slot = meta[..., -1:]
-        feat = self.proj(self.conv(grid)).reshape(b, h, self.out_dim) * valid_slot
+        x = self.mid(self.stem(grid) + self.pos_emb)
+        col_summary = torch.cat((x.amax(dim=2).flatten(1), x.mean(dim=2).flatten(1)), dim=-1)
+        feat = self.proj(torch.cat((self.down(x), col_summary), dim=-1)).reshape(b, h, self.out_dim) * valid_slot
         return torch.cat((feat, meta), dim=-1)
 
 
 class ToFHistoryTCNEncoder(nn.Module):
-    """Multi-frame ToF spatial CNN + dilated temporal CNN over long history (e.g., 16 frames @ 15 Hz)."""
+    """Multi-frame ToF spatial CNN + multi-dilation temporal CNN over arbitrary history length H."""
 
     def __init__(self, rows: int, cols: int, history_frames: int, out_dim: int = 96):
         super().__init__()
@@ -243,20 +261,24 @@ class ToFHistoryTCNEncoder(nn.Module):
         self.frame_dim = TOF_FRAME_CHANNELS * rows * cols + TOF_FRAME_META
         self.spatial = ToFSpatialEncoder(rows, cols, out_dim=64)
         c_in = 64 + TOF_FRAME_META
+        d2 = 2 if history_frames >= 4 else 1
+        d3 = 4 if history_frames >= 8 else 1
+        s_last = 2 if history_frames >= 2 else 1
         self.tcn = nn.Sequential(
-            nn.Conv1d(c_in, 64, kernel_size=3, padding=1),
+            nn.Conv1d(c_in, 64, kernel_size=3, padding=1, dilation=1),
             nn.SiLU(),
-            nn.Conv1d(64, 64, kernel_size=3, padding=2, dilation=2),
+            nn.Conv1d(64, 64, kernel_size=3, padding=d2, dilation=d2),
             nn.SiLU(),
-            nn.Conv1d(64, 64, kernel_size=3, stride=2, padding=1),
+            nn.Conv1d(64, 64, kernel_size=3, padding=d3, dilation=d3),
+            nn.SiLU(),
+            nn.Conv1d(64, 64, kernel_size=3, stride=s_last, padding=1),
             nn.SiLU(),
         )
         with torch.no_grad():
-            dummy = torch.zeros(1, c_in, history_frames)
-            t_out = self.tcn(dummy)
+            t_out = self.tcn(torch.zeros(1, c_in, history_frames))
             flat = t_out.flatten(1).shape[1]
-        # Combine flattened temporal feature + adaptive max-pooled summary for invariance to exact frame phase.
-        self.proj = nn.Sequential(nn.Linear(flat + 64, out_dim), nn.SiLU())
+        # Preserve newest frame sharpness alongside temporal trajectory + max-pooled edge peaks.
+        self.proj = nn.Sequential(nn.Linear(c_in + flat + 64, out_dim), nn.SiLU())
         self.out_dim = out_dim
 
     def forward(self, extero: torch.Tensor) -> torch.Tensor:
@@ -264,7 +286,24 @@ class ToFHistoryTCNEncoder(nn.Module):
         seq = self.spatial(frames).transpose(1, 2)  # [B, C, H]
         h = self.tcn(seq)
         pooled = h.amax(dim=-1)
-        return self.proj(torch.cat((h.flatten(1), pooled), dim=-1))
+        return self.proj(torch.cat((seq[:, :, 0], h.flatten(1), pooled), dim=-1))
+
+
+class DualExteroEncoder(nn.Module):
+    """Fuses long-horizon elevation map memory with unquantized recent 8x8 ToF history."""
+
+    def __init__(self, map_cfg: ElevationMapConfig, rows: int, cols: int, dual_tof_frames: int,
+                 map_dim: int = 64, profile_out_dim: int = 32, tof_out_dim: int = 64):
+        super().__init__()
+        self.map_obs_dim = map_cfg.map_dim + map_cfg.profile_dim
+        self.map_enc = MapAndProfileEncoder(map_cfg, map_dim=map_dim, profile_out_dim=profile_out_dim)
+        self.tof_enc = ToFHistoryTCNEncoder(rows, cols, dual_tof_frames, out_dim=tof_out_dim)
+        self.out_dim = self.map_enc.out_dim + self.tof_enc.out_dim
+
+    def forward(self, extero: torch.Tensor) -> torch.Tensor:
+        m_feat = self.map_enc(extero[:, :self.map_obs_dim])
+        t_feat = self.tof_enc(extero[:, self.map_obs_dim:])
+        return torch.cat((m_feat, t_feat), dim=-1)
 
 
 class GatedExteroFusion(nn.Module):
@@ -339,7 +378,11 @@ class PerceptiveActorCritic(nn.Module):
         self.critic_norm = RunningNormalizer(layout.critic_dim)
 
         self.proprio_enc = ProprioTCN(layout.proprio_frame_dim, layout.proprio_frames, out_dim=64)
-        if layout.uses_map:
+        if layout.arch == "dual_gru":
+            self.extero_enc = DualExteroEncoder(
+                layout.map_cfg, layout.tof_rows, layout.tof_cols, layout.active_tof_frames
+            )
+        elif layout.uses_map:
             self.extero_enc = MapAndProfileEncoder(layout.map_cfg, map_dim=64, profile_out_dim=32)
         elif layout.arch == "history_tcn":
             self.extero_enc = ToFHistoryTCNEncoder(
@@ -358,7 +401,7 @@ class PerceptiveActorCritic(nn.Module):
 
         if self.is_recurrent:
             self.gru = nn.GRU(input_size=fused_dim, hidden_size=gru_hidden_dim, num_layers=1)
-            belief_dim = gru_hidden_dim
+            belief_dim = fused_dim + gru_hidden_dim
             self._hidden_a: torch.Tensor | None = None
             self._hidden_c: torch.Tensor | None = None
         else:
@@ -432,13 +475,13 @@ class PerceptiveActorCritic(nn.Module):
             fused = self._encode_step(observations.reshape(t_len * n_traj, obs_dim), update_norm=False)
             fused = fused.reshape(t_len, n_traj, -1)
             out, _ = self.gru(fused, hidden_states)
-            return self._unpad(out, masks)
+            return self._unpad(torch.cat((fused, out), dim=-1), masks)
         # Single-step rollout / inference mode: observations is [B, obs_dim].
         fused = self._encode_step(observations, update_norm=update_norm).unsqueeze(0)
         out, self._hidden_a = self.gru(fused, self._hidden_a)
         if self._hidden_c is None or self._hidden_c.shape[1] != observations.shape[0]:
             self._hidden_c = torch.zeros((1, observations.shape[0], 1), device=observations.device)
-        return out.squeeze(0)
+        return torch.cat((fused.squeeze(0), out.squeeze(0)), dim=-1)
 
     def reset(self, dones: torch.Tensor | None = None):
         if not self.is_recurrent:
@@ -551,7 +594,7 @@ class _OnnxActorWrapper(nn.Module):
         if not self.policy.is_recurrent:
             return self.policy.actor_head(fused)
         out, next_hidden = self.policy.gru(fused.unsqueeze(0), hidden)
-        return self.policy.actor_head(out.squeeze(0)), next_hidden
+        return self.policy.actor_head(torch.cat((fused, out.squeeze(0)), dim=-1)), next_hidden
 
 
 def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: str | torch.device,

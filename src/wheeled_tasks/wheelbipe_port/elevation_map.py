@@ -19,20 +19,20 @@ import torch.nn.functional as F
 @dataclass(frozen=True)
 class ElevationMapConfig:
     x_min_m: float = -0.40
-    x_max_m: float = 1.40
+    x_max_m: float = 2.20
     y_min_m: float = -0.30
     y_max_m: float = 0.30
     resolution_m: float = 0.04
-    confidence_half_life_s: float = 1.5
+    confidence_half_life_s: float = 2.5
     slip_decay_rate: float = 0.5
     airborne_decay_rate: float = 2.0
     height_ema_alpha: float = 0.65
-    max_age_s: float = 3.0
+    max_age_s: float = 4.5
     height_scale_m: float = 0.5
     wheel_y_m: tuple[float, float] = (0.22, -0.22)
     profile_x_min_m: float = -0.15
-    profile_x_max_m: float = 0.90
-    profile_step_m: float = 0.03
+    profile_x_max_m: float = 1.80
+    profile_step_m: float = 0.05
 
     @classmethod
     def from_contract(cls, spec: dict) -> "ElevationMapConfig":
@@ -207,8 +207,45 @@ class EgocentricElevationMap:
         self.confidence = torch.where(still_known, new_c, torch.zeros_like(new_c))
         self.age = torch.where(still_known, new_a, torch.full_like(new_a, self.cfg.max_age_s))
 
+    def _clear_along_rays(self, xy_hit: torch.Tensor, z_hit: torch.Tensor, in_bounds_or_valid: torch.Tensor,
+                          ray_origin: torch.Tensor):
+        """Decay stale floating/plateau cells traversed below their stored height by an active ray."""
+        b = self.count
+        nx, ny = self.cfg.nx, self.cfg.ny
+        ox = (ray_origin[:, 0] + self.sub_xy[:, 0])[:, None, None]
+        oy = (ray_origin[:, 1] + self.sub_xy[:, 1])[:, None, None]
+        oz = ray_origin[:, 2][:, None, None]
+        dx = xy_hit[..., 0:1] - ox
+        dy = xy_hit[..., 1:2] - oy
+        dz = z_hit.unsqueeze(-1) - oz
+        dist_xy = torch.hypot(dx, dy)
+        ray_ok = in_bounds_or_valid.unsqueeze(-1) & (dist_xy > 0.16)
+        t = torch.linspace(0.15, 0.85, 48, device=self.device, dtype=z_hit.dtype).view(1, 1, 48)
+        sx = ox + t * dx
+        sy = oy + t * dy
+        sz = oz + t * dz
+        ix = torch.floor((sx - self.cfg.x_min_m) / self.cfg.resolution_m).long()
+        iy = torch.floor((sy - self.cfg.y_min_m) / self.cfg.resolution_m).long()
+        sample_ok = ray_ok & (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
+        if not sample_ok.any():
+            return
+        flat_idx = (ix.clamp(0, nx - 1) * ny + iy.clamp(0, ny - 1)).reshape(b, -1)
+        stored_h = torch.gather(self.height.reshape(b, nx * ny), 1, flat_idx)
+        stored_c = torch.gather(self.confidence.reshape(b, nx * ny), 1, flat_idx)
+        clear = sample_ok.reshape(b, -1) & (stored_c > 0.05) & (stored_h > sz.reshape(b, -1) + 0.07)
+        if not clear.any():
+            return
+        cleared_mask = torch.zeros((b, nx * ny), dtype=torch.bool, device=self.device)
+        cleared_mask.scatter_(1, flat_idx, clear)
+        cleared_grid = cleared_mask.view(b, nx, ny)
+        self.confidence = torch.where(cleared_grid, self.confidence * 0.25, self.confidence)
+        still_known = self.confidence > 1e-3
+        self.height = torch.where(still_known, self.height, torch.zeros_like(self.height))
+        self.confidence = torch.where(still_known, self.confidence, torch.zeros_like(self.confidence))
+
     def update_points(self, xy_body: torch.Tensor, z_rel: torch.Tensor, valid: torch.Tensor,
-                      env_mask: torch.Tensor | None = None, point_age_s: torch.Tensor | None = None):
+                      env_mask: torch.Tensor | None = None, point_age_s: torch.Tensor | None = None,
+                      ray_origin: torch.Tensor | None = None):
         """Fuse newly delivered registered points `[B, ..., 2]` and `[B, ...]` into the grid."""
         b = self.count
         nx, ny = self.cfg.nx, self.cfg.ny
@@ -220,30 +257,46 @@ class EgocentricElevationMap:
         if not val.any():
             return
 
-        ix = torch.floor((xy[..., 0] - self.cfg.x_min_m) / self.cfg.resolution_m).long()
-        iy = torch.floor((xy[..., 1] - self.cfg.y_min_m) / self.cfg.resolution_m).long()
-        in_bounds = val & (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
-        if not in_bounds.any():
-            return
+        if ray_origin is not None:
+            self._clear_along_rays(xy, z, val, ray_origin)
 
-        flat_cell = ix.clamp(0, nx - 1) * ny + iy.clamp(0, ny - 1)
+        fx = (xy[..., 0] - self.cfg.x_min_m) / self.cfg.resolution_m - 0.5
+        fy = (xy[..., 1] - self.cfg.y_min_m) / self.cfg.resolution_m - 0.5
+        ix0 = torch.floor(fx).long()
+        iy0 = torch.floor(fy).long()
+        wx = (fx - ix0.float()).clamp(0.0, 1.0)
+        wy = (fy - iy0.float()).clamp(0.0, 1.0)
         ncells = nx * ny
         z_sum = torch.zeros((b, ncells), device=self.device, dtype=z.dtype)
         z_cnt = torch.zeros((b, ncells), device=self.device, dtype=z.dtype)
-        z_sum.scatter_add_(1, flat_cell, torch.where(in_bounds, z, torch.zeros_like(z)))
-        z_cnt.scatter_add_(1, flat_cell, in_bounds.to(z.dtype))
+        any_in = False
+        # Sub-pixel 2x2 bilinear splatting reflects beam footprint and avoids 15 Hz stride holes.
+        for ox, wx_part in ((0, 1.0 - wx), (1, wx)):
+            ix = ix0 + ox
+            vx = val & (ix >= 0) & (ix < nx)
+            for oy, wy_part in ((0, 1.0 - wy), (1, wy)):
+                iy = iy0 + oy
+                ok = vx & (iy >= 0) & (iy < ny)
+                if ok.any():
+                    any_in = True
+                    w = torch.where(ok, wx_part * wy_part, torch.zeros_like(wx))
+                    flat_cell = ix.clamp(0, nx - 1) * ny + iy.clamp(0, ny - 1)
+                    z_sum.scatter_add_(1, flat_cell, w * z)
+                    z_cnt.scatter_add_(1, flat_cell, w)
+        if not any_in:
+            return
 
         z_sum = z_sum.view(b, nx, ny)
         z_cnt = z_cnt.view(b, nx, ny)
-        hit = z_cnt > 0.0
-        meas = z_sum / z_cnt.clamp_min(1.0)
+        hit = z_cnt > 1e-4
+        meas = z_sum / z_cnt.clamp_min(1e-4)
 
-        alpha = self.cfg.height_ema_alpha
+        alpha = self.cfg.height_ema_alpha * z_cnt.clamp(0.0, 1.0)
         old_c = self.confidence
         w_new = alpha / (alpha + (1.0 - alpha) * old_c).clamp_min(1e-6)
         blended = (1.0 - w_new) * self.height + w_new * meas
         self.height = torch.where(hit, blended.clamp(-1.0, 1.0), self.height)
-        self.confidence = torch.where(hit, torch.ones_like(old_c), old_c)
+        self.confidence = torch.where(hit, torch.maximum(old_c, z_cnt.clamp(0.0, 1.0)), old_c)
         if point_age_s is not None:
             fresh_age = point_age_s.view(b, 1, 1).clamp(0.0, self.cfg.max_age_s).expand_as(self.age)
         else:
@@ -292,7 +345,7 @@ class EgocentricElevationMap:
             grid = grid.masked_fill(drop[:, None, None, None], 0.0)
             prof = prof.masked_fill(drop[:, None, None, None], 0.0)
         if shift_cells > 0:
-            shift = int(torch.randint(-shift_cells, shift_cells + 1, (1,), generator=generator).item())
+            shift = int(torch.randint(-shift_cells, shift_cells + 1, (1,), device=grid.device, generator=generator).item())
             if shift != 0:
                 grid = torch.roll(grid, shifts=shift, dims=2)
                 if shift > 0:

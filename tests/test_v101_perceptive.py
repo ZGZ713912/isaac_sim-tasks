@@ -187,6 +187,35 @@ def test_elevation_map_motion_accuracy_and_under_wheel_memory():
     assert rmse_m < 0.015, f"Floor elevation RMSE {rmse_m:.4f} m exceeded 1.5 cm"
     # Verify riser face around x_body ~= +0.15 m is captured above floor!
     assert float(emap.height.max().item()) > 0.5 * step_rise
+    # Verify ray clearing decays a stale floating phantom cell ahead without erasing the real deck!
+    phantom_ix = int((0.80 + float(emap.sub_xy[0, 0].item()) - map_cfg.x_min_m) / map_cfg.resolution_m)
+    phantom_iy = map_cfg.ny // 2
+    emap.height[0, phantom_ix, phantom_iy] = 0.25
+    emap.confidence[0, phantom_ix, phantom_iy] = 0.9
+    ray_orig = torch.tensor([[0.27, 0.0, 0.18]], dtype=torch.float32)
+    far_floor_xy = torch.tensor([[[1.60, 0.0]]], dtype=torch.float32)
+    far_floor_z = torch.tensor([[0.0]], dtype=torch.float32)
+    emap.update_points(far_floor_xy, far_floor_z, torch.ones((1, 1), dtype=torch.bool), ray_origin=ray_orig)
+    assert float(emap.confidence[0, phantom_ix, phantom_iy].item()) < 0.3
+
+    # Verify perturbation (drop + shift) works cleanly with device-local generator.
+    gen = torch.Generator(device="cpu").manual_seed(9)
+    pert = emap.inject_map_perturbation(dropout_prob=0.25, shift_cells=1, generator=gen)
+    assert pert.shape == (1, map_cfg.map_dim + map_cfg.profile_dim) and pert.isfinite().all()
+
+
+def test_signed_edge_targets_distinguish_up_and_down():
+    bank = TerrainBank(SPEC, "cpu")
+    wx = torch.zeros((4, 2), dtype=torch.float32)
+    pids = torch.tensor([
+        int(bank.lookup[TERRAIN_KINDS.index("step_up"), 5]),
+        int(bank.lookup[TERRAIN_KINDS.index("step_down"), 5]),
+        int(bank.lookup[TERRAIN_KINDS.index("slope_up"), 5]),
+        int(bank.lookup[TERRAIN_KINDS.index("slope_down"), 5]),
+    ])
+    targets = bank.query_edge_targets(pids, wx)
+    assert targets[0, 2] > 0.05 and targets[2, 2] > 0.05
+    assert targets[1, 2] < -0.05 and targets[3, 2] < -0.05
 
 
 @pytest.mark.parametrize("arch", ARCH_NAMES)
@@ -224,19 +253,23 @@ def test_all_architectures_forward_backward_aux_and_onnx(arch):
     policy.clamp_std()
     assert float(policy.log_std.exp().max().item()) <= 0.8001
 
-    # ONNX wrapper parity.
+    # ONNX wrapper parity with act_inference.
     wrapper = policy.onnx_wrapper()
     with torch.no_grad():
+        policy.reset()
+        ref_act = policy.act_inference(obs)
         if policy.is_recurrent:
             h0 = torch.zeros(1, 4, policy.gru_hidden_dim)
             out_w, h1 = wrapper(obs, h0)
             assert out_w.shape == (4, 6) and h1.shape == (1, 4, policy.gru_hidden_dim)
+            torch.testing.assert_close(out_w, ref_act, atol=1e-5, rtol=1e-5)
         else:
             out_w = wrapper(obs)
             assert out_w.shape == (4, 6)
+            torch.testing.assert_close(out_w, ref_act, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("arch", ("map_mlp", "history_tcn", "map_gru", "frames_gru"))
+@pytest.mark.parametrize("arch", ARCH_NAMES)
 def test_perceptive_ppo_full_rollout_and_update(arch):
     pytest.importorskip("rsl_rl")
     map_cfg = ElevationMapConfig.from_contract(SPEC)

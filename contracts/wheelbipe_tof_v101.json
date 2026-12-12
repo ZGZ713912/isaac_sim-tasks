@@ -12,7 +12,7 @@
   "transport_delay_s": 0.001,
   "delay_jitter_s": 0.0,
   "max_additional_frame_age_s": 0.10,
-  "history_frames": 16,
+  "history_frames": 24,
   "position_m": [0.267, 0.0, -0.123],
   "pitch_down_deg": -6.0
 }
