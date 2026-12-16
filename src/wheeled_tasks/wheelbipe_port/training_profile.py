@@ -13,7 +13,8 @@ FULL_CURRICULUM_PROFILE = "foundation-jump-v20"
 MOTION_JUMP_PROFILE = "foundation-jump-v23"
 ZERO_HOLD_PROFILE = "foundation-jump-v24"
 REAL2SIM_V25_PROFILE = "foundation-jump-v25"
-FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE, REAL2SIM_V25_PROFILE)
+REAL2SIM_V28_PROFILE = "foundation-jump-v28"
+FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE, REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE)
 RIGID_PROFILES = (FULL_CURRICULUM_PROFILE, *FLAT_MOTION_PROFILES)
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
@@ -34,7 +35,8 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  FULL_CURRICULUM_PROFILE: PROFILE_PATH.with_name("wheelbipe_full_curriculum_v20.json"),
                  MOTION_JUMP_PROFILE: PROFILE_PATH.with_name("wheelbipe_motion_jump_v23.json"),
                  ZERO_HOLD_PROFILE: PROFILE_PATH.with_name("wheelbipe_zero_hold_v24.json"),
-                 REAL2SIM_V25_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v25.json")}
+                 REAL2SIM_V25_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v25.json"),
+                 REAL2SIM_V28_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v28.json")}
 SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE, *FLAT_MOTION_PROFILES)
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
@@ -145,13 +147,19 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             terrain["terrain_reward_weights"].items() if key.startswith("step_down_")})
         spec["tasks"].append("step_down")
         spec.update(overlay, status="zero_hold_unqualified")
-    if name == REAL2SIM_V25_PROFILE:
+    if name in (REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE):
         overlay = deepcopy(spec)
-        if overlay["schema"] != "wheelbipe-coupled-real2sim-v25" or overlay["base_profile"] != ZERO_HOLD_PROFILE:
-            raise ValueError("V25 requires the V24 zero-hold and step-down course as its base")
-        spec = specification(ZERO_HOLD_PROFILE)
+        expected_base = ZERO_HOLD_PROFILE if name == REAL2SIM_V25_PROFILE else REAL2SIM_V25_PROFILE
+        expected_schema = ("wheelbipe-coupled-real2sim-v25" if name == REAL2SIM_V25_PROFILE
+                           else "wheelbipe-coupled-real2sim-v28")
+        if overlay["schema"] != expected_schema or overlay["base_profile"] != expected_base:
+            raise ValueError(f"{name} requires {expected_base} as its base")
+        spec = specification(expected_base)
         if "control_overrides" in overlay:
-            spec["control"].update(overlay.pop("control_overrides"))
+            ctrl_ov = overlay.pop("control_overrides")
+            if "tuck_spring_compensation" in ctrl_ov and isinstance(spec["control"].get("tuck_spring_compensation"), dict):
+                spec["control"]["tuck_spring_compensation"].update(ctrl_ov.pop("tuck_spring_compensation"))
+            spec["control"].update(ctrl_ov)
         if "reward_overrides" in overlay:
             spec["reward_overrides"].update(overlay.pop("reward_overrides"))
         if "terrain_reward_weights_overrides" in overlay:
@@ -163,6 +171,8 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             if "lane_scale" in hold_ov:
                 spec["position_hold"]["lane_scale"].update(hold_ov.pop("lane_scale"))
             spec["position_hold"].update(hold_ov)
+        if "step_down_overrides" in overlay:
+            spec["step_down"].update(overlay.pop("step_down_overrides"))
         if "motion_overrides" in overlay:
             mot_ov = overlay.pop("motion_overrides")
             if "zero_speed_tracking" in mot_ov and "zero_speed_tracking" in spec["motion"]:
@@ -179,7 +189,8 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
                 for phase_row in spec["phases"]:
                     if phase_row["name"] == phase_name:
                         phase_row["height_range_m"] = list(hr)
-        spec.update(overlay, status="real2sim_v25_unqualified")
+        status = "real2sim_v25_unqualified" if name == REAL2SIM_V25_PROFILE else "real2sim_v28_unqualified"
+        spec.update(overlay, status=status)
     if course_updates is None:
         return spec
     if name not in SCALABLE or type(course_updates) is not int or course_updates <= 0:
@@ -192,8 +203,12 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
     if len(set(starts)) != len(starts) or max(starts) >= course_updates:
         raise ValueError("Course budget is too short to retain every phase")
     spec["special_mode_starts"] = {key:scale(value) for key,value in spec["special_mode_starts"].items()}
+    if "spin_curriculum" in spec:
+        spec["spin_curriculum"]["ramp"] = list(map(scale, spec["spin_curriculum"]["ramp"]))
     jump = spec["jump"]
     jump["difficulty_full_update"] = scale(jump["difficulty_full_update"])
+    if "pre_jump_height_start_update" in jump:
+        jump["pre_jump_height_start_update"] = scale(jump["pre_jump_height_start_update"])
     for key in ("start_update","full_update"):
         jump["moving_jump"][key] = scale(jump["moving_jump"][key])
     if "platform" in spec:
@@ -288,6 +303,7 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
     cfg.port_leg_target_overtravel_rad = 0.
     cfg.port_leg_target_overtravel_scope = "all"
     cfg.port_tuck_spring_compensation = deepcopy(DEFAULT_TUCK_COMPENSATION)
+    cfg.port_jump_pd_schedule = None
     cfg.port_gas_feedforward = True
     cfg.port_reward_motor_only = False
     cfg.port_review_updates = ()
@@ -315,8 +331,11 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
                 or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
             raise ValueError(f"{name} requires the complete V11 real2sim calibration contract")
     elif name in RIGID_PROFILES:
-        from .real2sim import V20_RIGID_SCHEMA, V25_COUPLED_SCHEMA
-        expected_schema = V25_COUPLED_SCHEMA if name == REAL2SIM_V25_PROFILE else V20_RIGID_SCHEMA
+        from .real2sim import V20_RIGID_SCHEMA, V25_COUPLED_SCHEMA, V28_COUPLED_SCHEMA
+        expected_schema = (
+            V28_COUPLED_SCHEMA if name == REAL2SIM_V28_PROFILE
+            else (V25_COUPLED_SCHEMA if name == REAL2SIM_V25_PROFILE else V20_RIGID_SCHEMA)
+        )
         calibration = cfg.port_real2sim or {}
         if (calibration.get("schema") != expected_schema
                 or spec["native_physics_hz"] != spec["feedback_pd_hz"]
@@ -327,7 +346,7 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
         raise ValueError("Only the declared PPO init_noise_std override is supported")
     cfg.port_gas_feedforward = spec["gas_cancellation_feedforward"]
     if "control" in spec:
-        from .control import validate_tuck_compensation
+        from .control import validate_jump_pd_schedule, validate_tuck_compensation
         from .training_contract import resolve_leg_pd_gains
         control = spec["control"]
         cfg.port_leg_kp, cfg.port_leg_kd = resolve_leg_pd_gains(
@@ -336,6 +355,8 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
         cfg.port_leg_target_overtravel_scope = control["virtual_pair_overtravel_scope"]
         cfg.port_tuck_spring_compensation = deepcopy(validate_tuck_compensation(
             control["tuck_spring_compensation"]))
+        if "jump_pd_schedule" in control:
+            cfg.port_jump_pd_schedule = deepcopy(validate_jump_pd_schedule(control["jump_pd_schedule"]))
     cfg.port_reward_motor_only = True
     # User 2026-11-03: behavior diagnostics must never interrupt PPO. Historical
     # v1 review metadata remains immutable but no longer schedules learner exits.
@@ -362,7 +383,9 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
         cfg.rewards.update(spec.get("terrain_reward_weights", {}))
         cfg.rewards.update(spec.get("oscillation", {}).get("reward_weights", {}))
         cfg.rewards.update(spec.get("body_ringing", {}).get("reward_weights", {}))
+        cfg.rewards.update(spec.get("roll_damping", {}).get("reward_weights", {}))
         cfg.rewards.update(spec.get("cornering", {}).get("reward_weights", {}))
+        cfg.rewards.update(spec.get("stability_rewards", {}).get("reward_weights", {}))
         if "motion" in spec:
             from .motion import observation_contract
             cfg.port_motion = deepcopy(spec["motion"])

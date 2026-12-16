@@ -1,0 +1,145 @@
+{
+  "schema": "wheel-leg-suspended-joint-fit-v1",
+  "model_spec_sha256": "67f824bc29b05647e381f8584528d686955c2cfd99fd783ba40f382279bf2284",
+  "joint_names": [
+    "L_joint1",
+    "LL_joint1",
+    "R_joint1",
+    "RR_joint1"
+  ],
+  "motor_names": [
+    "left_hip",
+    "left_knee",
+    "right_hip",
+    "right_knee"
+  ],
+  "spring_joint_names": [
+    "L_spring_slide",
+    "R_spring_slide"
+  ],
+  "armature_kg_m2": [
+    0.00967,
+    0.016724,
+    0.00967,
+    0.014293
+  ],
+  "static_friction_nm": [
+    2.44303,
+    2.67757,
+    2.47806,
+    1.96802
+  ],
+  "dynamic_friction_nm": [
+    2.43532,
+    2.25799,
+    2.17963,
+    1.96802
+  ],
+  "viscous_friction_nm_s_per_rad": [
+    0.0015,
+    0.0031,
+    0.0023,
+    0.0014
+  ],
+  "torque_time_constant_ms": [
+    0.0214,
+    0.0214,
+    0.0008,
+    0.0008
+  ],
+  "spring_force_scale": [
+    1.01509,
+    1.04674
+  ],
+  "spring_force_offset_n": [
+    0.0,
+    0.0
+  ],
+  "spring_slider_friction_n": [
+    31.06185,
+    21.28092
+  ],
+  "spring_slider_damping_n_s_per_m": [
+    142.16342,
+    237.8677
+  ],
+  "native_effort_limit_nm": 60.0,
+  "leg_friction_implementation": "physx_native_static_dynamic_viscous",
+  "spring_slider_friction_implementation": "physx_native_coulomb",
+  "spring_slider_damping_implementation": "native_slider_damping_1khz",
+  "right_measured": true,
+  "controller_compensation": false,
+  "hardware_ready": false,
+  "base_sha256": "f2a2b94b4de31d687c46c1ee0f21778be25d8289714257958dd235a204e1e3d5",
+  "spring_correction_knots_m": [
+    0.015517683036666084,
+    0.02,
+    0.03,
+    0.045,
+    0.055,
+    0.065,
+    0.07279578035296327
+  ],
+  "spring_correction_n": [
+    [
+      -53.909533999654336,
+      -15.53133,
+      0.74978,
+      -7.74158,
+      -0.42482,
+      -13.22317,
+      -36.88653328193093
+    ],
+    [
+      -46.15011357695451,
+      -36.66928,
+      -16.15857,
+      -2.84037,
+      -5.42474,
+      -13.49257,
+      -33.21900420537493
+    ]
+  ],
+  "spring_base_sha256": "6ef3cb5bdb0d514a358af0e5419356344cd2b2461235b7ac9d2849a988a07988",
+  "feedback_age_ms": [
+    1.5,
+    1.5,
+    1.5,
+    1.5
+  ],
+  "velocity_filter_ms": [
+    5.0,
+    5.0,
+    5.0,
+    5.0
+  ],
+  "actuation_delay_ms": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+  ],
+  "compression_at_zero_m": [
+    0.06972766256835417,
+    0.06972894684289954
+  ],
+  "mj_static_threshold_rad_s": 0.01,
+  "spring_law": "base_force(compression_m) * scale + offset_n + correction_n(compression_m)",
+  "sample_period_s": 0.001,
+  "use": "bench simulation only",
+  "training_default": false,
+  "fit_inputs": [
+    "Lturn[0,123)",
+    "Rturn[0,123)",
+    "Lsweep[0,50)",
+    "Rsweep[0,50)",
+    "left_large",
+    "right_large"
+  ],
+  "training_source_commit": "37adbbd3a8c64d6b56b9e333af8c88dba1fc8aed",
+  "files_sha256": {
+    "force_curve.csv": "943b9f997ff6b5e1e29f43ef3d073ce17d451564b2b91e3b3ee3bc1683dec67b",
+    "L.xml": "3971199fb3bb43cb0292fbe3719440b26ead7b6fafcfeef3f86f82b0cf162a76",
+    "R.xml": "a53c08e42e01b7841e1e3b731d007d8c887efd5f4b188cd6db62e24c3033ee68"
+  }
+}

@@ -38,13 +38,16 @@ def reward_names(spec):
         sequence += ("jump_push_tracking",)
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
     body_ringing = tuple(spec.get("body_ringing", {}).get("reward_weights", {}))
+    roll_damping = tuple(spec.get("roll_damping", {}).get("reward_weights", {}))
     cornering = tuple(spec.get("cornering", {}).get("reward_weights", {}))
+    stability = tuple(spec.get("stability_rewards", {}).get("reward_weights", {}))
     platform = PLATFORM_REWARD_NAMES if "platform" in tasks_for(spec) else ()
     if "step_up" in spec.get("platform", {}):
         from .step_up import STEP_UP_REWARD_NAMES
         platform = STEP_UP_REWARD_NAMES
     return (REWARD_NAMES+sequence+platform
-        +tuple(spec.get("terrain_reward_weights", {}))+tuple(spec.get("motion_reward_weights", {}))+oscillation+body_ringing+cornering)
+        +tuple(spec.get("terrain_reward_weights", {}))+tuple(spec.get("motion_reward_weights", {}))
+        +oscillation+body_ringing+roll_damping+cornering+stability)
 
 
 def _validate_extensions(spec):
@@ -133,9 +136,51 @@ def validate(spec):
     if "body_ringing" in spec:
         from .body_ringing import validate_body_ringing
         validate_body_ringing(spec["body_ringing"], 1. / spec["feedback_pd_hz"])
+    if "roll_damping" in spec:
+        from .roll_damping import validate_roll_damping
+        validate_roll_damping(spec["roll_damping"], 1. / spec["feedback_pd_hz"])
     if "cornering" in spec:
         from .cornering import validate_cornering
         validate_cornering(spec)
+    if (spin_cfg := spec.get("spin_curriculum")) is not None:
+        ramp = spin_cfg.get("ramp")
+        if (not isinstance(ramp, (list, tuple)) or len(ramp) != 2
+                or any(type(v) is not int for v in ramp) or not 0 <= ramp[0] < ramp[1]):
+            raise ValueError("Invalid spin_curriculum ramp")
+        if (not math.isfinite(float(spin_cfg.get("max_rad_s", 0.))) or float(spin_cfg["max_rad_s"]) <= 0.
+                or not 0. < float(spin_cfg.get("min_fraction", 0.)) <= 1.
+                or not math.isfinite(float(spin_cfg.get("ang_vel_z_square_clamp", 0.)))
+                or float(spin_cfg["ang_vel_z_square_clamp"]) <= 0.):
+            raise ValueError("Invalid spin_curriculum bounds")
+    if (mhw := spec.get("moving_height_wave")) is not None:
+        mtasks = mhw.get("motion_tasks")
+        if (not isinstance(mtasks, (list, tuple)) or not mtasks
+                or any(t not in tasks or t in ("height", "jump", "airborne") for t in mtasks)):
+            raise ValueError("Invalid moving_height_wave motion_tasks")
+        freq = mhw.get("freq_hz_range")
+        if (not 0. <= float(mhw.get("motion_fraction", -1.)) <= 1.
+                or not 0. <= float(mhw.get("spin_fraction", -1.)) <= 1.
+                or not isinstance(freq, (list, tuple)) or len(freq) != 2
+                or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in freq)
+                or not 0. < freq[0] <= freq[1] <= 2.):
+            raise ValueError("Invalid moving_height_wave bounds")
+    if (pre_range := j.get("pre_jump_height_range_m")) is not None:
+        if (not isinstance(pre_range, (list, tuple)) or len(pre_range) != 2
+                or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in pre_range)
+                or not j["crouch_height_m"] <= pre_range[0] < pre_range[1] < j["release_height_m"]):
+            raise ValueError("Invalid pre_jump_height_range_m bounds")
+        start_u = j.get("pre_jump_height_start_update", 0)
+        if type(start_u) is not int or start_u < 0:
+            raise ValueError("Invalid pre_jump_height_start_update")
+    if (x_off := j.get("air_alignment_x_offset_m")) is not None:
+        if not isinstance(x_off, (int, float)) or not math.isfinite(x_off) or abs(float(x_off)) > .15:
+            raise ValueError("Invalid air_alignment_x_offset_m")
+    if "stability_rewards" in spec:
+        from .stability_rewards import validate_stability_rewards
+        validate_stability_rewards(spec["stability_rewards"])
+    if "roll_gain_regularization" in spec:
+        from .roll_gain_regularization import validate_roll_gain_regularization
+        validate_roll_gain_regularization(spec["roll_gain_regularization"], valid_tasks=tasks)
     return spec
 
 
@@ -210,11 +255,14 @@ class TaskSchedule:
                             if self._task_masks is not None else None)
         self.commands = torch.zeros(count, 3, device=device)
         self.height = torch.full((count,), spec["jump"]["standing_height_m"], device=device)
+        self.pre_jump_height = torch.full((count,), spec["jump"]["standing_height_m"], device=device)
         self.next_sample = torch.zeros(count, device=device)
         self.delay = torch.zeros_like(self.height)
         self.apex = torch.zeros_like(self.height)
         self.drop = torch.zeros_like(self.height)
         self.wave_phase = torch.zeros_like(self.height)
+        self.wave_active = torch.zeros(count, device=device, dtype=torch.bool)
+        self.wave_freq_hz = torch.full((count,), float(spec["sampling"]["height_wave_hz"]), device=device)
         self.update = 0
         self.has_platform = "platform" in self.tasks
         self.step_up = "step_up" in spec.get("platform", {})
@@ -298,6 +346,26 @@ class TaskSchedule:
         self.delay[ids] = low+(high-low)*self.random(len(ids))
         self.wave_phase[ids] = 2*math.pi*self.random(len(ids))
         self.next_sample[ids] = 0.
+        self.pre_jump_height[ids] = j["standing_height_m"]
+        if (pre_range := j.get("pre_jump_height_range_m")) is not None:
+            if update >= j.get("pre_jump_height_start_update", 0):
+                jump_ids = ids[self.mask("jump")[ids]]
+                if len(jump_ids):
+                    p_lo, p_hi = pre_range
+                    self.pre_jump_height[jump_ids] = p_lo+(p_hi-p_lo)*self.random(len(jump_ids))
+        self.wave_active[ids] = False
+        self.wave_freq_hz[ids] = float(self.spec["sampling"]["height_wave_hz"])
+        if (mhw := self.spec.get("moving_height_wave")) is not None:
+            motion_mask = torch.zeros(len(ids), device=self.device, dtype=torch.bool)
+            for tname in mhw["motion_tasks"]:
+                motion_mask |= self.mask(tname)[ids]
+            spin_mask = self.mask("spin")[ids]
+            u = self.random(len(ids))
+            active_wave = (motion_mask & (u < mhw["motion_fraction"])) | (spin_mask & (u < mhw["spin_fraction"]))
+            self.wave_active[ids] = active_wave
+            f_lo, f_hi = mhw["freq_hz_range"]
+            freq = f_lo+(f_hi-f_lo)*self.random(len(ids))
+            self.wave_freq_hz[ids] = torch.where(active_wave, freq, float(self.spec["sampling"]["height_wave_hz"]))
         if self.has_platform:
             self._reset_platform(ids[self.mask("platform")[ids]], update)
         if self.terrain is not None:
@@ -307,6 +375,8 @@ class TaskSchedule:
             selected = ids[self.mask(evaluation["target"])[ids]]
             cell = evaluation["cell"]
             self.height[selected] = cell["height"]
+            self.pre_jump_height[selected] = cell["height"]
+            self.wave_active[selected] = False
             if self.terrain is not None:
                 if "yaw_deg" in cell and cell["task"] != "bump":
                     self.terrain.yaw[selected] = math.radians(cell["yaw_deg"])
@@ -456,12 +526,21 @@ class TaskSchedule:
             sprint = generation % 2 == 0
             cmd[:, 0] = torch.where(dash & sprint, dash_sign*vmax*(.75+.25*self.random(n)), cmd[:, 0])
             spin = r == index("spin")
-            # Retain the original late-course spin range, including 100 rpm.
-            spin_starts = self.spec["special_mode_starts"]
-            spinmax = 4.5*math.pi if phase.get("completed_update", 0) >= spin_starts["spin_mid"] else yawmax
-            if phase["start_update"] >= spin_starts["spin_low"]:
-                spinmax = max(spinmax, 3.25*math.pi)
-            cmd[:, 2] = torch.where(spin, sign*spinmax*(.5+.5*self.random(n)), cmd[:, 2])
+            spin_cfg = self.spec.get("spin_curriculum")
+            if spin_cfg is not None:
+                completed = phase.get("completed_update", phase["start_update"])
+                ramp = spin_cfg["ramp"]
+                progress = min(max((completed-ramp[0])/max(ramp[1]-ramp[0], 1), 0.), 1.)
+                spinmax = max(yawmax, yawmax+(spin_cfg["max_rad_s"]-yawmax)*progress)
+                low_frac = spin_cfg["min_fraction"]
+                cmd[:, 2] = torch.where(spin, sign*spinmax*(low_frac+(1.-low_frac)*self.random(n)), cmd[:, 2])
+            else:
+                # Retain the original late-course spin range, including 100 rpm.
+                spin_starts = self.spec["special_mode_starts"]
+                spinmax = 4.5*math.pi if phase.get("completed_update", 0) >= spin_starts["spin_mid"] else yawmax
+                if phase["start_update"] >= spin_starts["spin_low"]:
+                    spinmax = max(spinmax, 3.25*math.pi)
+                cmd[:, 2] = torch.where(spin, sign*spinmax*(.5+.5*self.random(n)), cmd[:, 2])
             arc = self.spec.get("arc_commands")
             if arc:
                 # Arcs: the same speed samples plus a yaw rate whose centripetal
@@ -492,8 +571,10 @@ class TaskSchedule:
             self.commands[ids] = cmd
             hlow, hhigh = phase["height_range_m"]
             self.height[ids] = hlow+(hhigh-hlow)*self.random(n)
-            jump = (r == index("jump")) | (r == index("airborne"))
-            self.height[ids[jump]] = self.spec["jump"]["standing_height_m"]
+            jump_only = r == index("jump")
+            airborne_only = r == index("airborne")
+            self.height[ids[jump_only]] = self.pre_jump_height[ids[jump_only]]
+            self.height[ids[airborne_only]] = self.spec["jump"]["standing_height_m"]
             moving = self.spec["jump"].get("moving_jump")
             if moving:
                 ramp = self.moving_ramp()
@@ -559,8 +640,8 @@ class TaskSchedule:
             self.height.masked_fill_(ground, self.spec["jump"]["standing_height_m"])
         hlow, hhigh = phase["height_range_m"]
         wave = (hlow+hhigh)/2+(hhigh-hlow)/2*torch.sin(
-            2*math.pi*self.spec["sampling"]["height_wave_hz"]*age+self.wave_phase)
-        return self.commands, torch.where(self.mask("height"), wave, self.height)
+            2*math.pi*self.wave_freq_hz*age+self.wave_phase)
+        return self.commands, torch.where(self.mask("height") | self.wave_active, wave, self.height)
 
     def reference(self, age):
         if self.has_platform and not self.step_up:
@@ -578,8 +659,9 @@ class TaskSchedule:
         flight = jumper & (push_time > duration) & (push_time < duration+flight_seconds)
         active = ((jumper & (t >= 0)) | self.mask("airborne")) & (age < j["outcome_seconds"])
         p = (t/j["crouch_seconds"]).clamp(0., 1.)
-        h = torch.full_like(age, j["standing_height_m"])
-        h = torch.where(crouch, h+(j["crouch_height_m"]-h)*(3*p.square()-2*p.pow(3)), h)
+        standing = torch.full_like(age, j["standing_height_m"])
+        start_h = self.pre_jump_height
+        h = torch.where(crouch, start_h+(j["crouch_height_m"]-start_h)*(3*p.square()-2*p.pow(3)), standing)
         acceleration = release_v/duration
         h = torch.where(push, j["crouch_height_m"]+.5*acceleration*push_time.square(), h)
         if v2:
@@ -854,7 +936,8 @@ class JumpObserver:
         flight = self.flown & ~self.landed & active
         height_phase = active & ~flight
         height_error = height-ref["height"]
-        placement = torch.exp(-(wheel_body[:, :, 0]/.08).square()).mean(-1)
+        x_offset = float(j.get("air_alignment_x_offset_m", 0.))
+        placement = torch.exp(-((wheel_body[:, :, 0]-x_offset)/.08).square()).mean(-1)
         legs = wheel_body[:, :, (0, 2)].norm(dim=-1)
         self.last_air_alignment.zero_()
         self.last_air_tuck.zero_()
@@ -939,9 +1022,9 @@ class JumpObserver:
         events = (bonuses["liftoff"]*self.liftoff_event+bonuses["landing"]*self.landing_event
                   +bonuses["success"]*self.success_event+bonuses["timeout"]*self.timeout_event)
         if j.get("reward_version", 1) >= 2:
-            # Center preparation tracking on an idle robot. Waiting at standing
+            # Center preparation tracking on an idle robot. Waiting at pre-jump
             # height must never earn the jump reward after a missed push.
-            idle_error = j["standing_height_m"]-ref["height"]
+            idle_error = s.pre_jump_height-ref["height"]
             tracking = (torch.exp(-(height_error/.035).square())
                         -torch.exp(-(idle_error/.035).square()))
             preparing = active & (ref["crouch"] | ref["push"])
