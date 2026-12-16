@@ -1,0 +1,106 @@
+{
+  "schema": "wheel-leg-coupled-plant-v1",
+  "model_spec_sha256": "67f824bc29b05647e381f8584528d686955c2cfd99fd783ba40f382279bf2284",
+  "joint_names": [
+    "L_joint1",
+    "LL_joint1",
+    "R_joint1",
+    "RR_joint1"
+  ],
+  "motor_names": [
+    "left_hip",
+    "left_knee",
+    "right_hip",
+    "right_knee"
+  ],
+  "spring_joint_names": [
+    "L_spring_slide",
+    "R_spring_slide"
+  ],
+  "armature_kg_m2": [
+    0.00967,
+    0.016724,
+    0.00967,
+    0.014293
+  ],
+  "static_friction_nm": [
+    2.44303,
+    2.67757,
+    2.47806,
+    1.96802
+  ],
+  "dynamic_friction_nm": [
+    2.43532,
+    2.25799,
+    2.17963,
+    1.96802
+  ],
+  "viscous_friction_nm_s_per_rad": [
+    0.0015,
+    0.0031,
+    0.0023,
+    0.0014
+  ],
+  "torque_time_constant_ms": [
+    0.0214,
+    0.0214,
+    0.0008,
+    0.0008
+  ],
+  "spring_force_scale": [
+    1.01509,
+    1.04674
+  ],
+  "spring_force_offset_n": [
+    0.0,
+    0.0
+  ],
+  "spring_slider_friction_n": [
+    31.06185,
+    21.28092
+  ],
+  "spring_slider_damping_n_s_per_m": [
+    142.16342,
+    237.8677
+  ],
+  "native_effort_limit_nm": 60.0,
+  "leg_friction_implementation": "physx_native_static_dynamic_viscous",
+  "spring_slider_friction_implementation": "physx_native_coulomb",
+  "spring_slider_damping_implementation": "virtual_work_motor_projection_v1",
+  "right_measured": true,
+  "spring_correction_knots_m": [
+    0.015517683036666084,
+    0.02,
+    0.03,
+    0.045,
+    0.055,
+    0.065,
+    0.07279578035296327
+  ],
+  "spring_correction_n": [
+    [
+      -53.909533999654336,
+      -15.53133,
+      0.74978,
+      -7.74158,
+      -0.42482,
+      -13.22317,
+      -36.88653328193093
+    ],
+    [
+      -46.15011357695451,
+      -36.66928,
+      -16.15857,
+      -2.84037,
+      -5.42474,
+      -13.49257,
+      -33.21900420537493
+    ]
+  ],
+  "spring_base_sha256": "6ef3cb5bdb0d514a358af0e5419356344cd2b2461235b7ac9d2849a988a07988",
+  "controller_compensation": false,
+  "hardware_ready": false,
+  "files_sha256": {
+    "bench_source.json": "2d7af22b82cadf7b1d868e3828ad03a54381b0947d78ebba2981c182094d902a"
+  }
+}

@@ -1,0 +1,259 @@
+{
+  "schema": "wheelbipe-coupled-real2sim-v28",
+  "base_profile": "foundation-jump-v25",
+  "real2sim": "contracts/wheelbipe_real2sim_v28.json",
+  "total_updates": 25000,
+  "control_overrides": {
+    "leg_kp_nm_per_rad": {
+      "hip": 40.0,
+      "knee": 45.0
+    },
+    "leg_kd_nm_s_per_rad": {
+      "hip": 1.8,
+      "knee": 1.8
+    },
+    "jump_pd_schedule": {
+      "leg_kp_nm_per_rad": {
+        "hip": 65.0,
+        "knee": 60.0
+      },
+      "leg_kd_nm_s_per_rad": {
+        "hip": 2.2,
+        "knee": 1.8
+      },
+      "ramp_up_s": 0.10,
+      "ramp_down_s": 0.20,
+      "eligibility": "external active jump request clock only (ref['requested'] & ref['active']); zero contact, apex, or observer state"
+    },
+    "tuck_spring_compensation": {
+      "mode": "model",
+      "gain": 0.90,
+      "cap_nm": 18.0,
+      "error_on_rad": 0.02,
+      "error_full_rad": 0.10,
+      "inward_pd_full_nm": 2.0
+    }
+  },
+  "phases": [
+    {
+      "start_update": 0,
+      "name": "low_speed_balance",
+      "vx_max_m_s": 0.35,
+      "yaw_max_rad_s": 0.5,
+      "standing_fraction": 0.5,
+      "height_range_m": [0.28, 0.34],
+      "reset_leg_length_m": [0.22, 0.29],
+      "reset_leg_angle_rad": [-0.04, 0.04],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 1800,
+      "name": "slow_motion_height",
+      "vx_max_m_s": 0.8,
+      "yaw_max_rad_s": 1.5,
+      "standing_fraction": 0.35,
+      "height_range_m": [0.26, 0.38],
+      "reset_leg_length_m": [0.20, 0.32],
+      "reset_leg_angle_rad": [-0.12, 0.12],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 5000,
+      "name": "full_height_and_moving_jump",
+      "vx_max_m_s": 1.5,
+      "yaw_max_rad_s": 3.141592653589793,
+      "standing_fraction": 0.3,
+      "height_range_m": [0.23, 0.42],
+      "reset_leg_length_m": [0.18, 0.35],
+      "reset_leg_angle_rad": [-0.22, 0.22],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 9000,
+      "name": "mid_high_speed_motion",
+      "vx_max_m_s": 2.1,
+      "yaw_max_rad_s": 4.71238898038469,
+      "standing_fraction": 0.25,
+      "height_range_m": [0.23, 0.42],
+      "reset_leg_length_m": [0.18, 0.35],
+      "reset_leg_angle_rad": [-0.26, 0.26],
+      "predefined_ground_start": false
+    },
+    {
+      "start_update": 12000,
+      "name": "full_flat_commands",
+      "vx_max_m_s": 2.7,
+      "yaw_max_rad_s": 6.283185307179586,
+      "standing_fraction": 0.25,
+      "height_range_m": [0.23, 0.42],
+      "reset_leg_length_m": [0.18, 0.35],
+      "reset_leg_angle_rad": [-0.30, 0.30],
+      "predefined_ground_start": false
+    }
+  ],
+  "special_mode_starts": {
+    "dash": 10500,
+    "spin_low": 7000,
+    "spin_mid": 14500
+  },
+  "spin_curriculum": {
+    "ramp": [7000, 14500],
+    "max_rad_s": 10.995574287564276,
+    "min_fraction": 0.4,
+    "ang_vel_z_square_clamp": 4.0
+  },
+  "moving_height_wave": {
+    "motion_tasks": ["forward", "reverse", "turn"],
+    "motion_fraction": 0.4,
+    "spin_fraction": 0.4,
+    "freq_hz_range": [0.20, 0.35]
+  },
+  "step_down_overrides": {
+    "speed_min_m_s": 0.35,
+    "straight_fraction": 0.45,
+    "low_speed_fraction": 0.35,
+    "low_speed_max_m_s": 0.70
+  },
+  "jump_overrides": {
+    "release_height_m": 0.39,
+    "apex_start_m": [0.47, 0.50],
+    "apex_final_m": [0.49, 0.55],
+    "difficulty_full_update": 11000,
+    "pre_jump_height_range_m": [0.25, 0.36],
+    "pre_jump_height_start_update": 1800,
+    "tuck_target_delta_m": 0.17,
+    "minimum_bilateral_tuck_delta_m": 0.11,
+    "air_tuck_scale": 6.0,
+    "landing_extension_delta_m": 0.04,
+    "air_alignment_x_offset_m": -0.02,
+    "moving_jump": {
+      "start_update": 3000,
+      "full_update": 11000,
+      "maximum_vx_m_s": 2.0,
+      "fraction": 0.65,
+      "speed_range_m_s": [0.5, 2.0]
+    },
+    "supported_push_tracking": {
+      "scale_per_s": 6.0,
+      "velocity_width_m_s": 0.45
+    },
+    "sequence_objective": {
+      "push_velocity_scale": 6.0,
+      "release_energy_bonus": 6.0,
+      "minimum_flight_com_rise_m": 0.08
+    }
+  },
+  "reward_overrides": {
+    "flat_orientation_x_exp": 1.0,
+    "flat_orientation_y_exp": 1.8,
+    "stand_still_lin_vel": -1.5,
+    "action_smoothness_leg": -0.08,
+    "action_smoothness_wheel": -0.02,
+    "action_rate": -0.015
+  },
+  "level_overrides": {
+    "roll_deadband_deg": 1.5,
+    "roll_scale_deg": 2.0,
+    "pitch_deadband_deg": 1.0,
+    "pitch_scale_deg": 1.2
+  },
+  "position_hold_overrides": {
+    "hold_sigma_m": 0.06,
+    "drift_deadband_m": 0.015,
+    "drift_scale_m": 0.10,
+    "drift_clamp": 25.0,
+    "lane_scale": {
+      "stand": 1.0,
+      "spin": 0.75,
+      "height": 0.75
+    }
+  },
+  "terrain_reward_weights_overrides": {
+    "level_roll": -0.6,
+    "level_pitch": -1.0,
+    "position_hold": 1.8,
+    "position_drift": -0.9
+  },
+  "body_ringing": {
+    "bands_hz": [[1.0, 5.5], [5.5, 14.0]],
+    "command_grace_s": 0.24,
+    "transition_scale": 0.2,
+    "support_grace_s": 0.1,
+    "support_memory_s": 0.12,
+    "min_wheel_force_n": 2.0,
+    "normalization": [0.16, 0.025, 1.0],
+    "deadband": [0.015, 0.002, 0.12],
+    "reward_weights": {
+      "chassis_pitch_ringing": -0.85,
+      "chassis_roll_ringing": -0.8,
+      "wheel_common_ringing": -0.5
+    }
+  },
+  "stability_rewards": {
+    "reset_grace_s": 0.3,
+    "still_pitch_rate_clamp": 9.0,
+    "straight_yaw": {
+      "min_vx_m_s": 0.5,
+      "full_vx_m_s": 2.7,
+      "min_speed_weight": 0.3,
+      "yaw_scale_rad_s": 0.15,
+      "clamp": 9.0
+    },
+    "spin_wide_sigma_rad_s": 3.5,
+    "jump_pitch": {
+      "backward_rate_multiplier": 2.0,
+      "backward_pitch_deadband_deg": 2.0,
+      "backward_pitch_scale_deg": 4.0,
+      "clamp": 12.0
+    },
+    "reward_weights": {
+      "still_pitch_rate": -0.45,
+      "straight_yaw_hold": -0.50,
+      "spin_wide_tracking": 1.2,
+      "jump_pitch_rate": -0.35
+    }
+  },
+  "roll_damping": {
+    "band_hz": [5.5, 14.0],
+    "command_grace_s": 0.24,
+    "transition_scale": 0.2,
+    "support_grace_s": 0.1,
+    "support_memory_s": 0.12,
+    "min_wheel_force_n": 2.0,
+    "roll_rate_deadband_rad_s": 0.04,
+    "roll_rate_scale_rad_s": 0.35,
+    "leg_diff_deadband": 0.015,
+    "leg_diff_scale": 0.15,
+    "leg_diff_clamp": 9.0,
+    "reward_weights": {
+      "roll_rate_ringing": -0.90,
+      "leg_diff_action_rate": -0.25
+    }
+  },
+  "roll_gain_regularization": {
+    "freq_hz_range": [5.0, 18.0],
+    "amplitude_rad_s_range": [0.2, 1.0],
+    "target_leg_gain": 0.12,
+    "target_wheel_gain": 0.25,
+    "weight": 0.05,
+    "wheel_loss_scale": 0.5,
+    "target_lr_diff_gain": 0.04,
+    "lr_parity_loss_scale": 3.0,
+    "gy_amplitude_range": [0.02, 0.08],
+    "target_gy_leg_gain": 1.0,
+    "gy_loss_scale": 0.05,
+    "target_static_lr_asym": 0.08,
+    "static_asym_loss_scale": 2.0,
+    "batch_size": 512,
+    "max_tilt_deg": 20.0,
+    "ordinary_tasks": ["stand", "forward", "reverse", "height", "turn", "dash", "spin"]
+  },
+  "changes": [
+    "Upgrade plant to contracts/wheelbipe_real2sim_v28.json: 2026-12-14 side-specific joint fit with 7-knot spring corrections, symmetric 1.0 nominal torque efficiency, 23.0 kg / -2.0 cm CoM calibration, hardware-measured 2 kHz ECAT/CAN delay envelope, and lightweight zero-mean EKF IMU lag.",
+    "Introduce jump-request-gated smooth dual-gain PD (ordinary hip/knee 40/45, Kd 1.8/1.8 -> jump request 65/60, Kd 2.2/1.8 with 0.10 s / 0.20 s ramp) using only external jump request timing.",
+    "Raise tuck spring cancellation (gain 0.90, cap 18 Nm), airborne tuck target (0.17 m) and bilateral gate (0.11 m), push/release energy rewards, release height (0.39 m), apex targets ([0.47,0.50]->[0.49,0.55] m), minimum CoM rise (0.08 m), pre-jump stance height diversity ([0.25,0.36] m), CoM-aligned air placement (-0.02 m), and high-speed moving jumps (65% up to +/-2.0 m/s).",
+    "Restore smooth u=1800 height phase ([0.26,0.38] m), add 5-phase speed schedule (2.7 m/s at u=12000), continuous moving/spinning height waves (40% of forward/reverse/turn and spin at 0.20-0.35 Hz), linear 105 rpm spin ramp with wide-sigma gradient, and targeted standstill pitch damping, high-speed straight yaw hold, and jump backward-pitch suppression.",
+    "Extend default budget to 25000 updates (10500 full-difficulty polish updates after the final milestone at u=14500).",
+    "Harden 8-12 Hz closed-loop roll phase margin and L/R symmetry: widen real2sim delay and IMU gyro filter DR bounds with independent per-side (L/R) leg delay sampling (retaining the real asymmetric 2026-12-14 fit and slightly widening slider friction/damping upper DR bounds), relax roll-angle reward curvature back to V23-like levels (level_roll=-0.6, deadband=1.5 deg, scale=2.0 deg, flat_orientation_x_exp=1.0; K_roll ~1249/rad^2 vs V25 3282/rad^2), add reward-side 5.5-14 Hz roll_rate_ringing (-0.90) + differential leg_diff_action_rate (-0.25), and attach PPO-side actor-only 5-18 Hz per-axis quadrature omega_x gain hinge (target 0.12/0.25) with high-frequency L/R amplitude+phase parity (|H_L-H_R|<=0.04), roll-gravity gy gain cap (<=1.0), and deadbanded static mirror symmetry (<=0.08)."
+  ]
+}

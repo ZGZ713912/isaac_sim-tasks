@@ -157,12 +157,12 @@ def main():
         gap_limit = constraint_limit_m(args.max_constraint_gap_mm)
         args.leg_armature = leg_armature_kg_m2(args.leg_armature)
         if "real2sim" in profile:
-            from wheeled_tasks.wheelbipe_port.real2sim import V25_COUPLED_SCHEMA, load as load_real2sim
+            from wheeled_tasks.wheelbipe_port.real2sim import COUPLED_SCHEMAS, load as load_real2sim
             contract = load_real2sim(profile["real2sim"])
-            if (contract.get("schema") == V25_COUPLED_SCHEMA
+            if (contract.get("schema") in COUPLED_SCHEMAS
                     and "nominal_kg_m2" in contract.get("leg_armature", {})
                     and args.leg_armature != DEFAULT_LEG_ARMATURE_KG_M2):
-                raise ValueError("Per-axis leg armature is pinned by the V25 real2sim contract; omit --leg-armature")
+                raise ValueError("Per-axis leg armature is pinned by the coupled real2sim contract; omit --leg-armature")
         args.leg_target_projection_penalty = projection_penalty(args.leg_target_projection_penalty)
         args.leg_kp,args.leg_kd = resolve_leg_pd_gains(args.leg_kp,args.leg_kd)
         solver = solver_settings(profile,solver_type=args.solver_type,position_iterations=args.solver_position_iterations,
@@ -351,6 +351,8 @@ def main():
             leg_armature_joint_names=[ACTIVE[i] for i in (0,1,3,4)],
             leg_kp_Nm_per_rad=env.control.settings["leg_kp"],
             leg_kd_Nm_per_rad_s=env.control.settings["leg_kd"],
+            jump_pd_schedule=(env.jump_pd_scheduler.summary()
+                if getattr(env, "jump_pd_scheduler", None) is not None else None),
             leg_armature_native_readback_kg_m2=leg_armatures[0].cpu().tolist(),
             leg_armature_readback_verified_envs=args.num_envs,
             leg_armature_randomized=env.leg_armature is not None,
@@ -497,6 +499,9 @@ def main():
             if getattr(env, "body_ringing", None) is not None:
                 receipt["body_ringing_metrics"] = {tag:float(value)
                     for tag,value in env.body_ringing.take_metrics().items()}
+            if getattr(env, "roll_damping", None) is not None:
+                receipt["roll_damping_metrics"] = {tag:float(value)
+                    for tag,value in env.roll_damping.take_metrics().items()}
             if getattr(env, "cornering", None) is not None:
                 receipt["cornering_metrics"] = {tag:float(value)
                     for tag,value in env.cornering.take_metrics().items()}
@@ -520,6 +525,11 @@ def main():
                 from wheeled_tasks.wheelbipe_port.advantage import attach_task_advantage_normalization
                 task_advantage_metrics = attach_task_advantage_normalization(
                     runner.alg, env.task_schedule.role, env.task_schedule.tasks, profile["advantage_normalization"])
+            roll_gain_metrics = {}
+            if "roll_gain_regularization" in profile:
+                from wheeled_tasks.wheelbipe_port.roll_gain_regularization import attach_roll_gain_regularization
+                roll_gain_metrics = attach_roll_gain_regularization(
+                    runner.alg, env.task_schedule.role, env.task_schedule.tasks, profile["roll_gain_regularization"])
             if runner.alg.optimizer.state and args.resume is None:
                 raise ValueError("A fresh experiment must start with empty Adam")
             if rigid_course:
@@ -555,6 +565,8 @@ def main():
                     runner.writer.add_scalar(tag, value, values["it"])
                 for tag, value in task_advantage_metrics.items():
                     runner.writer.add_scalar(tag, value, values["it"])
+                for tag, value in roll_gain_metrics.items():
+                    runner.writer.add_scalar(tag, value, values["it"])
                 if args.training_profile.startswith("foundation-jump-"):
                     from wheeled_tasks.wheelbipe_port.mixed_curriculum import rollout_metrics
                     storage = runner.alg.storage
@@ -581,6 +593,9 @@ def main():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.body_ringing is not None:
                         for tag, value in env.body_ringing.take_metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.roll_damping is not None:
+                        for tag, value in env.roll_damping.take_metrics().items():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.cornering is not None:
                         for tag, value in env.cornering.take_metrics().items():

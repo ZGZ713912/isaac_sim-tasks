@@ -14,6 +14,9 @@ V11_RIGID_SCHEMA = "wheelbipe-real2sim-v11-v1"
 V11_SCHEMA = "wheelbipe-real2sim-v11-v2"
 V20_RIGID_SCHEMA = "wheelbipe-real2sim-v20-v1"
 V25_COUPLED_SCHEMA = "wheelbipe-real2sim-v25-v1"
+V28_COUPLED_SCHEMA = "wheelbipe-real2sim-v28-v1"
+COUPLED_SCHEMAS = (V25_COUPLED_SCHEMA, V28_COUPLED_SCHEMA)
+JOINT_FIT_SCHEMAS = (V28_COUPLED_SCHEMA,)
 MAX_FEEDBACK_TICKS = 2.
 MAX_ACTUATION_TICKS = 4.
 MAX_POLICY_ACTION_TICKS = 5
@@ -31,7 +34,7 @@ def load(path=CONTRACT, root=ROOT):
     spec["contract_file_sha256"] = digest(root/path)
     if spec.get("schema") in (V11_RIGID_SCHEMA, V11_SCHEMA, V20_RIGID_SCHEMA):
         return _load_v11(spec, root)
-    if spec.get("schema") == V25_COUPLED_SCHEMA:
+    if spec.get("schema") in COUPLED_SCHEMAS:
         return _load_v25(spec, root)
     if spec.get("schema") != "wheelbipe-real2sim-v3":
         raise ValueError("Unsupported real2sim contract")
@@ -107,11 +110,64 @@ def _load_v11(spec, root):
     return result
 
 
-def _validate_unit_scale_range(bounds, name):
+def _validate_unit_scale_range(bounds, name, nominal_scale=1.):
     if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
             or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in bounds)
-            or not 0. < bounds[0] <= 1. <= bounds[1]):
+            or not isinstance(nominal_scale, (int, float)) or not math.isfinite(nominal_scale)
+            or not 0. < bounds[0] <= nominal_scale <= bounds[1]):
         raise ValueError(f"Invalid scale range for {name}: {bounds}")
+
+
+def _validate_imu_ekf(cfg):
+    if not isinstance(cfg, dict):
+        raise ValueError("Invalid imu_ekf configuration")
+    enabled = cfg.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("imu_ekf.enabled must be boolean")
+    if cfg.get("model") != "bmi088_ekf_200hz_v1":
+        raise ValueError("imu_ekf.model must be bmi088_ekf_200hz_v1")
+    if (type(cfg.get("adc_bits")) is not int or cfg["adc_bits"] != 16
+            or type(cfg.get("gyro_filter_stages")) is not int or not 1 <= cfg["gyro_filter_stages"] <= 4):
+        raise ValueError("Invalid imu_ekf ADC bits or gyro_filter_stages")
+    for key, lo_b, hi_b in (
+        ("accel_sample_rate_hz", 200., 4000.),
+        ("gyro_full_scale_rad_s", 5., 100.),
+        ("accel_full_scale_g", 2., 32.),
+        ("ekf_gate_noise", 1e-4, 1.),
+        ("chi_square_threshold", 0.5, 25.),
+        ("gyro_scale_error_fraction", 0., 0.1),
+    ):
+        val = cfg.get(key)
+        if not isinstance(val, (int, float)) or not math.isfinite(val) or not lo_b <= float(val) <= hi_b:
+            raise ValueError(f"Invalid imu_ekf.{key}")
+    for key, lo_b, hi_b in (
+        ("gyro_filter_tau_ms", 0., 20.),
+        ("observation_delay_ms", 0., 15.),
+        ("angular_acceleration_filter_tau_ms", 1., 100.),
+        ("ekf_process_noise", 1e-6, 1e-1),
+        ("ekf_measurement_noise", 1e-2, 100.),
+        ("gyro_white_noise_rad_s", 0., 0.1),
+        ("accel_white_noise_g", 0., 0.5),
+    ):
+        row = cfg.get(key)
+        if not isinstance(row, dict) or "nominal" not in row or "range" not in row:
+            raise ValueError(f"Invalid imu_ekf.{key} dict")
+        low, high = row["range"]
+        nom = row["nominal"]
+        if (not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (low, nom, high))
+                or not lo_b <= low <= nom <= high <= hi_b):
+            raise ValueError(f"Invalid imu_ekf.{key} bounds")
+    _validate_float_array(cfg.get("sensor_position_body_m"), 3, "imu_ekf.sensor_position_body_m", allow_signed_bound=0.5)
+    _validate_float_array(cfg.get("lever_arm_offset_error_m"), 3, "imu_ekf.lever_arm_offset_error_m")
+    _validate_float_array(cfg.get("accel_bias_g"), 3, "imu_ekf.accel_bias_g")
+    if any(v > 0.15 for v in cfg["accel_bias_g"]):
+        raise ValueError("imu_ekf.accel_bias_g exceeds 0.15 g")
+    bw = cfg.get("gyro_bias_walk_rad_s_s")
+    if (not isinstance(bw, (list, tuple)) or len(bw) != 2
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in bw)
+            or not 0. <= bw[0] <= bw[1] <= 0.2):
+        raise ValueError("Invalid imu_ekf.gyro_bias_walk_rad_s_s bounds")
+    return cfg
 
 
 def _validate_float_array(values, length, name, *, allow_signed_bound=None, positive=False):
@@ -173,6 +229,21 @@ def _load_v25(spec, root):
     if not isinstance(limit_nm, (int, float)) or not math.isfinite(limit_nm) or limit_nm < 40.:
         raise ValueError("Coupled leg plant native effort limit must be at least 40 Nm")
 
+    if spec["schema"] in JOINT_FIT_SCHEMAS:
+        if spec.get("symmetrize_coupled_plant") is not False:
+            raise ValueError("Joint-fit real2sim contract requires symmetrize_coupled_plant=false")
+        if model.get("spring_base_sha256") != spec["gas_spring_plant"]["model_sha256"]:
+            raise ValueError("Joint-fit plant requires its original gas spring curve")
+        knots = model.get("spring_correction_knots_m")
+        _validate_float_array(knots, 7, "spring_correction_knots_m")
+        if any(a >= b for a, b in zip(knots, knots[1:])):
+            raise ValueError("Spring correction knots must strictly increase")
+        rows = model.get("spring_correction_n")
+        if not isinstance(rows, list) or len(rows) != 2:
+            raise ValueError("Expected left and right spring corrections")
+        for row in rows:
+            _validate_float_array(row, len(knots), "spring_correction_n", allow_signed_bound=200.)
+
     gas = spec["gas_spring_plant"]
     if digest(root/gas["model_path"]) != gas["model_sha256"]:
         raise ValueError("real2sim gas_spring_plant model differs from its contract hash")
@@ -180,8 +251,12 @@ def _load_v25(spec, root):
             or gas.get("force_offset_n") != model["spring_force_offset_n"]
             or gas.get("damping_implementation") != model["spring_slider_damping_implementation"]):
         raise ValueError("V25 gas_spring_plant settings disagree with coupled leg plant")
-    _validate_unit_scale_range(gas.get("slider_friction_scale_range"), "slider_friction_scale_range")
-    _validate_unit_scale_range(gas.get("slider_damping_scale_range"), "slider_damping_scale_range")
+    _validate_unit_scale_range(
+        gas.get("slider_friction_scale_range"), "slider_friction_scale_range",
+        gas.get("slider_friction_nominal_scale", 1.))
+    _validate_unit_scale_range(
+        gas.get("slider_damping_scale_range"), "slider_damping_scale_range",
+        gas.get("slider_damping_nominal_scale", 1.))
 
     arm = spec["leg_armature"]
     if (arm.get("nominal_kg_m2") != model["armature_kg_m2"]
@@ -193,7 +268,8 @@ def _load_v25(spec, root):
     if (fric.get("mode") != "native_physx_scaled"
             or fric.get("native_effort_limit_nm") != limit_nm):
         raise ValueError("V25 leg_friction requires native_physx_scaled matching model effort limit")
-    _validate_unit_scale_range(fric.get("scale_range"), "leg_friction.scale_range")
+    _validate_unit_scale_range(
+        fric.get("scale_range"), "leg_friction.scale_range", fric.get("nominal_scale", 1.))
 
     params = spec["leg_feedback"]["real_parameters"]
     for name in ("velocity_filter_tau_ms", "feedback_age_ms", "actuation_delay_ms"):
@@ -227,6 +303,8 @@ def _load_v25(spec, root):
             raise ValueError("Invalid policy_action_delay_ms range")
     if (replaces := params.get("policy_action_delay_replaces_frame_age")) is not None and not isinstance(replaces, bool):
         raise ValueError("policy_action_delay_replaces_frame_age must be boolean")
+    if (per_side := params.get("per_side_delay")) is not None and not isinstance(per_side, bool):
+        raise ValueError("per_side_delay must be boolean")
 
     loaded_eff = spec.get("loaded_torque_efficiency")
     if loaded_eff is not None:
@@ -266,6 +344,10 @@ def _load_v25(spec, root):
         if not 0.10 <= ground_friction[0] < ground_friction[1] <= 1.2:
             raise ValueError("Invalid V25 ground_friction_range bounds")
 
+    imu_ekf = spec.get("imu_ekf")
+    if imu_ekf is not None:
+        _validate_imu_ekf(imu_ekf)
+
     wheel_cfg, encoder, wheel_quantum = _load_wheel_and_encoders(spec, root)
     result = dict(
         schema=spec["schema"],
@@ -294,6 +376,8 @@ def _load_v25(spec, root):
         result["ground_friction_range"] = list(ground_friction)
     if ground_cal is not None:
         result["ground_calibration"] = ground_cal
+    if imu_ekf is not None:
+        result["imu_ekf"] = imu_ekf
     return result
 
 
@@ -361,22 +445,41 @@ def sample_armature(spec, count, amplitude, device, default_base):
 def sample_native_leg_friction(spec, count, amplitude, device):
     """Per-env (static, dynamic, viscous) tensors of shape (count, 4) for PhysX."""
     model = spec["coupled_leg_model"]
+    nom = spec["leg_friction"].get("nominal_scale", 1.)
     low, high = spec["leg_friction"]["scale_range"]
-    scale = sample((count, 4), 1., low, high, amplitude, device)
+    scale = sample((count, 4), nom, low, high, amplitude, device)
     static = torch.tensor(model["static_friction_nm"], device=device, dtype=torch.float32) * scale
     dynamic = torch.tensor(model["dynamic_friction_nm"], device=device, dtype=torch.float32) * scale
     viscous = torch.tensor(model["viscous_friction_nm_s_per_rad"], device=device, dtype=torch.float32).expand(count, -1).clone()
     return static, dynamic, viscous
 
 
+class JointFitSpringForce:
+    """Piecewise-linear side-specific additive spring force correction over the base curve."""
+
+    def __init__(self, model, device):
+        self.knots = torch.tensor(model["spring_correction_knots_m"], device=device, dtype=torch.float32)
+        self.correction = torch.tensor(model["spring_correction_n"], device=device, dtype=torch.float32)
+
+    def __call__(self, gas, compression, scale, offset):
+        x = compression.clamp(self.knots[0], self.knots[-1])
+        correction = torch.stack([
+            gas.interpolate(self.knots, row, x[:, side])
+            for side, row in enumerate(self.correction)
+        ], dim=1)
+        return gas.physical_force(x) * scale + offset + correction
+
+
 def sample_spring_dissipation(spec, count, amplitude, device):
     """Per-env (slider_coulomb_n, slider_damping_n_s_per_m) tensors of shape (count, 2)."""
     model = spec["coupled_leg_model"]
     gas = spec["gas_spring_plant"]
+    f_nom = gas.get("slider_friction_nominal_scale", 1.)
+    d_nom = gas.get("slider_damping_nominal_scale", 1.)
     f_lo, f_hi = gas["slider_friction_scale_range"]
     d_lo, d_hi = gas["slider_damping_scale_range"]
-    f_scale = sample((count, 2), 1., f_lo, f_hi, amplitude, device)
-    d_scale = sample((count, 2), 1., d_lo, d_hi, amplitude, device)
+    f_scale = sample((count, 2), f_nom, f_lo, f_hi, amplitude, device)
+    d_scale = sample((count, 2), d_nom, d_lo, d_hi, amplitude, device)
     friction = torch.tensor(model["spring_slider_friction_n"], device=device, dtype=torch.float32) * f_scale
     damping = torch.tensor(model["spring_slider_damping_n_s_per_m"], device=device, dtype=torch.float32) * d_scale
     return friction, damping
@@ -513,8 +616,14 @@ class LegFeedbackTiming:
         p = spec["leg_feedback"]["real_parameters"]
         m = spec["leg_feedback"]["sim_mapping"]
         draw = lambda row: sample((count, 1), row["nominal"], *row["range"], amplitude, device)
-        self.tau_ms, self.age_ms, self.act_ms = (draw(p[k]) for k in
-            ("velocity_filter_tau_ms", "feedback_age_ms", "actuation_delay_ms"))
+        self.per_side_delay = bool(p.get("per_side_delay", False))
+        draw_delay = (
+            (lambda row: sample((count, 2), row["nominal"], *row["range"], amplitude, device).repeat_interleave(2, dim=1))
+            if self.per_side_delay else draw
+        )
+        self.tau_ms = draw(p["velocity_filter_tau_ms"])
+        self.age_ms = draw_delay(p["feedback_age_ms"])
+        self.act_ms = draw_delay(p["actuation_delay_ms"])
         tau = (self.tau_ms+m["filter_tau_offset_ms"]).clamp_min(.5)*1e-3
         self.alpha = 1.-torch.exp(-physics_dt/tau)
         self.feedback_ticks = ((self.age_ms+m["zoh_equivalent_ms"])*1e-3/physics_dt).clamp(0., MAX_FEEDBACK_TICKS)
@@ -575,11 +684,17 @@ class LegFeedbackTiming:
         max_idx = float(history.shape[0] - 2)
         index = ticks.floor().clamp(0., max_idx)
         weight = ticks - index
-        idx0 = index.reshape(-1).long()
-        idx1 = idx0 + 1
-        batch = torch.arange(history.shape[1], device=history.device, dtype=torch.long)
-        first = history[idx0, batch]
-        second = history[idx1, batch]
+        if ticks.shape[-1] == 1:
+            idx0 = index.reshape(-1).long()
+            batch = torch.arange(history.shape[1], device=history.device, dtype=torch.long)
+            first = history[idx0, batch]
+            second = history[idx0 + 1, batch]
+        else:
+            idx0 = index.long()
+            batch = torch.arange(history.shape[1], device=history.device, dtype=torch.long)[:, None]
+            axis = torch.arange(history.shape[2], device=history.device, dtype=torch.long)[None, :]
+            first = history[idx0, batch, axis]
+            second = history[idx0 + 1, batch, axis]
         return (1. - weight) * first + weight * second
 
     def _seed(self, q, dq):
@@ -628,6 +743,8 @@ class LegFeedbackTiming:
         result = dict(velocity_filter_tau_ms=stats(self.tau_ms), feedback_age_ms=stats(self.age_ms),
                       actuation_delay_ms=stats(self.act_ms), feedback_delay_ticks=stats(self.feedback_ticks),
                       actuation_delay_ticks=stats(self.actuation_ticks), velocity_quantum_rad_s=self.quantum)
+        if self.per_side_delay:
+            result["per_side_delay"] = True
         if isinstance(self.torque_tc_ms, torch.Tensor):
             result["torque_time_constant_ms"] = stats(self.torque_tc_ms)
         elif self.torque_tc_ms is not None:
