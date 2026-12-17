@@ -1,0 +1,9 @@
+{
+  "schema": "wheelbipe-coupled-real2sim-v29",
+  "base_profile": "foundation-jump-v28",
+  "real2sim": "contracts/wheelbipe_real2sim_v29.json",
+  "changes": [
+    "Retain the full V28 model, curriculum, dual-gain PD schedule, stability rewards, and PPO roll-gain regularization.",
+    "Update real2sim latency & actuator dynamics to 2026-12-18 bench identification (remote:/tmp/latency_id_can32026-12-17_19-20-00): leg actuation_delay_ms=4.35 [2.0, 12.0], DM8009 torque_time_constant_ms=[8.20, 10.51, 10.51, 10.51] [6.0, 14.0], leg feedback_age_ms=1.6 [0.5, 5.0], policy_action_delay_ms=5.06 [0.0, 20.0], and IMU EKF observation_delay_ms=3.06 [1.5, 8.0]."
+  ]
+}
