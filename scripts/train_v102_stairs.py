@@ -68,6 +68,10 @@ def run(args, spec):
     cfg = WheelbipePortFlatCfg()
     cfg.scene.num_envs, cfg.scene.env_spacing, cfg.seed = args.num_envs, 4.0, args.seed
     cfg.sim.device = args.device
+    cfg.sim.physx.gpu_found_lost_aggregate_pairs_capacity = max(
+        int(getattr(cfg.sim.physx, "gpu_found_lost_aggregate_pairs_capacity", 0)),
+        2**28,
+    )
     cfg.episode_length_s = float(spec["course"]["episode_seconds"])
     configure_profile(cfg, spec["plant_profile"])
     solver = solver_settings(cfg.port_mixed_spec)
