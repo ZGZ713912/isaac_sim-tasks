@@ -36,6 +36,10 @@ class PerceptiveToFConfig:
     horizontal_fov_deg: float = float(TOF_V101["horizontal_fov_deg"])
     vertical_fov_deg: float = float(TOF_V101["vertical_fov_deg"])
     pitch_error_deg: float = 0.0
+    pos_error_m: float = 0.0
+    zone_dropout: float = 0.0
+    distance_noise_ratio: float = 0.0
+    edge_noise_m: float = 0.0
     odom_slip_std: float = 0.0
     gyro_bias_std: float = 0.0
     burst_drop_prob: float = 0.0
@@ -55,6 +59,10 @@ class PerceptiveToFConfig:
             raise ValueError("ToF grid shape must be positive")
         if not 0.0 <= self.dropout <= 1.0:
             raise ValueError("ToF dropout must be in [0, 1]")
+        if not 0.0 <= self.zone_dropout <= 1.0:
+            raise ValueError("ToF zone_dropout must be in [0, 1]")
+        if self.distance_noise_ratio < 0.0 or self.edge_noise_m < 0.0 or self.pos_error_m < 0.0:
+            raise ValueError("ToF noise/extrinsic error parameters must be non-negative")
 
     @property
     def height(self) -> int:
@@ -120,6 +128,14 @@ def realism_preset(stage: str, base: PerceptiveToFConfig | None = None) -> Perce
         "delayed300ms": dict(rate_hz=15.0, delay_s=0.300, delay_jitter_s=0.040, noise_m=0.015,
                              dropout=0.04, odom_slip_std=0.05, gyro_bias_std=0.02,
                              pitch_error_deg=1.5, burst_drop_prob=0.01, randomize_phase=True),
+        "stair_noisy": dict(rate_hz=15.0, delay_s=0.001, delay_jitter_s=0.004, noise_m=0.012,
+                            distance_noise_ratio=0.015, edge_noise_m=0.025, zone_dropout=0.03,
+                            dropout=0.02, odom_slip_std=0.03, gyro_bias_std=0.01,
+                            pitch_error_deg=1.0, pos_error_m=0.003, burst_drop_prob=0.01, randomize_phase=True),
+        "stair_full": dict(rate_hz=15.0, delay_s=0.001, delay_jitter_s=0.008, noise_m=0.015,
+                           distance_noise_ratio=0.02, edge_noise_m=0.04, zone_dropout=0.05,
+                           dropout=0.04, odom_slip_std=0.08, gyro_bias_std=0.03,
+                           pitch_error_deg=2.0, pos_error_m=0.005, burst_drop_prob=0.02, randomize_phase=True),
     }
     if stage not in overrides:
         raise ValueError(f"Unknown realism stage {stage!r}; choose from {tuple(overrides)}")
@@ -130,17 +146,36 @@ def realism_preset(stage: str, base: PerceptiveToFConfig | None = None) -> Perce
 
 def measure_noisy_ranges(radial: torch.Tensor, cfg: PerceptiveToFConfig,
                          generator: torch.Generator | None = None) -> torch.Tensor:
-    """Apply uniform metric noise and radial range gating; invalid returns become +inf."""
+    """Apply metric, distance-scaled, mixed-pixel edge noise, zone dropout, and range gating."""
+    noisy = radial.clone()
     if cfg.noise_m > 0.0:
         error = torch.empty_like(radial).uniform_(-cfg.noise_m, cfg.noise_m, generator=generator)
-        noisy = radial + error
-    else:
-        noisy = radial.clone()
+        noisy = noisy + error
+    if cfg.distance_noise_ratio > 0.0:
+        safe_r = radial.masked_fill(~torch.isfinite(radial), 0.0).clamp(0.0, cfg.far_m)
+        scale_err = torch.empty_like(radial).normal_(0.0, 1.0, generator=generator) * (cfg.distance_noise_ratio * safe_r)
+        noisy = noisy + scale_err
+    if cfg.edge_noise_m > 0.0 and radial.ndim >= 3 and radial.shape[-2] >= 2 and radial.shape[-1] >= 2:
+        # Mixed-pixel corruption where neighboring VL53L5CX zones span a depth discontinuity (> 8 cm).
+        safe = radial.masked_fill(~torch.isfinite(radial), cfg.far_m)
+        dv = torch.zeros_like(safe)
+        dh = torch.zeros_like(safe)
+        dv[..., 1:, :] = torch.maximum(dv[..., 1:, :], (safe[..., 1:, :] - safe[..., :-1, :]).abs())
+        dv[..., :-1, :] = torch.maximum(dv[..., :-1, :], (safe[..., 1:, :] - safe[..., :-1, :]).abs())
+        dh[..., :, 1:] = torch.maximum(dh[..., :, 1:], (safe[..., :, 1:] - safe[..., :, :-1]).abs())
+        dh[..., :, :-1] = torch.maximum(dh[..., :, :-1], (safe[..., :, 1:] - safe[..., :, :-1]).abs())
+        on_edge = torch.maximum(dv, dh) > 0.08
+        if on_edge.any():
+            mix = torch.empty_like(radial).uniform_(-cfg.edge_noise_m, cfg.edge_noise_m, generator=generator)
+            noisy = torch.where(on_edge, noisy + mix, noisy)
     in_range = (
         torch.isfinite(radial)
         & (radial >= cfg.near_m) & (radial <= cfg.far_m)
         & (noisy >= cfg.near_m) & (noisy <= cfg.far_m)
     )
+    if cfg.zone_dropout > 0.0:
+        keep = torch.rand(radial.shape, device=radial.device, generator=generator) >= cfg.zone_dropout
+        in_range = in_range & keep
     return noisy.masked_fill(~in_range, torch.inf)
 
 
@@ -414,7 +449,7 @@ class AnalyticProfileRaycaster:
         else:
             rays = rays_body
         r = rays.shape[1]
-        lens = lens_body.view(1, 3).expand(b, 3)
+        lens = lens_body.view(1, 3).expand(b, 3) if lens_body.ndim == 1 else lens_body
         origin = base_pos + quat_rotate_batch(base_quat_wxyz, lens)   # [B, 3]
         q_exp = base_quat_wxyz.unsqueeze(1).expand(b, r, 4)
         dirs = quat_rotate_batch(q_exp, rays)                          # [B, R, 3]

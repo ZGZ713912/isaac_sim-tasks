@@ -33,6 +33,9 @@ class ElevationMapConfig:
     profile_x_min_m: float = -0.15
     profile_x_max_m: float = 1.80
     profile_step_m: float = 0.05
+    reanchor_yaw_rad: float = 0.35
+    blind_zone_x_max_m: float = 0.65
+    blind_zone_half_life_scale: float = 4.0
 
     @classmethod
     def from_contract(cls, spec: dict) -> "ElevationMapConfig":
@@ -52,6 +55,9 @@ class ElevationMapConfig:
             profile_x_min_m=float(em["profile_x_range_m"][0]),
             profile_x_max_m=float(em["profile_x_range_m"][1]),
             profile_step_m=float(em["profile_step_m"]),
+            reanchor_yaw_rad=float(em.get("reanchor_yaw_rad", 0.35)),
+            blind_zone_x_max_m=float(em.get("blind_zone_x_max_m", 0.65)),
+            blind_zone_half_life_scale=float(em.get("blind_zone_half_life_scale", 4.0)),
         )
 
     @property
@@ -90,8 +96,10 @@ class EgocentricElevationMap:
         self.height = torch.zeros((count, nx, ny), device=self.device)
         self.confidence = torch.zeros((count, nx, ny), device=self.device)
         self.age = torch.full((count, nx, ny), self.cfg.max_age_s, device=self.device)
-        # Sub-cell offset of the grid origin relative to current body frame (kept in [-res/2, +res/2]).
+        # Sub-cell offset and accumulated yaw of current body frame relative to stored grid frame.
+        # Points transform via p_grid = R(anchor_yaw) @ p_body + sub_xy.
         self.sub_xy = torch.zeros((count, 2), device=self.device)
+        self.anchor_yaw = torch.zeros(count, device=self.device)
 
         xs = self.cfg.x_min_m + (torch.arange(nx, device=self.device, dtype=torch.float32) + 0.5) * self.cfg.resolution_m
         ys = self.cfg.y_min_m + (torch.arange(ny, device=self.device, dtype=torch.float32) + 0.5) * self.cfg.resolution_m
@@ -118,6 +126,39 @@ class EgocentricElevationMap:
         self.confidence[ids] = 0.0
         self.age[ids] = self.cfg.max_age_s
         self.sub_xy[ids] = 0.0
+        self.anchor_yaw[ids] = 0.0
+
+    def _body_to_grid_xy(self, x_body: torch.Tensor, y_body: torch.Tensor,
+                         yaw: torch.Tensor | None = None,
+                         sub_xy: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map body-frame planar coordinates `[B, ...]` into the stored anchored grid frame."""
+        theta = self.anchor_yaw if yaw is None else yaw
+        sub = self.sub_xy if sub_xy is None else sub_xy
+        view_shape = (self.count,) + (1,) * (x_body.ndim - 1)
+        c = theta.cos().view(view_shape)
+        s = theta.sin().view(view_shape)
+        xg = c * x_body - s * y_body + sub[:, 0].view(view_shape)
+        yg = s * x_body + c * y_body + sub[:, 1].view(view_shape)
+        return xg, yg
+
+    def _sample_body_grid(self, height: torch.Tensor, confidence: torch.Tensor, age: torch.Tensor,
+                          yaw: torch.Tensor, sub_xy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sample the anchored grid into the current body frame (non-destructive)."""
+        cx = self._cell_x[None].expand(self.count, -1, -1)
+        cy = self._cell_y[None].expand(self.count, -1, -1)
+        xg, yg = self._body_to_grid_xy(cx, cy, yaw=yaw, sub_xy=sub_xy)
+        u = 2.0 * (yg - self._y0) / self._y_span - 1.0
+        v = 2.0 * (xg - self._x0) / self._x_span - 1.0
+        sample_grid = torch.stack((u, v), dim=-1)
+        packed = torch.stack((confidence * height, confidence, confidence * age), dim=1)
+        warped = F.grid_sample(packed, sample_grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+        w_h, w_c, w_a = warped[:, 0], warped[:, 1], warped[:, 2]
+        known = w_c > 1e-3
+        safe_c = w_c.clamp_min(1e-6)
+        h = torch.where(known, w_h / safe_c, torch.zeros_like(w_h))
+        a = torch.where(known, w_a / safe_c, torch.full_like(w_a, self.cfg.max_age_s))
+        c = torch.where(known, w_c, torch.zeros_like(w_c))
+        return h, c, a
 
     def _integer_shift(self, sx: torch.Tensor, sy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Shift height/confidence/age by exact integer cells (sx, sy) with zero diffusion."""
@@ -164,30 +205,39 @@ class EgocentricElevationMap:
                        dt: float, slip_mag: torch.Tensor | None = None,
                        airborne: torch.Tensor | None = None,
                        dz_support: torch.Tensor | None = None):
-        """Shift and rotate map from previous body frame into new body frame."""
+        """Advect anchored grid with zero-diffusion integer shifting; re-anchor only on large yaw."""
         res = self.cfg.resolution_m
-        rot_mask = dyaw.abs() > 1e-3
+        # Rotate body-frame displacement into anchored grid frame before integer shifting.
+        c_old = self.anchor_yaw.cos()
+        s_old = self.anchor_yaw.sin()
+        dx_g = c_old * dx_body - s_old * dy_body
+        dy_g = s_old * dx_body + c_old * dy_body
 
-        # Pure translation path: exact integer-cell roll + sub-cell residual (0 diffusion).
-        tot_x = self.sub_xy[:, 0] + dx_body
-        tot_y = self.sub_xy[:, 1] + dy_body
+        tot_x = self.sub_xy[:, 0] + dx_g
+        tot_y = self.sub_xy[:, 1] + dy_g
         sx = torch.round(tot_x / res).long()
         sy = torch.round(tot_y / res).long()
         new_h, new_c, new_a = self._integer_shift(sx, sy)
         new_sub_x = tot_x - sx.float() * res
         new_sub_y = tot_y - sy.float() * res
+        new_yaw = self.anchor_yaw + dyaw
 
-        if rot_mask.any():
-            rh, rc, ra = self._bilinear_warp(dx_body, dy_body, dyaw)
-            m3 = rot_mask[:, None, None]
+        # Only re-center the stored grid into body frame when accumulated yaw exceeds threshold.
+        reanchor = new_yaw.abs() > self.cfg.reanchor_yaw_rad
+        if reanchor.any():
+            new_sub = torch.stack((new_sub_x, new_sub_y), dim=-1)
+            rh, rc, ra = self._sample_body_grid(new_h, new_c, new_a, new_yaw, new_sub)
+            m3 = reanchor[:, None, None]
             new_h = torch.where(m3, rh, new_h)
             new_c = torch.where(m3, rc, new_c)
             new_a = torch.where(m3, ra, new_a)
-            new_sub_x = torch.where(rot_mask, torch.zeros_like(new_sub_x), new_sub_x)
-            new_sub_y = torch.where(rot_mask, torch.zeros_like(new_sub_y), new_sub_y)
+            new_sub_x = torch.where(reanchor, torch.zeros_like(new_sub_x), new_sub_x)
+            new_sub_y = torch.where(reanchor, torch.zeros_like(new_sub_y), new_sub_y)
+            new_yaw = torch.where(reanchor, torch.zeros_like(new_yaw), new_yaw)
 
         self.sub_xy[:, 0] = new_sub_x
         self.sub_xy[:, 1] = new_sub_y
+        self.anchor_yaw = new_yaw
 
         known = new_c > 1e-3
         if dz_support is not None:
@@ -195,12 +245,23 @@ class EgocentricElevationMap:
         new_a = torch.where(known, (new_a + dt).clamp(max=self.cfg.max_age_s),
                             torch.full_like(new_a, self.cfg.max_age_s))
 
-        decay_arg = torch.full((self.count,), dt / self.cfg.decay_tau_s, device=self.device)
+        # Retain memory longer once measured terrain rolls into the near-wheel ToF blind zone.
+        cx = self._cell_x[None] - self.sub_xy[:, 0:1, None]
+        cy = self._cell_y[None] - self.sub_xy[:, 1:2, None]
+        x_body_approx = self.anchor_yaw.cos()[:, None, None] * cx + self.anchor_yaw.sin()[:, None, None] * cy
+        in_blind = (x_body_approx >= -0.25) & (x_body_approx <= self.cfg.blind_zone_x_max_m)
+        base_rate = dt / self.cfg.decay_tau_s
+        time_decay = torch.where(
+            in_blind,
+            torch.full_like(x_body_approx, base_rate / max(self.cfg.blind_zone_half_life_scale, 1.0)),
+            torch.full_like(x_body_approx, base_rate),
+        )
+        motion_decay = torch.zeros((self.count,), device=self.device)
         if slip_mag is not None:
-            decay_arg = decay_arg + self.cfg.slip_decay_rate * slip_mag.clamp_min(0.0) * dt
+            motion_decay = motion_decay + self.cfg.slip_decay_rate * slip_mag.clamp_min(0.0) * dt
         if airborne is not None:
-            decay_arg = decay_arg + self.cfg.airborne_decay_rate * airborne.float() * dt
-        decay = torch.exp(-decay_arg)[:, None, None]
+            motion_decay = motion_decay + self.cfg.airborne_decay_rate * airborne.float() * dt
+        decay = torch.exp(-(time_decay + motion_decay[:, None, None]))
         new_c = torch.where(known, (new_c * decay).clamp(0.0, 1.0), torch.zeros_like(new_c))
         still_known = new_c > 1e-3
         self.height = torch.where(still_known, new_h, torch.zeros_like(new_h))
@@ -212,8 +273,9 @@ class EgocentricElevationMap:
         """Decay stale floating/plateau cells traversed below their stored height by an active ray."""
         b = self.count
         nx, ny = self.cfg.nx, self.cfg.ny
-        ox = (ray_origin[:, 0] + self.sub_xy[:, 0])[:, None, None]
-        oy = (ray_origin[:, 1] + self.sub_xy[:, 1])[:, None, None]
+        ox_g, oy_g = self._body_to_grid_xy(ray_origin[:, 0], ray_origin[:, 1])
+        ox = ox_g[:, None, None]
+        oy = oy_g[:, None, None]
         oz = ray_origin[:, 2][:, None, None]
         dx = xy_hit[..., 0:1] - ox
         dy = xy_hit[..., 1:2] - oy
@@ -249,7 +311,9 @@ class EgocentricElevationMap:
         """Fuse newly delivered registered points `[B, ..., 2]` and `[B, ...]` into the grid."""
         b = self.count
         nx, ny = self.cfg.nx, self.cfg.ny
-        xy = xy_body.reshape(b, -1, 2) + self.sub_xy[:, None, :]
+        xy_b = xy_body.reshape(b, -1, 2)
+        xg, yg = self._body_to_grid_xy(xy_b[..., 0], xy_b[..., 1])
+        xy = torch.stack((xg, yg), dim=-1)
         z = z_rel.reshape(b, -1)
         val = valid.reshape(b, -1) & torch.isfinite(z) & torch.isfinite(xy).all(dim=-1)
         if env_mask is not None:
@@ -307,8 +371,9 @@ class EgocentricElevationMap:
         """Sample (height_norm, confidence, age_norm) along left/right wheel tracks: [B, 2, P, 3]."""
         b = self.count
         p = self.cfg.profile_points
-        px = self.profile_x.view(1, 1, p).expand(b, 2, p) + self.sub_xy[:, 0:1, None]
-        py = self._profile_y.view(1, 2, 1).expand(b, 2, p) + self.sub_xy[:, 1:2, None]
+        px_b = self.profile_x.view(1, 1, p).expand(b, 2, p)
+        py_b = self._profile_y.view(1, 2, 1).expand(b, 2, p)
+        px, py = self._body_to_grid_xy(px_b, py_b)
         u_col = 2.0 * (py - self._y0) / self._y_span - 1.0
         v_row = 2.0 * (px - self._x0) / self._x_span - 1.0
         grid = torch.stack((u_col, v_row), dim=-1)  # [B, 2, P, 2]
@@ -324,16 +389,41 @@ class EgocentricElevationMap:
         a = torch.where(known, w_a / safe_c / self.cfg.max_age_s, torch.ones_like(w_a)).clamp(0.0, 1.0)
         return torch.stack((h, c, a), dim=-1)
 
-    def as_tensor(self) -> torch.Tensor:
-        """Return normalized [B, 3, nx, ny] map tensor for CNN input."""
-        h = (self.height / self.cfg.height_scale_m).clamp(-2.0, 2.0)
-        c = self.confidence.clamp(0.0, 1.0)
-        a = (self.age / self.cfg.max_age_s).clamp(0.0, 1.0)
+    def as_tensor(self, *, flatten_height: bool = False) -> torch.Tensor:
+        """Return normalized `[B, 3, nx, ny]` body-frame map tensor for CNN input."""
+        if (self.anchor_yaw.abs() > 1e-4).any():
+            h_raw, c_raw, a_raw = self._sample_body_grid(
+                self.height, self.confidence, self.age, self.anchor_yaw, self.sub_xy
+            )
+            rot = self.anchor_yaw.abs() > 1e-4
+            m3 = rot[:, None, None]
+            h_src = torch.where(m3, h_raw, self.height)
+            c_src = torch.where(m3, c_raw, self.confidence)
+            a_src = torch.where(m3, a_raw, self.age)
+        else:
+            h_src, c_src, a_src = self.height, self.confidence, self.age
+        h = torch.zeros_like(h_src) if flatten_height else (h_src / self.cfg.height_scale_m).clamp(-2.0, 2.0)
+        c = c_src.clamp(0.0, 1.0)
+        a = (a_src / self.cfg.max_age_s).clamp(0.0, 1.0)
         return torch.stack((h, c, a), dim=1)
 
-    def flatten_observation(self) -> torch.Tensor:
+    def under_wheel_uncertainty(self, x_range_m: tuple[float, float] = (-0.10, 0.30)) -> torch.Tensor:
+        """Mean uncertainty (1 - confidence) along wheel tracks in `x_range_m` [B]."""
+        prof = self.sample_wheel_profiles()
+        mask = (self.profile_x >= x_range_m[0]) & (self.profile_x <= x_range_m[1])
+        if not mask.any():
+            return torch.ones(self.count, device=self.device)
+        conf = prof[:, :, mask, 1]
+        return (1.0 - conf).mean(dim=(-1, -2))
+
+    def flatten_observation(self, *, flatten_height: bool = False) -> torch.Tensor:
         """Flatten [map (3*nx*ny), wheel_profiles (2*P*3)] into 1D actor exteroception vector."""
-        return torch.cat((self.as_tensor().flatten(1), self.sample_wheel_profiles().flatten(1)), dim=-1)
+        grid = self.as_tensor(flatten_height=flatten_height)
+        prof = self.sample_wheel_profiles()
+        if flatten_height:
+            prof = prof.clone()
+            prof[..., 0] = 0.0
+        return torch.cat((grid.flatten(1), prof.flatten(1)), dim=-1)
 
     def inject_map_perturbation(self, *, dropout_prob: float = 0.0, shift_cells: int = 0,
                                 generator: torch.Generator | None = None) -> torch.Tensor:
