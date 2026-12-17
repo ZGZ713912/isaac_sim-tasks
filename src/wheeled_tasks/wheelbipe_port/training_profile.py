@@ -14,7 +14,8 @@ MOTION_JUMP_PROFILE = "foundation-jump-v23"
 ZERO_HOLD_PROFILE = "foundation-jump-v24"
 REAL2SIM_V25_PROFILE = "foundation-jump-v25"
 REAL2SIM_V28_PROFILE = "foundation-jump-v28"
-FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE, REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE)
+REAL2SIM_V29_PROFILE = "foundation-jump-v29"
+FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE, REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE)
 RIGID_PROFILES = (FULL_CURRICULUM_PROFILE, *FLAT_MOTION_PROFILES)
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
@@ -36,7 +37,8 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  MOTION_JUMP_PROFILE: PROFILE_PATH.with_name("wheelbipe_motion_jump_v23.json"),
                  ZERO_HOLD_PROFILE: PROFILE_PATH.with_name("wheelbipe_zero_hold_v24.json"),
                  REAL2SIM_V25_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v25.json"),
-                 REAL2SIM_V28_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v28.json")}
+                 REAL2SIM_V28_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v28.json"),
+                 REAL2SIM_V29_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v29.json")}
 SCALABLE = ("foundation-jump-v4", "foundation-jump-v5", "foundation-jump-v6", "foundation-jump-v7", "foundation-jump-v8", "foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", STEP_UP_PROFILE, *FLAT_MOTION_PROFILES)
 POLICY_HZ = 50
 PHYSICS_CHOICES = (200, 400, 500, 1000, 2000)
@@ -147,11 +149,20 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             terrain["terrain_reward_weights"].items() if key.startswith("step_down_")})
         spec["tasks"].append("step_down")
         spec.update(overlay, status="zero_hold_unqualified")
-    if name in (REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE):
+    if name in (REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE):
         overlay = deepcopy(spec)
-        expected_base = ZERO_HOLD_PROFILE if name == REAL2SIM_V25_PROFILE else REAL2SIM_V25_PROFILE
-        expected_schema = ("wheelbipe-coupled-real2sim-v25" if name == REAL2SIM_V25_PROFILE
-                           else "wheelbipe-coupled-real2sim-v28")
+        if name == REAL2SIM_V25_PROFILE:
+            expected_base = ZERO_HOLD_PROFILE
+            expected_schema = "wheelbipe-coupled-real2sim-v25"
+            status = "real2sim_v25_unqualified"
+        elif name == REAL2SIM_V28_PROFILE:
+            expected_base = REAL2SIM_V25_PROFILE
+            expected_schema = "wheelbipe-coupled-real2sim-v28"
+            status = "real2sim_v28_unqualified"
+        else:
+            expected_base = REAL2SIM_V28_PROFILE
+            expected_schema = "wheelbipe-coupled-real2sim-v29"
+            status = "real2sim_v29_unqualified"
         if overlay["schema"] != expected_schema or overlay["base_profile"] != expected_base:
             raise ValueError(f"{name} requires {expected_base} as its base")
         spec = specification(expected_base)
@@ -189,7 +200,6 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
                 for phase_row in spec["phases"]:
                     if phase_row["name"] == phase_name:
                         phase_row["height_range_m"] = list(hr)
-        status = "real2sim_v25_unqualified" if name == REAL2SIM_V25_PROFILE else "real2sim_v28_unqualified"
         spec.update(overlay, status=status)
     if course_updates is None:
         return spec
@@ -331,10 +341,13 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
                 or not math.isclose(1./spec["feedback_pd_hz"], calibration["physics_dt_s"])):
             raise ValueError(f"{name} requires the complete V11 real2sim calibration contract")
     elif name in RIGID_PROFILES:
-        from .real2sim import V20_RIGID_SCHEMA, V25_COUPLED_SCHEMA, V28_COUPLED_SCHEMA
+        from .real2sim import V20_RIGID_SCHEMA, V25_COUPLED_SCHEMA, V28_COUPLED_SCHEMA, V29_COUPLED_SCHEMA
         expected_schema = (
-            V28_COUPLED_SCHEMA if name == REAL2SIM_V28_PROFILE
-            else (V25_COUPLED_SCHEMA if name == REAL2SIM_V25_PROFILE else V20_RIGID_SCHEMA)
+            V29_COUPLED_SCHEMA if name == REAL2SIM_V29_PROFILE
+            else (
+                V28_COUPLED_SCHEMA if name == REAL2SIM_V28_PROFILE
+                else (V25_COUPLED_SCHEMA if name == REAL2SIM_V25_PROFILE else V20_RIGID_SCHEMA)
+            )
         )
         calibration = cfg.port_real2sim or {}
         if (calibration.get("schema") != expected_schema
