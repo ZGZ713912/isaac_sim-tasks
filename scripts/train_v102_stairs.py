@@ -163,16 +163,28 @@ def run(args, spec):
                 num_mini_batches=int(ppo_spec["mini_batches"]),
                 learning_rate=float(ppo_spec["learning_rate"]),
             )
-            rsl_env = WheelbipeRsl233Env(RslRlVecEnvWrapper(env))
+            rsl_ver = importlib.metadata.version("rsl-rl-lib")
+            wrapped_env = RslRlVecEnvWrapper(env)
+            if rsl_ver.startswith("2."):
+                rsl_env = WheelbipeRsl233Env(wrapped_env)
+            else:
+                rsl_env = wrapped_env
+                agent["obs_groups"] = {"policy": ["policy"], "critic": ["critic"]}
             runner = OnPolicyRunner(rsl_env, deepcopy(agent), log_dir=str(args.output), device=args.device)
             if runner.is_distributed:
                 raise ValueError("V102 requires a single-process learner (trainctl contract)")
 
             alg = build_perceptive_ppo(policy, ppo_spec, args.device, args.iterations)
-            alg.init_storage(
-                "rl", args.num_envs, int(ppo_spec["steps_per_env"]),
-                [layout.actor_dim], [layout.critic_dim], [6],
-            )
+            if rsl_ver.startswith("2."):
+                alg.init_storage(
+                    "rl", args.num_envs, int(ppo_spec["steps_per_env"]),
+                    [layout.actor_dim], [layout.critic_dim], [6],
+                )
+            else:
+                alg.init_storage(
+                    "rl", args.num_envs, int(ppo_spec["steps_per_env"]),
+                    rsl_env.get_observations(), [6],
+                )
             runner.alg = alg
 
             original_save = runner.save
@@ -309,8 +321,8 @@ def main():
         p.error("Use a new output dir, >=1 env per terrain, fresh training budget, and checkpoint only for evaluate")
     if not importlib.metadata.version("isaacsim").startswith("5.1."):
         p.error("V102 requires Isaac Sim 5.1")
-    if args.mode == "train" and importlib.metadata.version("rsl-rl-lib") != "2.3.3":
-        p.error("V102 training requires rsl-rl-lib 2.3.3 (matching Kaiser)")
+    if args.mode == "train" and importlib.metadata.version("rsl-rl-lib") not in ("2.3.3", "3.0.1"):
+        p.error("V102 training requires rsl-rl-lib 2.3.3 or 3.0.1")
 
     from wheeled_tasks.wheelbipe_port.model import expose_source
     expose_source()

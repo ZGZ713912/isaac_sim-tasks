@@ -498,8 +498,19 @@ class PerceptiveActorCritic(nn.Module):
     def get_hidden_states(self):
         return self._hidden_a, self._hidden_c
 
+    def update_normalization(self, observations):
+        """RSL-RL 3.0.1 hook; PerceptiveActorCritic updates proprio/critic normalizers in act/evaluate."""
+        return None
+
+    @staticmethod
+    def _pick_obs(observations, key: str) -> torch.Tensor:
+        if isinstance(observations, torch.Tensor):
+            return observations
+        return observations[key]
+
     def act(self, observations: torch.Tensor, masks: torch.Tensor | None = None,
             hidden_states: torch.Tensor | None = None) -> torch.Tensor:
+        observations = self._pick_obs(observations, "policy")
         update_norm = (masks is None) and (not torch.is_grad_enabled())
         belief = self._compute_belief(observations, masks=masks, hidden_states=hidden_states,
                                       update_norm=update_norm)
@@ -513,11 +524,13 @@ class PerceptiveActorCritic(nn.Module):
         return self.distribution.sample()
 
     def act_inference(self, observations: torch.Tensor) -> torch.Tensor:
+        observations = self._pick_obs(observations, "policy")
         belief = self._compute_belief(observations, masks=None, hidden_states=None, update_norm=False)
         return self.actor_head(belief)
 
     def evaluate(self, critic_observations: torch.Tensor, masks: torch.Tensor | None = None,
                  hidden_states: torch.Tensor | None = None) -> torch.Tensor:
+        critic_observations = self._pick_obs(critic_observations, "critic")
         if self.is_recurrent and masks is not None:
             critic_observations = self._unpad(critic_observations, masks)
         update_norm = (masks is None) and (not torch.is_grad_enabled())
@@ -542,6 +555,7 @@ class PerceptiveActorCritic(nn.Module):
     def compute_aux_loss(self, critic_observations: torch.Tensor,
                          masks: torch.Tensor | None = None) -> tuple[torch.Tensor, dict[str, float]]:
         """Supervised auxiliary loss against ground-truth targets packed at tail of critic_obs."""
+        critic_observations = self._pick_obs(critic_observations, "critic")
         if self.aux_head is None or self.last_aux_pred is None:
             zero = critic_observations.new_zeros(())
             return zero, {}
@@ -650,19 +664,29 @@ def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: s
                     self.num_mini_batches, self.num_learning_epochs
                 )
 
-            for (
-                obs_batch, critic_obs_batch, actions_batch, target_values_batch,
-                advantages_batch, returns_batch, old_actions_log_prob_batch,
-                old_mu_batch, old_sigma_batch, hid_states_batch, masks_batch, _rnd_batch,
-            ) in generator:
-                if not (torch.isfinite(obs_batch).all() and torch.isfinite(critic_obs_batch).all()
+            for batch in generator:
+                if len(batch) == 10:
+                    (
+                        obs_batch, actions_batch, target_values_batch,
+                        advantages_batch, returns_batch, old_actions_log_prob_batch,
+                        old_mu_batch, old_sigma_batch, hid_states_batch, masks_batch,
+                    ) = batch
+                    obs_t = obs_batch["policy"]
+                    critic_obs_t = obs_batch["critic"]
+                else:
+                    (
+                        obs_t, critic_obs_t, actions_batch, target_values_batch,
+                        advantages_batch, returns_batch, old_actions_log_prob_batch,
+                        old_mu_batch, old_sigma_batch, hid_states_batch, masks_batch, _rnd_batch,
+                    ) = batch
+                if not (torch.isfinite(obs_t).all() and torch.isfinite(critic_obs_t).all()
                         and torch.isfinite(advantages_batch).all() and torch.isfinite(returns_batch).all()):
                     continue
 
-                self.policy.act(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[0])
+                self.policy.act(obs_t, masks=masks_batch, hidden_states=hid_states_batch[0])
                 actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
                 value_batch = self.policy.evaluate(
-                    critic_obs_batch, masks=masks_batch, hidden_states=hid_states_batch[1]
+                    critic_obs_t, masks=masks_batch, hidden_states=hid_states_batch[1]
                 )
                 mu_batch = self.policy.action_mean
                 sigma_batch = self.policy.action_std
@@ -698,7 +722,7 @@ def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: s
                 else:
                     value_loss = (returns_batch - value_batch).pow(2).mean()
 
-                aux_loss, aux_metrics = self.policy.compute_aux_loss(critic_obs_batch, masks=masks_batch)
+                aux_loss, aux_metrics = self.policy.compute_aux_loss(critic_obs_t, masks=masks_batch)
                 loss = (
                     surrogate_loss
                     + self.value_loss_coef * value_loss

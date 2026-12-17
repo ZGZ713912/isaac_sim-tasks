@@ -323,3 +323,51 @@ def test_dagger_distiller_updates_recurrent_student():
     assert math.isfinite(metrics["DAgger/action_mse"])
     assert math.isfinite(metrics["DAgger/total_loss"])
     assert distiller.update_count == 1
+
+
+@pytest.mark.parametrize("arch", ("dual_gru", "map_mlp"))
+def test_v102_ppo_rollout_and_update_compat(arch):
+    import importlib.metadata
+    from tensordict import TensorDict
+    from wheeled_tasks.wheelbipe_port.perceptive_networks import build_perceptive_ppo
+
+    rsl_ver = importlib.metadata.version("rsl-rl-lib")
+    map_cfg = ElevationMapConfig.from_contract(SPEC)
+    layout = PerceptiveObsLayout(arch=arch, map_cfg=map_cfg, tof_history_frames=8, num_terrains=len(V102_TERRAIN_KINDS))
+    policy = PerceptiveActorCritic(layout, num_actions=6, init_noise_std=0.5, min_std=0.05, max_std=0.80)
+    ppo_cfg = dict(SPEC["ppo"], epochs=2, mini_batches=2, steps_per_env=8)
+    alg = build_perceptive_ppo(policy, ppo_cfg, "cpu", total_iterations=10)
+    num_envs = 8
+    if rsl_ver.startswith("2."):
+        alg.init_storage("rl", num_envs, 8, [layout.actor_dim], [layout.critic_dim], [6])
+    else:
+        init_td = TensorDict({"policy": torch.zeros(num_envs, layout.actor_dim), "critic": torch.zeros(num_envs, layout.critic_dim)}, batch_size=[num_envs])
+        alg.init_storage("rl", num_envs, 8, init_td, [6])
+
+    for step in range(8):
+        obs = torch.randn(num_envs, layout.actor_dim)
+        cobs = torch.randn(num_envs, layout.critic_dim)
+        cobs[:, -2:] = torch.randint(0, 2, (num_envs, 2)).float()
+        with torch.inference_mode():
+            if rsl_ver.startswith("2."):
+                alg.act(obs, cobs)
+            else:
+                td = TensorDict({"policy": obs, "critic": cobs}, batch_size=[num_envs])
+                alg.act(td)
+            dones = torch.zeros(num_envs, dtype=torch.bool)
+            if step == 4:
+                dones[0] = True
+            if rsl_ver.startswith("2."):
+                alg.process_env_step(torch.randn(num_envs), dones, {})
+            else:
+                alg.process_env_step(td, torch.randn(num_envs), dones, {})
+    with torch.inference_mode():
+        if rsl_ver.startswith("2."):
+            alg.compute_returns(torch.randn(num_envs, layout.critic_dim))
+        else:
+            alg.compute_returns(TensorDict({"policy": torch.randn(num_envs, layout.actor_dim), "critic": torch.randn(num_envs, layout.critic_dim)}, batch_size=[num_envs]))
+    losses = alg.update()
+    assert set(losses) == {"value_function", "surrogate", "entropy"}
+    assert all(math.isfinite(v) for v in losses.values())
+    assert "Aux/profile_rmse_m" in alg.last_aux_metrics
+
