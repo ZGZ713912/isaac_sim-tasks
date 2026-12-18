@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import torch
-from isaaclab.utils.math import quat_apply, quat_apply_inverse
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, matrix_from_quat
 
 from .environment import WheelbipePortEnv
 from .terrain_environment import TerrainEnvironmentMixin
@@ -42,6 +42,13 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         mass = body_masses.sum(-1)
         self._mixed_mass_fractions = body_masses/mass[:, None]
         self.jump_observer = JumpObserver(self.task_schedule, self.physics_dt, mass)
+        if self.jump_observer.sequence is not None and self.jump_observer.sequence.course is not None:
+            # Cache calibrated, randomized body properties once. Never synchronize PhysX on the hot path.
+            ids = self.jump_observer.sequence.course.lane.nonzero().flatten()
+            self._pitch_ids = ids
+            self._pitch_mass = body_masses[ids]
+            inertia = self.robot.root_physx_view.get_inertias().to(self.device)
+            self._pitch_inertia = inertia[ids].reshape(len(ids), body_masses.shape[1], 3, 3)
         if self.task_schedule.has_platform:
             if self.task_schedule.step_up:
                 from .step_up import StepUpObserver
@@ -551,9 +558,19 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             leg_velocity = data.joint_vel[:, leg_ids]
             if self.leg_transmission is not None:
                 _, leg_velocity = self.leg_transmission.feedback(data.joint_pos[:, leg_ids], leg_velocity)
+            momentum = None
+            if self.jump_observer.sequence.course is not None:
+                from .launch import pitch_momentum
+                ids = self._pitch_ids
+                momentum = torch.zeros_like(com_height)
+                momentum[ids] = pitch_momentum(
+                    self._pitch_mass, self._pitch_inertia, data.body_com_pos_w[ids],
+                    data.body_com_lin_vel_w[ids], data.body_com_ang_vel_w[ids],
+                    matrix_from_quat(data.body_quat_w[ids]), matrix_from_quat(data.root_quat_w[ids])[:, :, 1])
             kwargs["physics"] = JumpPhysics(com_height, com_vz,
                 self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2],
-                self.motor_effort[:, legs], leg_velocity, chassis_bottom)
+                self.motor_effort[:, legs], leg_velocity, chassis_bottom,
+                pitch_rate=data.root_ang_vel_b[:, 1], wheel_body_x=wheel_body[:, :, 0], pitch_momentum=momentum)
         self.jump_observer.observe(self._mixed_age(physics=True), height,
             self.robot.data.root_lin_vel_w, self.robot.data.projected_gravity_b,
             clearance, wheel_force, other_force, leg_lengths=leg_lengths, **kwargs)
@@ -743,6 +760,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             height = height-self.task_schedule.support_height(xy).mean(-1)
         terms.update(self.jump_observer.reward_terms(age, height,
             self.robot.data.root_lin_vel_w[:, 2], wheel_body, self.step_dt))
+        if sequence is not None and sequence.course is not None:
+            leg_ids = [self.motor_ids[i] for i in (0, 1, 3, 4)]
+            terms["jump_intent_cost"] = sequence.course.intent_penalty(
+                self.jump_observer, self.leg_actions[:, self.leg_target_order],
+                self.robot.data.joint_pos[:, leg_ids])
         if self.platform_observer is not None:
             terms.update(self.platform_observer.reward_terms(age, xy, bottom, self.step_dt))
         if self.step_up_observer is not None:

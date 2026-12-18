@@ -48,6 +48,19 @@ def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None):
         for height,speed in itertools.product((.23,.305,.42),(0.,-.05,.05,-.1,.1,-.25,.25,-.5,.5,-1.,1.,-2.7,2.7)):
             task = "forward" if speed > 0. else "reverse" if speed < 0. else "stand"
             add(task,task,command=[speed,0.,0.],height=height,motion_probe=True)
+    elif suite == "jump_retention":
+        add("stand", "stand", command=[0., 0., 0.], height=.305)
+        add("height_wave", "height", command=[0., 0., 0.], height=.305)
+        for sign in (-1, 1):
+            task = "forward" if sign > 0 else "reverse"
+            add(task, task, command=[sign, 0., 0.], height=.305)
+            add("dash", "dash", command=[sign*2.7, 0., 0.], height=.305)
+            add("turn", "turn", command=[.2, 0., sign*2.], height=.305)
+            add("spin_hold", "spin", command=[0., 0., sign*100*math.pi/30], height=.305)
+        add("step_down", "step_down", rise=.20, speed=1., yaw_deg=0, height=.305)
+        add("airborne", "airborne", command=[0., 0., 0.], height=.305, drop_m=.12)
+        for speed, apex in itertools.product((0., -.5, .5, -2., 2.), (.49, .55, .62)):
+            add("jump", "jump", command=[speed, 0., 0.], height=.305, apex=apex)
     elif suite == "flat_jump":
         for speed, apex in itertools.product((0., -.5, .5), (.43, .48)):
             add("jump", "jump", command=[speed, 0., 0.], height=.305, apex=apex)
@@ -103,6 +116,8 @@ def scenario_override(spec, cell, target_envs):
     evaluation = dict(target=task,duration_s=duration,cell=cell,
         start_s=1.5 if cell["kind"] == "slope_spin" else .3,
         end_s=6.5 if cell["kind"] == "slope_spin" else duration)
+    if cell["kind"] in ("dash", "turn", "height_wave", "spin_hold"):
+        evaluation["start_s"] = 1.5
     if cell["kind"] == "arc":
         evaluation.update(duration_s=10., start_s=cell["entry_s"]+.6, end_s=cell["exit_s"],
             cell=dict(cell, tolerances=spec["cornering"]["evaluation"]))
@@ -264,7 +279,18 @@ class ScenarioRecorder:
                 row.update(confirmed_flight=bool(observer.flown[i]), wheel_landing=bool(observer.landed[i]))
                 if observer.sequence is not None:
                     seq = observer.sequence.values
-                    for name in ("release_vz", "flight_com_rise", "max_tuck", "reextension", "buffer_compression"):
+                    if c["cell"]["kind"] == "jump" and "launch_quality" in seq:
+                        for key in ("strict_ready", "height_reached", "rebounded"):
+                            row[key] = bool(seq[key][i])
+                        row["high_jump_success"] = row["jump_success"] and row["height_reached"]
+                        for key in ("release_momentum", "release_pitch", "release_rate", "flight_pitch",
+                                    "touch_pitch", "launch_quality"):
+                            row[key] = float(seq[key][i])
+                    for key in ("tuck_held", "apex_tucked", "extended", "buffered", "settled"):
+                        if key in seq and (key not in ("apex_tucked", "settled") or c["cell"]["kind"] == "jump"):
+                            row[key] = bool(seq[key][i])
+                    for name in ("release_vz", "flight_com_rise", "max_tuck", "reextension", "buffer_compression",
+                                 "max_wheel_clearance", "landing_force_peak_bw"):
                         row[name] = float(seq[name][i])
             if c["cell"]["kind"] == "platform" and not c["cell"]["over"]:
                 row["jump_success"] = bool(e.platform_observer.drop_succeeded[i]) and not bool(terminated[i])
@@ -285,7 +311,7 @@ class ScenarioRecorder:
             if o is not None:
                 row.update(step_down_success=bool(o.step_down.success[i]) and not bool(terminated[i]),
                     window_tilt_max_deg=float(o.step_down.max_tilt_w[i]),window_speed_ratio_min=float(o.step_down.min_ratio_w[i]),
-                    landing_force_peak_bw=float(o.step_down.force_peak[i]/o.step_down.weight[i]),
+                    landing_force_peak_bw=row.get("landing_force_peak_bw", float(o.step_down.force_peak[i]/o.step_down.weight[i])),
                     slope_jump_tilt_max_deg=float(o.slope_jump_tilt[i]),landing_offset_m=float(o.slope_jump_offset[i]))
                 row["post_landing_window_complete"] = bool(o.slope_landed[i] and age[i] >= o.slope_land_time[i]+1.)
                 down = o.step_down
@@ -376,7 +402,18 @@ class ScenarioRecorder:
             metrics.update(confirmed_flight_episodes=sum(r["confirmed_flight"] for r in rows),
                            wheel_landing_episodes=sum(r["wheel_landing"] for r in rows))
             flight = [r for r in rows if r["confirmed_flight"]]
-            for name in ("release_vz", "flight_com_rise", "max_tuck", "reextension", "buffer_compression"):
+            if rows and "launch_quality" in rows[0]:
+                for key in ("strict_ready", "height_reached", "rebounded", "high_jump_success"):
+                    metrics[key+"_episodes"] = sum(r[key] for r in rows)
+                for key in ("release_momentum", "release_pitch", "release_rate", "flight_pitch",
+                            "touch_pitch", "launch_quality"):
+                    samples = [abs(r[key]) for r in flight if key != "touch_pitch" or r["wheel_landing"]]
+                    metrics[key+"_abs_mean"] = sum(samples)/len(samples) if samples else None
+            for key in ("tuck_held", "apex_tucked", "extended", "buffered", "settled"):
+                if count and all(key in r for r in rows):
+                    metrics[key+"_episodes"] = sum(r[key] for r in rows)
+            for name in ("release_vz", "flight_com_rise", "max_tuck", "reextension", "buffer_compression",
+                         "max_wheel_clearance", "landing_force_peak_bw"):
                 values = [r[name] for r in flight if name in r]
                 metrics[name+"_flight_mean"] = sum(values)/len(values) if values else None
         if cell["kind"] == "step_up":
@@ -428,6 +465,16 @@ class ScenarioRecorder:
                 and m["vx_error_m_s"] <= c["vx_mae_m_s"] and m["yaw_error_rad_s"] <= c["yaw_mae_rad_s"]
                 and m["reach_error_m"] <= c["reach_mae_m"]
                 and m["reach_delta_m"]*m["reach_target_delta_m"] > 0.)
+        if kind == "spin_hold":
+            return (r["rpm_sum"]/r["samples"] >= 90 and r["tail_rpm_min"] >= 80
+                    and r["radius_max_m"] <= .20 and tilt <= 5.)
+        if kind == "height_wave":
+            return r["height_dev_max_m"] <= .05 and tilt <= 5.
+        if kind == "turn":
+            yaw = r["rpm_sum"]/r["samples"]*math.pi/30
+            return abs(yaw-abs(cell["command"][2])) <= .25 and r["speed_error_sum"]/r["samples"] <= .15 and tilt <= 5.
+        if kind == "dash":
+            return r["speed_error_sum"]/r["samples"] <= .25 and tilt <= 5.
         if kind == "step_down":
             return r.get("step_down_success",False) and r["window_tilt_max_deg"] <= 8 and r["window_speed_ratio_min"] >= .7 and r["landing_force_peak_bw"] <= 3.5
         if kind == "bump":
@@ -475,3 +522,22 @@ def retention_warnings(history, current):
             bad = (lambda x: best-x >= amount) if direction < 0 else ((lambda x:x > max(best,1e-6)*amount) if "error" in key or "radius" in key else (lambda x:x-best > amount))
             if bad(value) and bad(last): warnings.append(dict(cell=name,metric=key,best=best,previous=last,current=value))
     return warnings
+
+
+def check_motion_retention(row, reference, max_drop=.05):
+    """Pair by test condition. Never offset a motion regression with better jumps."""
+    if row["cell"]["task"] == "jump":
+        return
+    matches = [r for r in reference if all(r.get(k) == row[k] for k in
+               ("cell", "domain", "seed", "course_update", "course_updates", "target_lanes", "steps"))
+               and r.get("native_status") == "complete" and not r.get("missing")
+               and r["episodes"] >= 64 and r["metrics"].get("success_fraction") is not None]
+    value = row["metrics"].get("success_fraction")
+    if len(matches) != 1 or value is None:
+        row["missing"].append("valid matched motion baseline")
+        row["passed"] = False
+        return
+    delta = value - matches[0]["metrics"]["success_fraction"]
+    row["metrics"]["success_fraction_delta"] = delta
+    row["retained"] = delta >= -max_drop - 1.e-9
+    row["passed"] &= row["retained"]

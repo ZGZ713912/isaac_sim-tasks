@@ -18,7 +18,7 @@ def setup(dt=.005):
 
 
 def tick(s, o, *, vz=.8, root_vz=None, com_z=.5, height=.5, clear=.15, force=0.,
-         length=.38, age=None, motor=0., speed=0.):
+         length=.38, age=None, motor=0., speed=0., momentum=0., pitch_rate=0.):
     n = len(s.role)
     vec = lambda x: torch.full((n,), x, dtype=torch.float32)
     velocity = torch.zeros(n, 3);velocity[:, 2] = vz if root_vz is None else root_vz
@@ -26,7 +26,7 @@ def tick(s, o, *, vz=.8, root_vz=None, com_z=.5, height=.5, clear=.15, force=0.,
     wheel_force = torch.full((n, 2), force/2.)
     legs = torch.as_tensor(length).float().expand(n, 2).clone()
     physics = JumpPhysics(vec(com_z), vec(vz), wheel_force,
-        torch.full((n, 4), motor), torch.full((n, 4), speed), vec(.2))
+        torch.full((n, 4), motor), torch.full((n, 4), speed), vec(.2), pitch_rate=vec(pitch_rate), pitch_momentum=vec(momentum))
     o.observe(s.delay+.4 if age is None else age, vec(height), velocity, gravity,
         torch.full((n, 2), clear), wheel_force, vec(0.), leg_lengths=legs, physics=physics)
     return physics
