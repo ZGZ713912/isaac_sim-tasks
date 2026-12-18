@@ -42,6 +42,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         mass = body_masses.sum(-1)
         self._mixed_mass_fractions = body_masses/mass[:, None]
         self.jump_observer = JumpObserver(self.task_schedule, self.physics_dt, mass)
+        if self._pitch_transfer is not None:
+            self._pitch_fraction *= self.task_schedule.mask("jump")
+            self.domain_receipt["jump_pitch_transfer"] = dict(
+                **self._pitch_transfer, bound=self._pitch_bound,
+                positive_lanes=int((self._pitch_fraction > 0).sum()),
+                negative_lanes=int((self._pitch_fraction < 0).sum()))
         if self.jump_observer.sequence is not None and self.jump_observer.sequence.course is not None:
             # Cache calibrated, randomized body properties once. Never synchronize PhysX on the hot path.
             ids = self.jump_observer.sequence.course.lane.nonzero().flatten()
@@ -216,6 +222,20 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.cornering is not None:
             value = torch.where(self.cornering.active, self.cornering.height, value)
         return value
+
+    def _apply_motor_control(self, q, dq):
+        super()._apply_motor_control(q, dq)
+        if not self._mixed_enabled() or self._pitch_transfer is None or not self._pitch_bound:
+            return
+        from .pitch_transfer import transfer_effort
+        legs = (0, 1, 3, 4)
+        elapsed = self._mixed_age() - self.task_schedule.delay
+        elapsed += ((self.port_physics_calls - 1) % self.cfg.decimation) * self.physics_dt
+        wheel_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
+        self.motor_effort[:, legs] = transfer_effort(
+            self._pitch_transfer, self.motor_effort[:, legs], dq[:, legs], wheel_z,
+            self.jump_observer.weight, elapsed, self._pitch_fraction,
+            self.motor_strength[:, legs], self._pitch_bound)
 
     def _tuck_compensation_eligible(self):
         if not self._mixed_enabled():
