@@ -295,6 +295,12 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if "wheel_response" in calibration:
             self.domain_receipt["wheel_response"] = self._wheel_response_readback(wheel_ids, added)
         self._initialize_real2sim(lane*strength,profile)
+        self._pitch_transfer = (getattr(self.cfg, "port_mixed_spec", None) or {}).get("jump_pitch_transfer")
+        if self._pitch_transfer is not None:
+            from .pitch_transfer import sample_transfer
+            self._pitch_bound = ref["motor_strength_fraction"] * strength * profile["motor_strength"]
+            self._pitch_fraction = sample_transfer(
+                self._pitch_transfer, amplitude("motor_strength"), self.cfg.seed)
 
     def _wheel_response_readback(self, wheel_ids, added_armature):
         from wheeled_tasks.chassis.identified_wheel_response import WHEEL_NAMES

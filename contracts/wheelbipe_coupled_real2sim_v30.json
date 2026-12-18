@@ -1,0 +1,15 @@
+{
+  "schema": "wheelbipe-coupled-real2sim-v30",
+  "base_profile": "foundation-jump-v29",
+  "jump_pitch_transfer": {
+    "extension_rate_rad_s": [4.0, 5.5],
+    "full_load_bw": 0.5,
+    "peak_fraction": 0.16,
+    "rear_fraction": 0.75,
+    "start_s": 0.095,
+    "end_s": 0.50
+  },
+  "changes": [
+    "Stress-test signed hip/knee load sharing during supported jump preparation and extension. This is a transfer hypothesis, not an identified motor map."
+  ]
+}
