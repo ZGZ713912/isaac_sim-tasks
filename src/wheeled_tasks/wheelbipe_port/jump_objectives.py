@@ -12,6 +12,8 @@ import torch
 
 COUNTERS = ("completed", "succeeded", "terminated", "flown", "landed", "apex_seen",
             "push_attempted", "tuck_held", "extended", "buffered")
+LAUNCH_METRICS = dict(release_momentum="N_m_s", release_rate="rad_s", release_pitch="deg",
+                      flight_pitch="deg", launch_quality="fraction")
 AXES = ("left_hip", "left_knee", "right_hip", "right_knee")
 
 
@@ -23,6 +25,9 @@ class JumpPhysics:
     motor_effort: torch.Tensor
     joint_velocity: torch.Tensor
     chassis_clearance_lower_bound: torch.Tensor
+    pitch_rate: torch.Tensor | None = None
+    wheel_body_x: torch.Tensor | None = None
+    pitch_momentum: torch.Tensor | None = None
 
 
 def validate_objective(j):
@@ -42,6 +47,9 @@ def validate_objective(j):
         if any(not math.isfinite(tracking[key]) or tracking[key] <= 0.
                for key in ("scale_per_s", "velocity_width_m_s")):
             raise ValueError("Invalid supported push tracking weights")
+    if "active_sequence" in j:
+        from .active_jump import validate_course
+        validate_course(j)
     return spec
 
 
@@ -82,6 +90,21 @@ class JumpSequence:
             self.values[key] = torch.zeros_like(z, dtype=torch.bool)
         for key in ("push_axis_effort_integral", "push_axis_peak_effort", "push_axis_saturation_time"):
             self.values[key] = torch.zeros(len(z), 4, device=z.device)
+        self.course = None
+        if "active_sequence" in schedule.spec["jump"]:
+            from .active_jump import ActiveJump
+            self.course = ActiveJump(schedule)
+            for key in ("release_momentum", "release_rate", "release_pitch", "launch_quality", "last_support",
+                        "flight_pitch", "touch_pitch", "height_credit", "interval_height", "lesson_peak", "air_credit", "strict_time", "rebound_time", "lesson_time", "lesson_extension", "contact_age",
+                        "early_compression", "interval_milestones", "interval_recovery",
+                        "interval_landing_stability", "landing_unload_time",
+                        "landing_pitch_peak_deg", "landing_pitch_rate_peak_rad_s"):
+                self.values[key] = torch.zeros_like(z)
+            for key in ("supported_launch", "height_paid", "height_reached", "strict_apex", "strict_ready", "hold_ready", "landing_supported", "rebounded",
+                        "lesson_held", "lesson_extended", "lesson_buffered", "apex_checked", "lesson_apex",
+                        "apex_tucked", "tuck_window", "extension_window", "settled"):
+                self.values[key] = torch.zeros_like(z, dtype=torch.bool)
+            self.values["before_extension"] = z.new_zeros(len(z), 2)
         self.push = torch.zeros_like(z, dtype=torch.bool)
         self.last_push_density = torch.zeros_like(z)
         self.last_clearance_density = torch.zeros_like(z)
@@ -91,10 +114,17 @@ class JumpSequence:
     def reset(self, ids):
         for value in self.values.values():
             value[ids] = 0
+        if self.course is not None:
+            self.course.reset(ids)
         self.push[ids] = False
         self.last_push_density[ids] = self.last_clearance_density[ids] = 0.
 
     def begin_interval(self):
+        if self.course is not None:
+            self.values["interval_height"].zero_()
+            self.values["interval_milestones"].zero_()
+            self.values["interval_recovery"].zero_()
+            self.values["interval_landing_stability"].zero_()
         self.values["interval_landing_force"].zero_()
         self.values["interval_release_bonus"].zero_()
         self.values["interval_push_payment"].zero_()
@@ -110,7 +140,10 @@ class JumpSequence:
         if (physics.com_height.shape != (n,) or physics.com_vz.shape != (n,)
                 or physics.wheel_force_z.shape != (n, 2)
                 or physics.motor_effort.shape != (n, 4) or physics.joint_velocity.shape != (n, 4)
-                or physics.chassis_clearance_lower_bound.shape != (n,)):
+                or physics.chassis_clearance_lower_bound.shape != (n,)
+                or (physics.pitch_momentum is not None and physics.pitch_momentum.shape != (n,))
+                or (physics.pitch_rate is not None and physics.pitch_rate.shape != (n,))
+                or (physics.wheel_body_x is not None and physics.wheel_body_x.shape != (n, 2))):
             raise ValueError("Invalid jump physics shapes")
         s, v = self.schedule, self.values
         ref = s.reference(age)
@@ -128,6 +161,15 @@ class JumpSequence:
         upright = gravity[:, 2] < -math.cos(math.radians(20.))
         self.push = (ref["requested"] & active & (ref["push"] | ref["after_push"])
                      & ~observer.flown & ~air & support & upright & (nonwheel_force <= 2.))
+        if self.course is not None:
+            from .launch import sample_launch
+            # Detect early loaded extension without paying for the downward crouch.
+            bilateral = (physics.wheel_force_z > self.course.j["force_threshold_n"]).all(-1)
+            early = (age - s.delay) >= self.course.j["crouch_seconds"] - self.course.cfg["launch"]["early_push_s"]
+            actual = (active & early & support & bilateral & ~air & ~observer.flown & upright
+                      & (nonwheel_force <= 2.) & (physics.com_vz > 0.))
+            self.push = torch.where(self.course.lane, actual, self.push)
+            sample_launch(self.course, self, observer, age, first_air, air, gravity, physics, actual)
         force_z = physics.wheel_force_z.sum(-1)
         effort = physics.motor_effort
         positive_power = (effort*physics.joint_velocity).clamp_min(0.).sum(-1)
@@ -149,6 +191,8 @@ class JumpSequence:
         v["best_push_shape"] = best
         # Improvement pays once, independent of push duration or the 200 Hz
         # sampling rate. Repeated sub-threshold bounces cannot farm velocity.
+        if self.course is not None:
+            gain = torch.where(self.course.lane, gain * self.course.cfg["launch"]["exploration_fraction"], gain)
         self.last_push_density = gain/self.dt
         v["interval_push_payment"] += gain
         if self.push_tracking is not None:
@@ -204,6 +248,14 @@ class JumpSequence:
         v = self.values
         v["interval_release_bonus"] += (new_flight & self.schedule.requesters())*self.spec[
             "release_energy_bonus"]*energy_shape(v["release_vz"], self.spec["energy_height_scale_m"])
+        if self.course is not None:
+            # Keep exploration credit for partial pushes. The deferred share
+            # cannot be earned with a spike followed by a weak release.
+            floor = self.course.cfg["launch"]["exploration_fraction"]
+            peak = torch.minimum(v["best_push_shape"], energy_shape(v["release_vz"],
+                                 self.spec["push_velocity_scale_m_s"]**2/(2.*9.81)))
+            deferred = (new_flight & self.course.lane) * peak * self.spec["push_velocity_scale"]
+            v["interval_push_payment"] += deferred * (1.-floor) * v["launch_quality"]
         flying = observer.flown & ~observer.landed
         v["flight_com_rise"] = torch.maximum(v["flight_com_rise"],
             (physics.com_height-v["release_com_height"]).clamp_min(0.)*flying)
@@ -235,6 +287,9 @@ class JumpSequence:
                 landed=mask & observer.landed, apex_seen=mask & v["apex_sampled"],
                 push_attempted=mask & (v["push_duration"] > 0.),
                 tuck_held=mask & v["tuck_held"], extended=mask & v["extended"], buffered=mask & v["buffered"])
+            if self.course is not None and task == "jump":
+                for key in ("height_reached", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled"):
+                    counts[key] = mask & v[key]
             for name, selected in counts.items():
                 totals[name] = totals.get(name, torch.zeros((), device=mask.device, dtype=torch.long))+selected.sum()
             for name in ("release_vz", "flight_com_rise", "max_tuck", "max_wheel_clearance",
@@ -243,6 +298,13 @@ class JumpSequence:
                          "landing_down_vz", "buffer_compression", "reextension", "tuck_delay", "chassis_clearance_at_apex"):
                 sample = counts[self.denominator(name)]
                 totals[name] = totals.get(name, torch.zeros((), device=mask.device))+(v[name]*sample).sum()
+            if self.course is not None and task == "jump":
+                for name in LAUNCH_METRICS:
+                    totals[name] = totals.get(name, torch.zeros((), device=mask.device)) + (
+                        v[name].abs() * counts["flown"]).sum()
+                for name in ("landing_pitch_peak_deg", "landing_pitch_rate_peak_rad_s"):
+                    sample = counts["landed"]
+                    totals[name] = totals.get(name, torch.zeros((), device=mask.device))+(v[name]*sample).sum()
             for name in ("push_axis_effort_integral", "push_axis_peak_effort", "push_axis_saturation_time"):
                 sample = counts["push_attempted"][:, None]
                 totals[name] = totals.get(name, torch.zeros(4, device=mask.device))+(v[name]*sample).sum(0)
@@ -270,12 +332,26 @@ class JumpSequence:
             prefix = "JumpSequence/"+task+"/"
             if not totals:
                 continue
-            for name in COUNTERS:
+            counters = COUNTERS
+            if self.course is not None and task == "jump":
+                counters += ("height_reached", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled")
+                logs[prefix+"lesson_target_mean_m"] = self.course.target[self.course.lane].mean()
+                logs[prefix+"rise_target_mean_m"] = self.course.rise_target[self.course.lane].mean()
+                logs[prefix+"clear_target_mean_m"] = self.course.clear_target[self.course.lane].mean()
+                logs[prefix+"push_fraction_mean"] = self.course.push_fraction[self.course.lane].mean()
+            for name in counters:
                 logs[prefix+name+"_episodes_total"] = totals[name].clone().float()
             logs[prefix+"success_fraction"] = totals["succeeded"].float()/totals["completed"].clamp_min(1)
             for name, unit in units.items():
                 count = totals[self.denominator(name)]
                 logs[prefix+name+"_mean_"+unit] = (totals[name]/count.clamp_min(1)).clone()
+            if self.course is not None and task == "jump":
+                for name, unit in LAUNCH_METRICS.items():
+                    logs[prefix+name+"_abs_mean_"+unit] = totals[name]/totals["flown"].clamp_min(1)
+                count = totals["landed"].clamp_min(1)
+                logs[prefix+"landing_pitch_peak_deg_mean_deg"] = (totals["landing_pitch_peak_deg"]/count).clone()
+                logs[prefix+"landing_pitch_rate_peak_rad_s_mean_rad_s"] = (
+                    totals["landing_pitch_rate_peak_rad_s"]/count).clone()
             for name in ("push_utilization_integral", "push_saturation_time"):
                 label = "push_mean_torque_fraction" if name.endswith("integral") else "push_saturation_fraction"
                 logs[prefix+label] = (totals[name]/totals["push_duration"].clamp_min(1e-9)).clone()

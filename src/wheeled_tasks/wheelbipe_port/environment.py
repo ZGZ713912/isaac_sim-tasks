@@ -500,7 +500,10 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if self.wheel_speed_quantum is not None:
             wheels = [self.motor_ids[i] for i in (2,5)]
             wheel_obs = [12+len(self.leg_target_order)+i for i in self.wheel_target_order]
-            current[:, wheel_obs] = quantize_uniform(self.robot.data.joint_vel[:, wheels], self.wheel_speed_quantum)
+            speed = self.robot.data.joint_vel[:, wheels]
+            if self.wheel_ground_dynamics is not None:
+                speed = self.wheel_ground_dynamics.feedback(speed, commit=False)
+            current[:, wheel_obs] = quantize_uniform(speed, self.wheel_speed_quantum)
         if self._policy_previous is None:
             self._policy_previous = current.clone()
         observed = torch.where(self.policy_age.bool(),self._policy_previous,current)
@@ -556,7 +559,10 @@ class WheelbipePortEnv(WheelbipeV14Env):
             feedback[:,(0,1,3,4)] = measured_q
             pd_velocity[:,(0,1,3,4)] = measured_dq
         if self.wheel_speed_quantum is not None:
-            pd_velocity[:, (2,5)] = quantize_uniform(dq[:, (2,5)], self.wheel_speed_quantum)
+            speed = dq[:, (2,5)]
+            if self.wheel_ground_dynamics is not None:
+                speed = self.wheel_ground_dynamics.feedback(speed, commit=True)
+            pd_velocity[:, (2,5)] = quantize_uniform(speed, self.wheel_speed_quantum)
         feedback[:,(0,1,3,4)] += self.pd_encoder_bias
         leg_actions = self.leg_actions
         wheel_actions = self.wheel_actions
@@ -791,6 +797,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
             if self.leg_timing is not None:
                 age[:,0] = self.leg_timing.actuation_ticks.mean(dim=-1)
             age[:,1] = sum(self.wheel_delay_ms)*.0005/self.physics_dt
+            if self.wheel_ground_dynamics is not None and self.wheel_ground_dynamics.motor is not None:
+                age[:,1] = self.wheel_ground_dynamics.delay_ticks.mean(-1)
             return age
         return super()._get_delay_time_lag_obs(delay_attr,cfg_attr,enabled_attr)
 

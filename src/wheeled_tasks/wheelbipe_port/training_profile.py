@@ -217,6 +217,11 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         spec["spin_curriculum"]["ramp"] = list(map(scale, spec["spin_curriculum"]["ramp"]))
     jump = spec["jump"]
     jump["difficulty_full_update"] = scale(jump["difficulty_full_update"])
+    if "active_sequence" in jump:
+        from .active_jump import validate_course
+        for stage in jump["active_sequence"]["stages"]:
+            stage["update"] = scale(stage["update"])
+        validate_course(jump)
     if "pre_jump_height_start_update" in jump:
         jump["pre_jump_height_start_update"] = scale(jump["pre_jump_height_start_update"])
     for key in ("start_update","full_update"):

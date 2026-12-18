@@ -61,8 +61,10 @@ def _load_wheel_and_encoders(spec, root):
     from .model import BUNDLE
 
     wheel_cfg, wheel = load_wheel_response(spec["wheel_response"], root)
-    if not wheel_cfg["enabled"] or not wheel_cfg["apply_aggregate_delay"]:
-        raise ValueError("Real2sim requires the identified wheel response and its aggregate delay")
+    segmented = spec["schema"] == V29_COUPLED_SCHEMA
+    use_aggregate = not segmented
+    if not wheel_cfg["enabled"] or wheel_cfg["apply_aggregate_delay"] != use_aggregate:
+        raise ValueError("Select exactly one wheel timing model: aggregate or V29 segmented")
     validate_wheel_model(wheel)
     model_spec = root/BUNDLE.relative_to(ROOT)/"model_spec.json"
     if (wheel["asset_rebinding"]["model_spec_sha256"] != digest(model_spec)
@@ -276,7 +278,12 @@ def _load_v25(spec, root):
     for name in ("velocity_filter_tau_ms", "feedback_age_ms", "actuation_delay_ms"):
         row = params[name]
         low, high = row["range"]
-        if not (math.isfinite(low) and 0. <= low <= row["nominal"] <= high):
+        nominal = row["nominal"]
+        if spec["schema"] == V29_COUPLED_SCHEMA and name == "actuation_delay_ms":
+            _validate_float_array(nominal, 4, name, positive=True)
+        else:
+            nominal = [nominal]
+        if not (math.isfinite(low) and math.isfinite(high) and all(0. <= low <= n <= high for n in nominal)):
             raise ValueError("Invalid real2sim range: "+name)
     tc_cfg = params.get("torque_time_constant_ms")
     ground_cal = spec.get("ground_calibration")
@@ -317,6 +324,18 @@ def _load_v25(spec, root):
             raise ValueError("loaded_torque_efficiency nominal values must stay within [0.5, 1.1]")
 
     wheel_ground = spec.get("wheel_ground_dynamics")
+    if spec["schema"] == V29_COUPLED_SCHEMA:
+        if (not wheel_ground or not isinstance(tc_cfg, dict) or tc_cfg["range"][0] <= 0
+                or not params.get("policy_action_delay_replaces_frame_age") or not pad
+                or params["actuation_delay_ms"]["range"][1] > MAX_ACTUATION_TICKS*5
+                or params["feedback_age_ms"]["range"][1] > 5
+                or spec["leg_feedback"]["sim_mapping"]["zoh_equivalent_ms"] != 0):
+            raise ValueError("Incomplete or overlapping V29 timing")
+        for key in ("torque_time_constant_ms", "feedback_age_ms"):
+            row = wheel_ground.get(key, {})
+            lo, hi = row.get("range", (0, 0))
+            if not 0. < lo <= row.get("nominal", 0) <= hi <= 5.:
+                raise ValueError(f"Invalid V29 wheel {key}")
     if wheel_ground is not None:
         if not isinstance(wheel_ground, dict):
             raise ValueError("Invalid wheel_ground_dynamics configuration")
@@ -536,6 +555,11 @@ class PolicyActionDelay:
         row = params["policy_action_delay_ms"]
         self.delay_ms = sample((count, 1), row["nominal"], *row["range"], amplitude, device)
         self.delay_ticks = torch.round(self.delay_ms * 1.e-3 / physics_dt).long().clamp(0, MAX_POLICY_ACTION_TICKS).squeeze(-1)
+        self.fraction = None
+        if spec.get("schema") == V29_COUPLED_SCHEMA:
+            ticks = self.delay_ms * 1.e-3 / physics_dt
+            self.delay_ticks = ticks.floor().long().squeeze(-1).clamp_max(MAX_POLICY_ACTION_TICKS-1)
+            self.fraction = ticks - self.delay_ticks[:, None]
         self.replaces_policy_frame_age = bool(params.get("policy_action_delay_replaces_frame_age", False))
         self.history_leg = torch.zeros(MAX_POLICY_ACTION_TICKS + 1, count, 4, device=device)
         self.history_wheel = torch.zeros(MAX_POLICY_ACTION_TICKS + 1, count, 2, device=device)
@@ -555,15 +579,48 @@ class PolicyActionDelay:
             self.pending[pend] = False
         self.history_leg = torch.cat((leg_actions[None], self.history_leg[:-1]))
         self.history_wheel = torch.cat((wheel_actions[None], self.history_wheel[:-1]))
-        return self.history_leg[self.delay_ticks, self._env_ids], self.history_wheel[self.delay_ticks, self._env_ids]
+        legs = self.history_leg[self.delay_ticks, self._env_ids]
+        wheels = self.history_wheel[self.delay_ticks, self._env_ids]
+        if self.fraction is not None:
+            older = self.delay_ticks + 1
+            legs = torch.lerp(legs, self.history_leg[older, self._env_ids], self.fraction)
+            wheels = torch.lerp(wheels, self.history_wheel[older, self._env_ids], self.fraction)
+        return legs, wheels
 
     def summary(self):
         stats = lambda x: [float(x.min()), float(x.mean()), float(x.max())]
         return dict(
             delay_ms=stats(self.delay_ms),
-            delay_ticks=stats(self.delay_ticks.float()),
+            delay_ticks=stats(self.delay_ticks.float() if self.fraction is None
+                              else self.delay_ticks + self.fraction[:, 0]),
             replaces_policy_frame_age=self.replaces_policy_frame_age,
         )
+
+
+class DelayedMotor:
+    """Exact first-order response to delayed, held inputs, averaged over one PD tick."""
+
+    def __init__(self, ticks, tau_ms, dt):
+        # The delayed command changes once inside the interval. Integrate the
+        # older and newer constant inputs separately, including fractional ticks.
+        self.index = ticks.floor().long().clamp_max(int(MAX_ACTUATION_TICKS)-1)
+        self.env = torch.arange(len(ticks), device=ticks.device)[:, None]
+        self.axis = torch.arange(ticks.shape[1], device=ticks.device)[None, :]
+        self.f = ticks - self.index
+        self.tau = tau_ms * .001 / dt
+        self.old_decay = torch.exp(-self.f / self.tau)
+        self.new_decay = torch.exp(-(1. - self.f) / self.tau)
+        self.state = torch.zeros_like(ticks)
+
+    def mean(self, history):
+        older = history[self.index+1, self.env, self.axis]
+        newer = history[self.index, self.env, self.axis]
+        mid = older + self.old_decay * (self.state - older)
+        end = newer + self.new_decay * (mid - newer)
+        # Integral of y = u - tau * dy/dt.
+        result = torch.lerp(newer, older, self.f) + self.tau * (self.state - end)
+        self.state = end
+        return result
 
 
 class WheelGroundDynamics:
@@ -582,11 +639,38 @@ class WheelGroundDynamics:
         self._env_ids = torch.arange(count, device=device, dtype=torch.long)[:, None]
         self._axis_ids = torch.arange(2, device=device, dtype=torch.long)[None, :]
 
+        self.motor = None
+        if spec.get("schema") == V29_COUPLED_SCHEMA:
+            def draw(row):
+                return sample((count, 2), row["nominal"], *row["range"], amplitude, device)
+            self.tau_ms = draw(cfg["torque_time_constant_ms"])
+            self.age_ms = draw(cfg["feedback_age_ms"])
+            self.age_ticks = self.age_ms * .001 / physics_dt
+            self.motor = DelayedMotor(self.delay_ticks, self.tau_ms, physics_dt)
+            self.previous = torch.zeros_like(self.delay_ms)
+            self.pending = torch.ones(count, device=device, dtype=torch.bool)
+
+    def feedback(self, velocity, *, commit):
+        if self.motor is None:
+            return velocity
+        measured = torch.where(self.pending[:, None], velocity,
+                               torch.lerp(velocity, self.previous, self.age_ticks))
+        if commit:
+            self.previous.copy_(velocity)
+            self.pending.zero_()
+        return measured
+
     def reset(self, env_ids):
         self.history[:, env_ids] = 0.
+        if self.motor is not None:
+            self.motor.state[env_ids] = 0.
+            self.pending[env_ids] = True
 
     def apply(self, torque):
         self.history = torch.cat((torque[None], self.history[:-1]))
+        if self.motor is not None:
+            applied = self.motor.mean(self.history)
+            return applied.sign() * (applied.abs() - self.deadband_nm).clamp_min(0.)
         idx0 = self.delay_ticks.floor().long().clamp(0, MAX_WHEEL_GROUND_DELAY_TICKS)
         weight = self.delay_ticks - idx0.to(self.delay_ticks.dtype)
         first = self.history[idx0, self._env_ids, self._axis_ids]
@@ -600,6 +684,8 @@ class WheelGroundDynamics:
             extra_actuation_delay_ms=stats(self.delay_ms),
             extra_delay_ticks=stats(self.delay_ticks),
             torque_deadband_nm=stats(self.deadband_nm),
+            **(dict(torque_time_constant_ms=stats(self.tau_ms), feedback_age_ms=stats(self.age_ms))
+               if self.motor is not None else {}),
         )
 
 
@@ -624,7 +710,15 @@ class LegFeedbackTiming:
         )
         self.tau_ms = draw(p["velocity_filter_tau_ms"])
         self.age_ms = draw_delay(p["feedback_age_ms"])
-        self.act_ms = draw_delay(p["actuation_delay_ms"])
+        segmented = spec.get("schema") == V29_COUPLED_SCHEMA
+        if segmented:
+            row = p["actuation_delay_ms"]
+            # Shared bus jitter per side, four distinct unloaded nominal axes.
+            draw_ms = sample((count, 2), 0., *row["range"], 1., device).repeat_interleave(2, dim=1)
+            nominal = torch.as_tensor(row["nominal"], device=device)
+            self.act_ms = nominal + amplitude * (draw_ms - nominal)
+        else:
+            self.act_ms = draw_delay(p["actuation_delay_ms"])
         tau = (self.tau_ms+m["filter_tau_offset_ms"]).clamp_min(.5)*1e-3
         self.alpha = 1.-torch.exp(-physics_dt/tau)
         self.feedback_ticks = ((self.age_ms+m["zoh_equivalent_ms"])*1e-3/physics_dt).clamp(0., MAX_FEEDBACK_TICKS)
@@ -655,6 +749,7 @@ class LegFeedbackTiming:
             decay = torch.where(tau_s > 0., torch.exp(-physics_dt / tau_s.clamp_min(1.e-9)), torch.zeros_like(tau_s))
             if bool((decay > 0.).any()):
                 self.torque_decay = decay
+        self.motor = DelayedMotor(self.actuation_ticks, self.torque_tc_ms, physics_dt) if segmented else None
         self.filtered = torch.zeros(count, 4, device=device)
         self.history_q = torch.zeros(3, count, 4, device=device)  # index 0 newest
         self.history_v = torch.zeros_like(self.history_q)
@@ -668,6 +763,8 @@ class LegFeedbackTiming:
         self.pending[env_ids] = True
         self.history_torque[:, env_ids] = 0.
         self.filtered_torque[env_ids] = 0.
+        if self.motor is not None:
+            self.motor.state[env_ids] = 0.
 
     def quantize(self, value):
         if self.velocity_limit is not None:
@@ -733,6 +830,8 @@ class LegFeedbackTiming:
 
     def actuate(self, torque):
         self.history_torque = torch.cat((torque[None], self.history_torque[:-1]))
+        if self.motor is not None:
+            return self.motor.mean(self.history_torque)
         applied = self.interpolate(self.history_torque, self.actuation_ticks)
         if self.torque_decay is not None:
             self.filtered_torque = self.torque_decay*self.filtered_torque + (1.-self.torque_decay)*applied
