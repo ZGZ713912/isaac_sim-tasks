@@ -101,7 +101,7 @@ class JumpSequence:
                         "interval_landing_stability", "landing_unload_time",
                         "landing_pitch_peak_deg", "landing_pitch_rate_peak_rad_s"):
                 self.values[key] = torch.zeros_like(z)
-            for key in ("supported_launch", "height_paid", "buffer_paid", "height_reached", "strict_apex", "strict_ready", "hold_ready", "landing_supported", "rebounded",
+            for key in ("air_candidate", "sustained_air", "supported_launch", "height_paid", "buffer_paid", "height_reached", "strict_apex", "strict_ready", "hold_ready", "landing_supported", "rebounded",
                         "lesson_held", "lesson_extended", "lesson_buffered", "apex_checked", "lesson_apex",
                         "apex_tucked", "tuck_window", "extension_window", "settled"):
                 self.values[key] = torch.zeros_like(z, dtype=torch.bool)
@@ -208,7 +208,7 @@ class JumpSequence:
         # Improvement pays once, independent of push duration or the 200 Hz
         # sampling rate. Repeated sub-threshold bounces cannot farm velocity.
         if self.course is not None:
-            gain = torch.where(self.course.lane, gain * self.course.cfg["launch"]["exploration_fraction"], gain)
+            gain = torch.where(self.course.lane, gain * self.course.exploration_fraction, gain)
         self.last_push_density = gain/self.dt
         v["interval_push_payment"] += gain
         if self.push_tracking is not None:
@@ -267,7 +267,7 @@ class JumpSequence:
         if self.course is not None:
             # Keep exploration credit for partial pushes. The deferred share
             # cannot be earned with a spike followed by a weak release.
-            floor = self.course.cfg["launch"]["exploration_fraction"]
+            floor = self.course.exploration_fraction
             peak = torch.minimum(v["best_push_shape"], energy_shape(v["release_vz"],
                                  self.spec["push_velocity_scale_m_s"]**2/(2.*9.81)))
             deferred = (new_flight & self.course.lane) * peak * self.spec["push_velocity_scale"]
@@ -304,7 +304,7 @@ class JumpSequence:
                 push_attempted=mask & (v["push_duration"] > 0.),
                 tuck_held=mask & v["tuck_held"], extended=mask & v["extended"], buffered=mask & v["buffered"])
             if self.course is not None and task == "jump":
-                for key in ("height_reached", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled"):
+                for key in ("air_candidate", "sustained_air", "height_reached", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled"):
                     counts[key] = mask & v[key]
                 counts["curriculum_succeeded"] = counts["succeeded"] & v["height_reached"]
             for name, selected in counts.items():
@@ -351,12 +351,14 @@ class JumpSequence:
                 continue
             counters = COUNTERS
             if self.course is not None and task == "jump":
-                counters += ("height_reached", "curriculum_succeeded", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled")
+                counters += ("air_candidate", "sustained_air", "height_reached", "curriculum_succeeded", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled")
                 logs[prefix+"basic_success_fraction"] = totals["succeeded"].float()/totals["completed"].clamp_min(1)
                 logs[prefix+"curriculum_success_fraction"] = totals["curriculum_succeeded"].float()/totals["completed"].clamp_min(1)
                 logs[prefix+"lesson_target_mean_m"] = self.course.target[self.course.lane].mean()
                 logs[prefix+"rise_target_mean_m"] = self.course.rise_target[self.course.lane].mean()
                 logs[prefix+"clear_target_mean_m"] = self.course.clear_target[self.course.lane].mean()
+                logs[prefix+"immediate_push_fraction_mean"] = (
+                    self.course.push_fraction * self.course.exploration_fraction)[self.course.lane].mean()
                 logs[prefix+"push_fraction_mean"] = self.course.push_fraction[self.course.lane].mean()
             for name in counters:
                 logs[prefix+name+"_episodes_total"] = totals[name].clone().float()
