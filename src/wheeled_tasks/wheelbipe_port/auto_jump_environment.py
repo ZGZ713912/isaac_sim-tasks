@@ -7,7 +7,8 @@ from .auto_jump import CONTRACT, FIELDS, MAX_DEPTH_AGE_S, JumpLatch, current_dis
 from .auto_jump_landing import LandingMonitor
 from .depth_camera import DepthCameraConfig
 from .environment import WheelbipePortEnv
-from .mixed_curriculum import flat_jump_reference
+from .mixed_curriculum import TaskSchedule
+from types import SimpleNamespace
 from .motion import PolicyHistory
 from .tof_array import rolling_twist
 from .tof_trigger import ToFJumpLatch, tof_riser_coordinates
@@ -55,7 +56,8 @@ class AutoJumpEnv(WheelbipePortEnv):
         self.first_visible_est_m = torch.full_like(self.rise, torch.nan)
         self.first_visible_age_s = torch.full_like(self.rise, torch.nan)
         self.landing = LandingMonitor(self.num_envs, self.device, self.physics_dt,
-                                      CONTRACT["platform_depth_m"], CONTRACT["platform_width_m"])
+                                      .8 if getattr(cfg,"double_step",False) else CONTRACT["platform_depth_m"],
+                                      CONTRACT["platform_width_m"])
         self.max_wheel_x_above_top = torch.full_like(self.rise, -torch.inf)
         self.min_lens_distance = torch.full_like(self.rise, torch.inf)
         self.body_strike_s = torch.full_like(self.rise, torch.nan)
@@ -97,14 +99,22 @@ class AutoJumpEnv(WheelbipePortEnv):
             if box is None:
                 continue
             center, size = box
+            double = getattr(self.cfg, "double_step", False)
+            if double:
+                center = (.4,0.,case.rise*.5)
+                size = (.8,size[1],case.rise)
             path = self.scene.env_prim_paths[i]
             prim = self.sim.stage.GetPrimAtPath(path)
             env_xyz = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default()).ExtractTranslation()
             origin = self.terrain.env_origins[i].tolist()
             cfg = sim.CuboidCfg(size=size, collision_props=sim.CollisionPropertiesCfg(),
-                                visual_material=sim.PreviewSurfaceCfg(diffuse_color=(.49, .43, .30)),
                                 physics_material=material)
             cfg.func(path+"/AutoJumpTerrain", cfg, translation=tuple(o-e+c for o, e, c in zip(origin, env_xyz, center)))
+
+            if double:
+                cfg.size = (1.2,size[1],2*case.rise)
+                center = (1.4,0.,case.rise)
+                cfg.func(path+"/SecondStep", cfg, translation=tuple(o-e+c for o,e,c in zip(origin,env_xyz,center)))
 
     def _custom_reset_random(self, ids):
         super()._custom_reset_random(ids)
@@ -140,8 +150,20 @@ class AutoJumpEnv(WheelbipePortEnv):
 
     def _reference(self, physics=False):
         age = self._age(physics)
-        return flat_jump_reference(age, self.request_s-self.clock_lead, self.apex, torch.isfinite(self.request_s),
-                                   torch.zeros_like(self.up), self.cfg.port_mixed_spec["jump"])
+        # Evaluate the frozen training schedule on the external request clock.
+        active = torch.isfinite(self.request_s)
+        elapsed = torch.where(active, age-self.request_s+self.clock_lead, 0.)
+        schedule = SimpleNamespace(has_platform=False, spec=self.cfg.port_mixed_spec,
+                                   delay=torch.zeros_like(age), apex=self.apex,
+                                   pre_jump_height=self.approach_height, requesters=lambda: active,
+                                   mask=lambda _: torch.zeros_like(active))
+        return TaskSchedule.reference(schedule, elapsed)
+
+    def _jump_pd_active(self):
+        if not hasattr(self, "request_s"):
+            return super()._jump_pd_active()
+        ref = self._reference(physics=True)
+        return ref["requested"] & ref["active"]
 
     def _tuck_compensation_eligible(self):
         if not hasattr(self, "request_s"):
@@ -213,7 +235,7 @@ class AutoJumpEnv(WheelbipePortEnv):
                            geo["wheel_body_m"][:, :, 0], (h[:, 0]-h[:, 1])[:, None],
                            self.command[:, (0, 2)], torch.zeros_like(dh)[:, None]), dim=-1)
         valid = geo["valid"].all(-1) & (gravity[:, 2] < -.6)
-        if self.tof is None:
+        if self.tof is None and not hasattr(self,"pilot"):
             return state, valid, None
         twist = rolling_twist(geo, gravity, gyro, self.encoder_hip_axes, self.encoder_wheel_axes, dq, wheel_rates, self.radius)
         return state, valid, twist
@@ -251,7 +273,10 @@ class AutoJumpEnv(WheelbipePortEnv):
         state = None
         if self.sensor is not None:
             images, state, usable, visible = self._measure_terrain(age)
-        if self.mode == "oracle":
+        if hasattr(self,"pilot"):
+            detected, state = self.pilot.decide(self)
+            fire = ready & detected
+        elif self.mode == "oracle":
             fire = ready & self.up & (self._lens_distance_truth() <= self.request_distance)
             if state is None and fire.any():
                 state, _, _ = self._proprioception()
@@ -281,6 +306,8 @@ class AutoJumpEnv(WheelbipePortEnv):
         self.request_count += fire.int()
 
     def _apply_action(self):
+        if hasattr(self, "pilot"):
+            self.pilot.capture(self)
         if self.sensor is not None and self.tof is None:
             self.sensor.capture(self._sim_step_counter-1, self)
         super()._apply_action()
