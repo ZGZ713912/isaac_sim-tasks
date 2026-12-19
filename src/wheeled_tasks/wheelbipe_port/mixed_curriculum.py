@@ -851,6 +851,10 @@ class JumpObserver:
             # measured supported push before the first accepted flight.
             liftoff &= self.sequence.values["push_duration"] > 0.
             if self.sequence.course is not None:
+                # Count physical air before speed and recent-support rejection.
+                values = self.sequence.values
+                values["air_candidate"] |= jump_lane & first_air
+                values["sustained_air"] |= jump_lane & (self.air_time >= j["minimum_air_seconds"]-1e-7)
                 liftoff &= ~jump_lane | self.sequence.values["supported_launch"]
         self.liftoff_event |= liftoff
         new_flight = liftoff | (drop & (self.air_time >= j["minimum_air_seconds"]-1e-7))
