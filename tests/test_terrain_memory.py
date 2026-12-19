@@ -66,3 +66,39 @@ def test_lip_is_total_280mm():
     assert max(z-.1*x for x,z in p) == pytest.approx(.28)
     with pytest.raises(ValueError):
         tunnel_profile(tunnel, span_m=.4, lip_start_m=.35, lip_end_m=.41)
+
+
+def test_balance_prior_and_metric_history():
+    from wheeled_tasks.wheelbipe_port.terrain_memory import BalancedMemoryActor, balance_prior, track_observations
+    cfg = json.loads((Path(__file__).parents[1]/"contracts/wheelbipe_memory_balance.json").read_text())
+    layout = MemoryLayout(proprio_frames=5)
+    actor = BalancedMemoryActor(layout, feedback=cfg["feedback"]).eval()
+    x = torch.zeros(3, layout.actor_dim)
+    x[:, 0] = .6
+    x[:, 20:22] = torch.tensor([1., -1.])
+    x[:, 35:70] = 5.  # Older sample must not enter the feedback.
+    x[:, -1] = 1
+    strips = x[:, -244:-4].reshape(3, 2, 40, 3)
+    strips[:, 0, 28:, :2] = torch.tensor([.4, 1.])
+    assert track_observations(x)[0, 31].item() == pytest.approx(.4)
+    assert not track_observations(x)[:, 32:].any()
+    expected = torch.tensor([[1., -1.]]).expand(3, 2)
+    torch.testing.assert_close(balance_prior(x, cfg["feedback"]), expected)
+    with torch.no_grad():
+        torch.testing.assert_close(actor.act_inference(x)[:, -2:], expected)
+        actor.actor_head.delta[-1].weight.normal_()
+        x[:, -1] = 0.
+        blind = actor.act_inference(x)
+        x[:, -1] = 1.
+        x[:, -20] = torch.nan
+        torch.testing.assert_close(actor.act_inference(x), blind, atol=0., rtol=0.)
+        assert not actor._hidden_a.any()
+    batch = torch.rand(4, 3, layout.actor_dim)
+    mask = torch.tensor([[1,1,1],[1,1,1],[1,0,1],[1,0,0]], dtype=torch.bool)
+    batch[1, :, -1] = 0.
+    actor.act(batch, masks=mask, hidden_states=torch.zeros(1,3,128))
+    c = torch.rand(4, 3, layout.critic_dim)
+    loss, metrics = actor.compute_aux_loss(c, mask)
+    assert torch.isfinite(loss) and metrics["Aux/nonflat_active_samples"] == 6
+    loss.backward()
+    assert actor.tracks[0].weight.grad.abs().sum() > 0

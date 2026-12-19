@@ -105,3 +105,101 @@ def tunnel_profile(spec, *, span_m, lip_start_m, lip_end_m, grade=0.):
         profile.extend([(lip_end_m, spec["base_m"]), (span_m, spec["base_m"])])
     profile.append((span_m, 0.))
     return tuple((x, z + grade*x) for x, z in profile)
+
+
+def balance_prior(frame, gains):
+    """V31 policy units, newest 35-vector. Opposite wheel axes, 60 mm radius."""
+    measured = (frame[:, 20] - frame[:, 21]) * .5  # encoder rad/s * 0.1
+    error = measured - frame[:, 0] / .60
+    wheel = (measured + gains["speed_error"] * error + gains["pitch"] * frame[:, 7]
+             + gains["scaled_pitch_rate"] * frame[:, 5])
+    limit = gains["max_wheel_action"]
+    wheel = wheel.clamp(-limit, limit)
+    return torch.stack((wheel, -wheel), 1)
+
+
+def track_observations(obs):
+    """Resample the confidence-weighted, odometry-registered heights on the decoder grid."""
+    tracks = obs[:, -244:-4].reshape(-1, 2, 40, 3)
+    tracks = torch.where(torch.isfinite(tracks), tracks, 0.)
+    heights, confidence, age = tracks.unbind(-1)
+    weight = confidence.clamp(0., 1.) * (1.-age.clamp(0., 1.))
+    # 40 samples from -.40 through 1.55 at .05 m, crop to [-.15, 1.50].
+    return nn.functional.interpolate((heights*weight)[:, :, 5:39], size=32, mode="linear",
+                                     align_corners=True).flatten(1)
+
+
+class BalancedAction(nn.Module):
+    def __init__(self, size):
+        super().__init__()
+        self.base = nn.Sequential(nn.Linear(64, 128), nn.SiLU(), nn.Linear(128, 6))
+        self.delta = nn.Sequential(nn.Linear(size+64, 128), nn.SiLU(), nn.Linear(128, 6))
+        for net in (self.base, self.delta):
+            nn.init.zeros_(net[-1].weight)
+            nn.init.zeros_(net[-1].bias)
+
+    def proprio_action(self, belief):
+        base = self.base(belief[:, :64]).tanh()
+        return torch.cat((1.3*base[:, :4], belief[:, -2:] + .6*base[:, 4:]), 1)
+
+    def forward(self, belief):
+        base = self.proprio_action(belief)
+        health = belief[:, 191:192]
+        residual = self.delta(belief[:, :-2]).tanh()
+        return torch.where(health > 0, base + .32*health*residual, base)
+
+
+class TrackDecoder(nn.Module):
+    def __init__(self, head):
+        super().__init__()
+        self.head = head
+
+    def forward(self, belief):
+        pred = self.head(belief[:, :-66])
+        pred["profile"] = pred["profile"] + belief[:, -66:-2]
+        pred["health"] = belief[:, 191]
+        return pred
+
+
+class BalancedMemoryActor(MemoryActor):
+    """Keep measured heights accessible to the action head and learn profile corrections."""
+    def __init__(self, layout, *, feedback, **kwargs):
+        super().__init__(layout, **kwargs)
+        if layout.proprio_frame_dim != 35 or layout.aux_profile_points != 32:
+            raise ValueError("Expected V31 observations and two 32-sample target profiles")
+        self.feedback = feedback
+        self.actor_head = BalancedAction(192+self.gru_hidden_dim)
+        if self.aux_head is not None:
+            self.aux_head = TrackDecoder(self.aux_head)
+
+    def _compute_belief(self, obs, *, masks, hidden_states, update_norm):
+        belief = super()._compute_belief(obs, masks=masks, hidden_states=hidden_states, update_norm=update_norm)
+        x = self._unpad(obs, masks) if masks is not None else obs
+        measured = torch.where(belief[:, 191:192] > 0, track_observations(x), 0.)
+        return torch.cat((belief, measured, balance_prior(x, self.feedback)), 1)
+
+    def compute_aux_loss(self, critic_observations, masks=None):
+        loss, metrics = super().compute_aux_loss(critic_observations, masks)
+        if self.last_aux_pred is None:
+            return loss, metrics
+        obs = self._pick_obs(critic_observations, "critic")
+        if masks is not None:
+            obs = self._unpad(obs, masks)
+        target = obs[:, -self.layout.aux_dim:][:, :64].reshape(-1, 2, 32)
+        pred = self.last_aux_pred["profile"].reshape_as(target)
+        # Subtract the near segment to remove common-mode height changes during flight.
+        def shape(z):
+            return z - z[..., :4].mean(-1, keepdim=True)
+        error = shape(pred) - shape(target)
+        active = (self.last_aux_pred["health"] > 0).float()
+        nonflat = (shape(target).abs().amax((1, 2)) > .06).float()
+        weight = active * (1. + 3.*nonflat)
+        mse = error.square().mean((1, 2))
+        extra = (mse*weight).sum() / weight.sum().clamp_min(1.)
+        observed = active * nonflat
+        metrics["Aux/nonflat_active_samples"] = observed.sum().item()
+        metrics["Aux/nonflat_shape_rmse_m"] = (
+            (mse.detach()*observed).sum()/observed.sum().clamp_min(1.)).sqrt().item() * self.layout.height_scale_m
+        total = loss + 4.*extra
+        metrics["Aux/loss_total"] = total.detach().item()
+        return total, metrics

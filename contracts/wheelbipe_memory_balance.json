@@ -1,0 +1,17 @@
+{
+  "schema": "wheel-track-balance-2",
+  "feedback": {"pitch": 6.0, "scaled_pitch_rate": 1.2, "speed_error": 0.18, "max_wheel_action": 4.0},
+  "warmup_updates": 350,
+  "contrast_lane_fraction": 0.25,
+  "ppo": {
+    "initial_std": 0.09, "max_std": 0.18, "min_std": 0.035,
+    "learning_rate": 0.00015, "max_learning_rate": 0.00035,
+    "entropy_coef_start": 0.001, "entropy_coef_end": 0.0001,
+    "aux_loss_coef": 0.7
+  },
+  "reward_weights": {
+    "stable_support": 1.5, "port_leg_target_projection": -1.0,
+    "leg_request": -0.25, "termination": -1.5, "stair_progress": 1.2,
+    "alternating_step": 0.4, "vel_tracking": 2.0
+  }
+}

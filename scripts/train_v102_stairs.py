@@ -73,6 +73,13 @@ def run(args, spec):
         args.proprio_frames = memory["policy_frames"]
         DepthStairObsLayout, StairDepthActorCritic, StairPerceptiveEnv = MemoryLayout, MemoryActor, MemoryEnv
         arch = "wheel_track_memory_v1"
+        if args.balance_memory:
+            from wheeled_tasks.wheelbipe_port.terrain_memory import BalancedMemoryActor
+            spec["balance"] = json.loads((ROOT / "contracts/wheelbipe_memory_balance.json").read_text())
+            for key in ("ppo", "reward_weights"):
+                spec[key].update(spec["balance"][key])
+            StairDepthActorCritic = BalancedMemoryActor
+            arch = "wheel_track_balance_v2"
     dp = spec["depth_profile"]
     layout = DepthStairObsLayout(
         proprio_frame_dim=int(spec["proprio_frame_dim"]),
@@ -123,6 +130,7 @@ def run(args, spec):
         flatten_depth=args.flatten_depth,
         use_soft_scuff_curriculum=(args.mode == "train" and not args.no_scuff_curriculum),
         record_episodes=(args.mode == "evaluate"),
+        train_balance=args.balance_memory and args.mode == "train",
         render_mode="human" if args.gui else None,
     )
     runner = writer = None
@@ -164,6 +172,7 @@ def run(args, spec):
             normalize_proprio=not args.no_proprio_norm,
             use_aux_head=not args.no_aux,
             use_gate=not args.no_gate,
+            **({"feedback": spec["balance"]["feedback"]} if args.balance_memory else {}),
         ).to(args.device)
 
         if args.mode == "train":
@@ -242,7 +251,7 @@ def run(args, spec):
             runner.logger_type = agent["logger"]
             (args.output / "agent.json").write_text(json.dumps(agent, indent=2) + "\n")
             save(str(args.output / "model_initial.pt"))
-            learn(runner, num_learning_iterations=args.iterations, name="V102-memory" if args.memory_geometry else "V102-depth-v31")
+            learn(runner, num_learning_iterations=args.iterations, name="V102-balance" if args.balance_memory else "V102-memory" if args.memory_geometry else "V102-depth-v31")
             receipt["ppo_updates"] = runner.current_learning_iteration + 1
         else:
             policy.eval()
@@ -258,7 +267,7 @@ def run(args, spec):
             completed = torch.zeros(args.num_envs, dtype=torch.long, device=args.device)
             with torch.inference_mode():
                 for tick in range(args.steps):
-                    action = policy.act_inference(obs["policy"]) if args.checkpoint else torch.zeros((args.num_envs, 6), device=args.device)
+                    action = policy.act_inference(obs["policy"]) if args.checkpoint or args.balance_memory else torch.zeros((args.num_envs, 6), device=args.device)
                     obs, reward, terminated, truncated, extras = env.step(action)
                     dones = terminated | truncated
                     policy.reset(dones)
@@ -296,6 +305,7 @@ def main():
     spec = json.loads(CONTRACT.read_text())
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--memory-geometry", type=Path, help="Enable the V3.2 wheel-track memory pilot with a generated asset directory")
+    p.add_argument("--balance-memory", action="store_true", help="Enable the v2 feedback and terrain decoder")
     p.add_argument("--mode", choices=("preflight", "train", "evaluate"), required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--num-envs", type=int, required=True)
@@ -328,6 +338,8 @@ def main():
     p.add_argument("--gui", action="store_true")
     p.add_argument("--python", help=argparse.SUPPRESS)
     args = p.parse_args()
+    if args.balance_memory and not args.memory_geometry:
+        p.error("--balance-memory requires --memory-geometry")
 
     if (
         args.output.exists()

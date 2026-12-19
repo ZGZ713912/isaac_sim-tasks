@@ -104,6 +104,7 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         flatten_depth: bool = False,
         use_soft_scuff_curriculum: bool = True,
         record_episodes: bool = False,
+        train_balance: bool = False,
         render_mode: str | None = None,
     ):
         self.v102_spec = spec
@@ -116,6 +117,7 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.blind = bool(blind)
         self.flatten_depth = bool(flatten_depth)
         self.use_soft_scuff_curriculum = bool(use_soft_scuff_curriculum)
+        self.train_balance = train_balance
         self.episodes = [] if record_episodes else None
         self._v102_ready = False
         self.bank = None
@@ -190,6 +192,7 @@ class StairPerceptiveEnv(WheelbipePortEnv):
 
         z = torch.zeros(self.num_envs, device=self.device)
         b_false = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.challenge = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self.patch_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.sim_time_s = z.clone()
         self.speed = z.clone()
@@ -315,6 +318,14 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             return
         kinds = self.curriculum.kind[ids]
         levels = self.curriculum.level[ids]
+        balance = self.v102_spec.get("balance")
+        train_balance = balance and self.train_balance and self.curriculum.fixed_level is None
+        if train_balance:
+            # Sample high-contrast steps without promoting the normal curriculum.
+            sample = torch.rand(len(ids), device=self.device, generator=self.generator)
+            probe = (kinds == STEP_UP) & (sample < balance["contrast_lane_fraction"])
+            self.challenge[ids] = probe
+            levels = torch.where(probe, self.bank.levels - 1, levels)
         pids = self.bank.patch_ids(kinds, levels)
         self.patch_ids[ids] = pids
         origins = self.bank.origins[pids]
@@ -347,6 +358,12 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         )
         if self.memory_mode:
             h_cmd = .27 + .09*r[:, 2]
+        if train_balance:
+            steps = balance["warmup_updates"] * self.v102_spec["ppo"]["steps_per_env"]
+            warm = min(self.common_step_counter / steps, 1.)
+            self.speed[ids] *= .65 + .35*warm
+            self.yaw_cmd[ids] *= .35 + .65*warm
+            h_cmd = .32 + (.35 + .65*warm)*(h_cmd-.32)
         self.target_height[ids] = h_cmd
 
         rise = self.bank.rises[pids]
@@ -689,6 +706,8 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         if self.memory_mode:
             finished |= (kinds == FLAT) & (x <= -11.)
         done_success = ((kinds == STEP_UP) | (kinds == FLAT_JUMP) | is_stairs) & self.succeeded
+        if "balance" in self.v102_spec:
+            terminated = terminated | self.collision | (data.projected_gravity_b[:, 2] > -.70)
         return terminated | boundary | self.exploded, timed_out | finished | done_success
 
     def _postprocess_reward_terms(self, terms):
@@ -780,6 +799,19 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             scuff_curriculum_scale=self._scuff_curriculum_scale(),
         )
         new_terms, _ = self.reward_computer.compute(signals)
+        if "balance" in self.v102_spec:
+            upright = (-data.projected_gravity_b[:, 2]).clamp(0., 1.)
+            support = (self.wheel_force.amax(-1) > 4.) & ~self.collision & ~self.exploded
+            new_terms["stable_support"] = support.float() * torch.exp(-18.*(1.-upright))
+            new_terms["leg_request"] = self._actions[:, :4].square().mean(-1)
+            new_terms["alternating_step"] *= (nearest_dist.amin(-1) < .30).float()
+            self.extras.setdefault("log", {}).update({
+                "V102/Balance/clean_support_fraction": support.float().mean(),
+                "V102/Balance/tilt_deg": torch.rad2deg(torch.acos(upright)).mean(),
+                "V102/Balance/travel_m": self.travel.mean(),
+                "V102/Balance/leg_action_rms": new_terms["leg_request"].mean().sqrt(),
+                "V102/Balance/high_step_fraction": (is_step_up & (rise >= .19)).float().mean(),
+            })
         terms.update(new_terms)
 
         self.forbidden_force_max.zero_()
@@ -826,7 +858,8 @@ class StairPerceptiveEnv(WheelbipePortEnv):
                     self.collision[ended] | self.reset_terminated[ended]
                     | torch.where(is_stairs, stair_prog < 0.35, self.travel[ended] < 0.35)
                 )
-                self.curriculum.update(ended, promote, demote)
+                regular = ~self.challenge[ended]
+                self.curriculum.update(ended[regular], promote[regular], demote[regular])
 
                 steps_e = self.total_phys_steps[ended].clamp_min(1.0)
                 double_air_frac = self.double_air_steps[ended] / steps_e
