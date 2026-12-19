@@ -63,11 +63,15 @@ def validate_terrain(spec):
             raise ValueError("Invalid step-down support and recovery settings")
     elif any(key in weights for key in STEP_DOWN_SUPPORT_TERMS):
         raise ValueError("Step-down support weights require support and recovery settings")
-    if "heading_ramp" in down:
+    if down.get("heading_ramp") is not None:
         if (not 0 <= down["heading_ramp"][0] < down["heading_ramp"][1]
                 or not 0 <= down["heading_start_deg"] <= down["heading_offset_deg"] <= 45
                 or not 0 < down["straight_fraction"] < 1):
             raise ValueError("Invalid step-down heading curriculum")
+    if (low_frac := down.get("low_speed_fraction")) is not None:
+        if (not 0. <= float(low_frac) < 1.
+                or not down["speed_min_m_s"] < float(down.get("low_speed_max_m_s", 0.)) <= down["speed_max_final_m_s"]):
+            raise ValueError("Invalid step-down low-speed sampling bounds")
     for name in (name for name in ("slope", "balls") if name in spec):
         f = spec[name]["mode_fractions"]
         if any(v < 0. for v in f.values()) or abs(sum(f.values())-1.) > 1e-9:
@@ -206,8 +210,13 @@ class TerrainSchedule:
                 self.mode[lane] = DRIVE
                 vmax = ramp(update, c["speed_ramp"], c["speed_max_start_m_s"], c["speed_max_final_m_s"])
                 self.speed[lane] = self.uniform(lane, [c["speed_min_m_s"], vmax])
+                if (low_frac := c.get("low_speed_fraction")) is not None and low_frac > 0.:
+                    low_hi = min(vmax, float(c["low_speed_max_m_s"]))
+                    if low_hi > c["speed_min_m_s"]:
+                        low_speed = self.uniform(lane, [c["speed_min_m_s"], low_hi])
+                        self.speed[lane] = torch.where(s.random(n) < low_frac, low_speed, self.speed[lane])
                 self.yaw[lane] = self.uniform(lane, [-c["heading_offset_deg"], c["heading_offset_deg"]])*math.pi/180
-                if "heading_ramp" in c:
+                if c.get("heading_ramp") is not None:
                     limit = ramp(update, c["heading_ramp"], c["heading_start_deg"], c["heading_offset_deg"])
                     angle = self.uniform(lane, [0., limit])*math.pi/180
                     # Explicit straight review plus alternating left/right approaches.

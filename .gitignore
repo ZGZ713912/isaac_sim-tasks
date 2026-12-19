@@ -1,6 +1,7 @@
 # Local AI workspaces. Never add exceptions inside these directories.
 /.codex/
 /.opencode/
+/.gemini/
 /.tools
 
 # Generated reports and policy deliveries (legacy paths are local aliases).

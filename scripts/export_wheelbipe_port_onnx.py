@@ -59,17 +59,19 @@ def main():
         raise ValueError("Export requires a completed training receipt")
     gap_limit = receipt.get("constraint_gap_limit_m",.003)
     check_constraint_gap(receipt["max_constraint_gap_m"],gap_limit,"Completed training")
-    if not args.allow_pilot and receipt["completed_updates"]!=20000:
-        raise ValueError("Final export requires the complete original 20000-update budget")
+    from wheeled_tasks.wheelbipe_port.motion import observation_contract,actor_from_state_dict
+    from wheeled_tasks.wheelbipe_port.training_profile import specification
+    profile = receipt.get("arguments",{}).get("training_profile","legacy")
+    profile_spec = None if profile == "legacy" else specification(profile)
+    expected_updates = 20000 if profile_spec is None else int(profile_spec["total_updates"])
+    if not args.allow_pilot and receipt["completed_updates"] != expected_updates:
+        raise ValueError(f"Final export requires the complete {expected_updates}-update budget")
     content = source.read_bytes()
     if hashlib.sha256(content).hexdigest()!=receipt["checkpoint_sha256"]:
         raise ValueError("Checkpoint differs from the completed training receipt")
     data = torch.load(source,map_location="cpu",weights_only=False)
     state = data["model_state_dict"]
-    from wheeled_tasks.wheelbipe_port.motion import observation_contract,actor_from_state_dict
-    from wheeled_tasks.wheelbipe_port.training_profile import specification
-    profile = receipt.get("arguments",{}).get("training_profile","legacy")
-    observation_abi = observation_contract(None if profile == "legacy" else specification(profile))
+    observation_abi = observation_contract(profile_spec)
     if receipt["native"]["actor_dim"] != observation_abi["actor_dim"]:
         raise ValueError("Receipt actor dimension differs from its observation history contract")
     actor_dim = observation_abi["actor_dim"]

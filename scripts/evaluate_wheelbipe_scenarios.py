@@ -35,7 +35,7 @@ def main():
     from wheeled_tasks.wheelbipe_port.training_profile import FLAT_MOTION_PROFILES, RIGID_PROFILES
 
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--suite",choices=("platform","step_up","slope_spin","slope_still","step_down","bump","slope_jump","balls","motion","arc","flat_jump","regression","retention"),default="platform")
+    p.add_argument("--suite",choices=("platform","step_up","slope_spin","slope_still","step_down","bump","slope_jump","balls","motion","arc","flat_jump","regression","retention","jump_retention"),default="platform")
     p.add_argument("--course-update",type=int,default=20000)
     p.add_argument("--course-updates",type=int,default=None,help="Match an explicitly scaled training course")
     p.add_argument("--episodes",type=int,default=64)
@@ -43,7 +43,7 @@ def main():
     p.add_argument("--max-cells",type=int,default=None,help="Smoke check only; partial grids cannot qualify")
     p.add_argument("--retention-csv",type=Path,default=None)
     p.add_argument("--reference-summary",type=Path,default=None,
-        help="Matched V8 regression summary for the 90% retention comparison")
+        help="Matched baseline summary for jump_retention or V8 regression")
     p.add_argument("--randomization-profile",choices=("both","nominal","requested"),default="both")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
@@ -57,6 +57,8 @@ def main():
     a = p.parse_args()
     no_platform_profiles = ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", *FLAT_MOTION_PROFILES)
     step_up_profiles = ("foundation-jump-v15", "foundation-jump-v20")
+    if a.suite == "jump_retention" and a.training_profile not in ("foundation-jump-v28", "foundation-jump-v29", "foundation-jump-v30", "foundation-jump-v31"):
+        p.error("jump_retention requires the V28, V29, V30 or V31 ten-task profile")
     if a.suite == "step_up" and a.training_profile not in step_up_profiles:
         p.error("The chassis-first step-up suite requires foundation-jump-v15 or foundation-jump-v20")
     if a.suite == "balls" and a.training_profile in RIGID_PROFILES:
@@ -107,7 +109,7 @@ def evaluate_suite(a):
     if "step_up" in spec.get("platform", {}) and a.suite != "step_up":
         tasks = [task for task in tasks if task != "platform"]
     grid = scenario_grid(a.suite,update=a.course_update,tasks=tasks,
-        step_down_cfg=spec.get("step_down") if a.training_profile == "foundation-jump-v24" else None)
+        step_down_cfg=spec.get("step_down") if "step_down" in spec and a.training_profile in FLAT_MOTION_PROFILES else None)
     if not grid:
         raise ValueError(f"{a.training_profile} has no tasks in the {a.suite} scenario suite")
     expected_cells = len(grid)
@@ -159,6 +161,12 @@ def evaluate_suite(a):
                             row["v8_reference_success_fraction"] = baseline
                             row["regression_at_least_90_percent_of_v8"] = (baseline is not None and value is not None and value >= .9*baseline)
                             row["passed"] &= row["regression_at_least_90_percent_of_v8"]
+                    if a.suite == "jump_retention":
+                        from wheeled_tasks.wheelbipe_port.scenario_evaluation import check_motion_retention
+                        row.update(target_lanes=target, steps=steps, course_updates=a.course_updates,
+                                   training_profile=a.training_profile)
+                        if a.reference_summary:
+                            check_motion_retention(row, reference)
                     rows.append(row)
                     for key,value in row["metrics"].items():
                         if isinstance(value,(int,float)) and math.isfinite(value):

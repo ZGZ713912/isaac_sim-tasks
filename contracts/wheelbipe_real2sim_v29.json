@@ -1,0 +1,288 @@
+{
+  "schema": "wheelbipe-real2sim-v29-v1",
+  "scope": "2026-12-14 horizontal and vertical joint fit with side-specific mechanics, 23.0 kg / -2.0 cm CoM chassis calibration, symmetric nominal motor efficiency, 2026-12-18 hardware-measured 2 kHz ECAT/CAN and DM8009/M3508 motor dynamics, and lightweight correlated IMU EKF lag at 200 Hz native physics and feedback PD.",
+  "physics_dt_s": 0.005,
+  "symmetrize_coupled_plant": false,
+  "coupled_leg_plant": {
+    "model_path": "model/leg_joint_20261214/model.json",
+    "model_sha256": "05ec4d6896f6cd3e80fbf001f31f0b1c59751c6f7cfd0e316e563f28cedfa9c9"
+  },
+  "ground_calibration": {
+    "source_segments": [
+      "model/leg_joint_20261214/bench_source.json (2026-12-14 horizontal + vertical joint leg/gas-spring fit)",
+      "RMCS latency_id_20261218 (2026-12-18 bench, remote:/tmp/latency_id_can32026-12-17_19-20-00): D1+D2 policy->200Hz PD p50 5.06 ms, leg downlink comm 0.31 ms + DM8009 pure Td [2.85, 4.35, 4.35, 4.60] ms (mean 4.04 ms) and tau [8.20, 10.51, 10.51, 10.51] ms, leg uplink u23+u4 p50 1.59 ms, bmi088_gyro_ekf_total_p50 3.06 ms, M3508 wheel downlink comm 0.42 ms + pure Td 0.48 ms and tau 1.45 ms"
+    ],
+    "basis": "2026-12-18 unloaded bench, measured anchors with recommended DR. D6a estimated, U1 unresolved. Do not transfer unloaded M3508 gain to floor contact."
+  },
+  "leg_feedback": {
+    "real_parameters": {
+      "velocity_filter_tau_ms": {
+        "nominal": 5.0,
+        "range": [
+          3.5,
+          6.0
+        ]
+      },
+      "feedback_age_ms": {
+        "nominal": 1.59,
+        "range": [
+          1.0,
+          3.5
+        ]
+      },
+      "actuation_delay_ms": {
+        "nominal": [
+          3.16,
+          4.66,
+          4.66,
+          4.91
+        ],
+        "range": [
+          3.0,
+          7.0
+        ]
+      },
+      "torque_time_constant_ms": {
+        "nominal": [
+          8.2,
+          10.51,
+          10.51,
+          10.51
+        ],
+        "range": [
+          7.0,
+          13.0
+        ]
+      },
+      "policy_action_delay_ms": {
+        "nominal": 5.06,
+        "range": [
+          4.5,
+          6.5
+        ]
+      },
+      "policy_action_delay_replaces_frame_age": true,
+      "per_side_delay": true,
+      "pd_hold_ms": 5.0,
+      "velocity_quantum_rad_s": 0.021978
+    },
+    "sim_mapping": {
+      "zoh_equivalent_ms": 0.0,
+      "filter_tau_offset_ms": -0.5,
+      "feedback_delay_ticks": "(feedback_age_ms + zoh_equivalent_ms) / physics_dt; applied to both PD position and PD velocity by linear interpolation of the per-tick history",
+      "actuation_delay_ticks": "actuation_delay_ms / physics_dt; split each PD interval at the delayed command arrival before integrating the motor response",
+      "velocity_filter": "first-order EMA at the physics rate on the simulator joint velocity, tau_sim = velocity_filter_tau_ms + filter_tau_offset_ms",
+      "torque_lag": "Integrate delayed piecewise-constant commands through first-order motors. Apply interval mean torque.",
+      "policy_action_delay": "Equivalent fractional 200 Hz target FIFO for D1+D2, no additional 20 ms frame lag.",
+      "basis": "2026-12-18 unloaded bench. A 5 ms PD hold is already present. Leg feedback and command transport are separate. Left/right buses draw independently. Axis order LH, LK, RH, RK."
+    },
+    "policy_observation": "Leg joint velocity uses the same DM-filtered stream delayed by feedback_age only and quantized; the v2 contract's uniform leg velocity noise is still added."
+  },
+  "loaded_torque_efficiency": {
+    "leg_nominal": [
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "wheel_nominal": [
+      1.0,
+      1.0
+    ],
+    "basis": "Symmetric nominal torque efficiency 1.0 eliminates V25 static roll bias; bus voltage sag and per-motor variations remain covered by the +/-16% motor_strength DR."
+  },
+  "wheel_ground_dynamics": {
+    "extra_actuation_delay_ms": {
+      "nominal": 0.9,
+      "range": [
+        0.5,
+        2.5
+      ]
+    },
+    "torque_deadband_nm": {
+      "nominal": 0.15,
+      "range": [
+        0.05,
+        0.25
+      ]
+    },
+    "basis": "2026-12-18 M3508 uplink, total downlink and torque lag replace the legacy aggregate delay. Keep torque deadband and loaded gain unchanged.",
+    "torque_time_constant_ms": {
+      "nominal": 1.45,
+      "range": [
+        1.0,
+        3.0
+      ]
+    },
+    "feedback_age_ms": {
+      "nominal": 2.1,
+      "range": [
+        1.0,
+        3.5
+      ]
+    }
+  },
+  "imu_ekf": {
+    "enabled": true,
+    "model": "bmi088_ekf_200hz_v1",
+    "accel_sample_rate_hz": 1000.0,
+    "gyro_full_scale_rad_s": 34.90658503988659,
+    "accel_full_scale_g": 6.0,
+    "adc_bits": 16,
+    "gyro_filter_stages": 2,
+    "gyro_filter_tau_ms": {
+      "nominal": 0.5,
+      "range": [
+        0.0,
+        4.0
+      ]
+    },
+    "observation_delay_ms": {
+      "nominal": 3.06,
+      "range": [
+        2.0,
+        4.5
+      ]
+    },
+    "sensor_position_body_m": [
+      0.0,
+      0.0,
+      -0.124
+    ],
+    "lever_arm_offset_error_m": [
+      0.02,
+      0.02,
+      0.015
+    ],
+    "angular_acceleration_filter_tau_ms": {
+      "nominal": 25.0,
+      "range": [
+        15.0,
+        40.0
+      ]
+    },
+    "ekf_process_noise": {
+      "nominal": 0.0002,
+      "range": [
+        0.0001,
+        0.0006
+      ]
+    },
+    "ekf_measurement_noise": {
+      "nominal": 0.5,
+      "range": [
+        0.25,
+        4.0
+      ]
+    },
+    "ekf_gate_noise": 0.02,
+    "chi_square_threshold": 3.0,
+    "gyro_scale_error_fraction": 0.02,
+    "gyro_bias_walk_rad_s_s": [
+      0.0,
+      0.01
+    ],
+    "accel_bias_g": [
+      0.025,
+      0.025,
+      0.03
+    ],
+    "gyro_white_noise_rad_s": {
+      "nominal": 0.002,
+      "range": [
+        0.001,
+        0.006
+      ]
+    },
+    "accel_white_noise_g": {
+      "nominal": 0.01,
+      "range": [
+        0.005,
+        0.03
+      ]
+    },
+    "basis": "BMI088 chip group delay plus communication and EKF processing, 2026-12-18 estimate. Gyro LPF dynamics modeled separately."
+  },
+  "chassis_calibration": {
+    "target_total_mass_kg": 23.0,
+    "base_com_offset_m": [
+      -0.02,
+      0.0,
+      0.0
+    ],
+    "basis": "Measured full-vehicle weight is 23.0 kg with laterally symmetric -2.0 cm longitudinal CoM offset before v2 mass/CoM DR."
+  },
+  "ground_friction_range": [
+    0.2,
+    0.55
+  ],
+  "leg_armature": {
+    "nominal_kg_m2": [
+      0.00967,
+      0.016724,
+      0.00967,
+      0.014293
+    ],
+    "hip_fraction": 0.06,
+    "knee_fraction": 0.2,
+    "basis": "Per-axis effective inertia retained by the 2026-12-14 joint fit."
+  },
+  "leg_friction": {
+    "mode": "native_physx_scaled",
+    "nominal_scale": 1.0,
+    "scale_range": [
+      0.3,
+      1.3
+    ],
+    "native_effort_limit_nm": 60.0,
+    "basis": "Use 2026-12-14 identified static and dynamic friction at zero randomization with wide downward/upward DR."
+  },
+  "gas_spring_plant": {
+    "model_path": "model/gas_spring_20261112/gas_spring_model.json",
+    "model_sha256": "6ef3cb5bdb0d514a358af0e5419356344cd2b2461235b7ac9d2849a988a07988",
+    "controller_model_sha256": "13db9ada6fa0e111a51406fc950ca0b970d1fd3de0d9ceeac07b22053a952aa6",
+    "force_scale": [
+      1.01509,
+      1.04674
+    ],
+    "force_offset_n": [
+      0.0,
+      0.0
+    ],
+    "slider_friction_nominal_scale": 1.0,
+    "slider_friction_scale_range": [
+      0.4,
+      1.4
+    ],
+    "slider_damping_nominal_scale": 1.0,
+    "slider_damping_scale_range": [
+      0.4,
+      1.5
+    ],
+    "damping_implementation": "virtual_work_motor_projection_v1",
+    "change": "Apply side-specific 7-knot additive spring force corrections after scaling. Project slider damping via exact CAD slider Jacobian at 200 Hz."
+  },
+  "wheel_response": {
+    "enabled": true,
+    "model_path": "model/wheelbipe_port_v202/wheel_response_v210.json",
+    "model_sha256": "b78af2f0ada2a4a3f17571df9427713bed1079d7b25a41ea5e4d72e35690cf84",
+    "apply_aggregate_delay": false
+  },
+  "wheel_source": {
+    "git_commit": "60213471fac5e33de491c988f6b73c523a76ca8f",
+    "git_path": "model/wheel_leg_v2.1.0/isaac/wheel_model.json",
+    "raw_sweep_sha256": "45d48fa3baebc8bb53b384b5d29f366e1126d14b99ecf5de32365523eda4ad6d",
+    "scope": "Airborne effective inertia and positive/negative moving losses only."
+  },
+  "dm_feedback": {
+    "position_range_rad": 3.141592653589793,
+    "position_bits": 16,
+    "velocity_range_rad_s": 45,
+    "velocity_bits": 12,
+    "basis": "DM8009 MIT decoder in RMCS hardware/device/dm_motor.hpp."
+  },
+  "wheel_feedback": {
+    "motor_velocity_quantum_rpm": 1,
+    "basis": "C620 signed integer rotor RPM in RMCS hardware/device/dji_motor.hpp."
+  }
+}

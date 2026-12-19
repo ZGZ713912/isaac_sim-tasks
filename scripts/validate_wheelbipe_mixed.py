@@ -103,6 +103,8 @@ def main():
                 for key, value in patch.items():
                     if isinstance(value, dict) and isinstance(target.get(key), dict):
                         merge(target[key], value)
+                        if key == "step_down" and "heading_ramp" not in value:
+                            target[key].pop("heading_ramp", None)
                     else:
                         target[key] = value
             merge(cfg.port_mixed_spec, a.spec_override)

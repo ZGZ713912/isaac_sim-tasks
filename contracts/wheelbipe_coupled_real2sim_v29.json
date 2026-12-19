@@ -1,0 +1,65 @@
+{
+  "schema": "wheelbipe-coupled-real2sim-v29",
+  "base_profile": "foundation-jump-v28",
+  "real2sim": "contracts/wheelbipe_real2sim_v29.json",
+  "jump_overrides": {
+    "apex_final_m": [0.49, 0.62],
+    "moving_jump": {"start_update": 8500, "full_update": 17000},
+    "pre_jump_height_start_update": 5000,
+    "post_jump_handover": {
+      "fraction": 0.60,
+      "request_duration_range_s": [1.30, 2.00],
+      "vx_range_m_s": [-1.5, 2.0],
+      "wz_range_rad_s": [-4.0, 4.0],
+      "height_range_m": [0.24, 0.40]
+    },
+    "active_sequence": {
+      "launch": {
+        "pitch_deg": 4.0, "rate_rad_s": 0.45, "momentum_nms": 0.15,
+        "forecast_s": 0.10, "forecast_deg": 5.0, "flight_deg": 8.0, "touch_deg": 5.0,
+        "early_push_s": 0.10, "fresh_support_s": 0.055, "exploration_fraction": 0.25,
+        "height_bonus": 1.5
+      },
+      "stages": [
+        {"update": 0,     "target_m": 0.02, "rise_m": 0.08, "clear_m": 0.12, "push_fraction": 0.70, "intent_cost_per_s": 3.0},
+        {"update": 6000,  "target_m": 0.05, "rise_m": 0.12, "clear_m": 0.16, "push_fraction": 0.55, "intent_cost_per_s": 4.0},
+        {"update": 8500,  "target_m": 0.08, "rise_m": 0.15, "clear_m": 0.20, "push_fraction": 0.40, "intent_cost_per_s": 4.0},
+        {"update": 11500, "target_m": 0.11, "rise_m": 0.18, "clear_m": 0.25, "push_fraction": 0.25, "intent_cost_per_s": 3.0},
+        {"update": 14500, "target_m": 0.14, "rise_m": 0.21, "clear_m": 0.30, "push_fraction": 0.20, "intent_cost_per_s": 1.5},
+        {"update": 17000, "target_m": 0.17, "rise_m": 0.25, "clear_m": 0.35, "push_fraction": 0.20, "intent_cost_per_s": 0.5}
+      ],
+      "inward_margin_rad": 0.25,
+      "tuck_peak_bonus": 1.5,
+      "hold_bonus": 0.8,
+      "extension_bonus": 0.8,
+      "buffer_bonus": 0.6,
+      "buffer_window_s": 0.16,
+      "impact_cost_scale": 5.0,
+      "landing_window_s": 0.35,
+      "landing_pitch_cost_per_s": 0.40,
+      "landing_backward_rate_multiplier": 2.0,
+      "landing_pitch_deadband_deg": 2.0,
+      "landing_pitch_scale_deg": 5.0,
+      "landing_pitch_clamp": 12.0,
+      "landing_alignment_per_s": 0.60,
+      "landing_alignment_sigma_m": 0.08,
+      "bounce_grace_s": 0.02,
+      "bounce_min_unload_s": 0.01,
+      "bounce_cost_per_s": 2.5,
+      "recovery_pitch_scale_deg": 8.0,
+      "recovery_speed_scale_m_s": 0.35,
+      "recovery_per_s": 0.8,
+      "recovery_window_s": 1.0
+    },
+    "sequence_objective": {
+      "push_payment": "Quarter of staged peak increment immediately, balance capped by confirmed release speed and launch quality",
+      "release_payment": "Confirmed launch energy scaled by stage and measured pitch quality",
+      "success": "Active: recent bilateral support, bounded pitch, pitch rate and whole-body pitch momentum at release, flight pitch and touchdown pitch limits, 80 mm COM rise, 110 mm bilateral tuck held continuously for 40 ms including apex, 25 mm bilateral re-extension retained to the last pre-contact sample, 20 mm supported compression within 160 ms of first touch without a confirmed rebound in that window, height and 250 ms stable tracking."
+    }
+  },
+  "changes": [
+    "Use 2026-12-18 bench timing and keep V28 loaded gains, PD schedule, task quotas, PPO, roll regularization and observation ABI.",
+    "Stage only active jump objectives. Physical flight events are never actor inputs or control triggers.",
+    "Train time-clocked post-jump handover (60% of jump episodes exit jump context at 1.30-2.00 s and immediately track fresh vx/wz/height commands)."
+  ]
+}

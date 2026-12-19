@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import torch
-from isaaclab.utils.math import quat_apply, quat_apply_inverse
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, matrix_from_quat
 
 from .environment import WheelbipePortEnv
 from .terrain_environment import TerrainEnvironmentMixin
@@ -26,6 +26,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self._zero_speed_tracking_lanes = None
         self.oscillation = None
         self.body_ringing = None
+        self.roll_damping = None
+        self._roll_damping_side_signs = None
         self.cornering = None
         super().__init__(*args, **kwargs)
         spec = self.cfg.port_mixed_spec
@@ -40,6 +42,19 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         mass = body_masses.sum(-1)
         self._mixed_mass_fractions = body_masses/mass[:, None]
         self.jump_observer = JumpObserver(self.task_schedule, self.physics_dt, mass)
+        if self._pitch_transfer is not None:
+            self._pitch_fraction *= self.task_schedule.mask("jump")
+            self.domain_receipt["jump_pitch_transfer"] = dict(
+                **self._pitch_transfer, bound=self._pitch_bound,
+                positive_lanes=int((self._pitch_fraction > 0).sum()),
+                negative_lanes=int((self._pitch_fraction < 0).sum()))
+        if self.jump_observer.sequence is not None and self.jump_observer.sequence.course is not None:
+            # Cache calibrated, randomized body properties once. Never synchronize PhysX on the hot path.
+            ids = self.jump_observer.sequence.course.lane.nonzero().flatten()
+            self._pitch_ids = ids
+            self._pitch_mass = body_masses[ids]
+            inertia = self.robot.root_physx_view.get_inertias().to(self.device)
+            self._pitch_inertia = inertia[ids].reshape(len(ids), body_masses.shape[1], 3, 3)
         if self.task_schedule.has_platform:
             if self.task_schedule.step_up:
                 from .step_up import StepUpObserver
@@ -90,6 +105,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             from .body_ringing import BodyRingingObjectives
             self.body_ringing = BodyRingingObjectives(spec["body_ringing"], self.num_envs, self.feedback_dt,
                                                       self.step_dt, self.device)
+        if "roll_damping" in spec:
+            from .roll_damping import RollDampingObjectives
+            self.roll_damping = RollDampingObjectives(spec["roll_damping"], self.num_envs, self.feedback_dt,
+                                                      self.step_dt, self.device)
+            self._roll_damping_side_signs = mass.new_tensor(
+                [side["axis_y_sign"] for side in self.reset_lookup.sides])
         wheel_names = ("L_link3", "R_link3")
         bodies = {body["name"]: body for body in self.asset.spec["bodies"]}
         collisions = [bodies[name]["collisions"][0] for name in wheel_names]
@@ -202,6 +223,20 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             value = torch.where(self.cornering.active, self.cornering.height, value)
         return value
 
+    def _apply_motor_control(self, q, dq):
+        super()._apply_motor_control(q, dq)
+        if not self._mixed_enabled() or self._pitch_transfer is None or not self._pitch_bound:
+            return
+        from .pitch_transfer import transfer_effort
+        legs = (0, 1, 3, 4)
+        elapsed = self._mixed_age() - self.task_schedule.delay
+        elapsed += ((self.port_physics_calls - 1) % self.cfg.decimation) * self.physics_dt
+        wheel_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
+        self.motor_effort[:, legs] = transfer_effort(
+            self._pitch_transfer, self.motor_effort[:, legs], dq[:, legs], wheel_z,
+            self.jump_observer.weight, elapsed, self._pitch_fraction,
+            self.motor_strength[:, legs], self._pitch_bound)
+
     def _tuck_compensation_eligible(self):
         if not self._mixed_enabled():
             return super()._tuck_compensation_eligible()
@@ -210,6 +245,14 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         age = self.episode_length_buf.float()*self.step_dt
         age = age+((self.port_physics_calls-1) % self.cfg.decimation)*self.physics_dt
         return self.task_schedule.reference(age)["flight"]
+
+    def _jump_pd_active(self):
+        if not self._mixed_enabled():
+            return super()._jump_pd_active()
+        age = self.episode_length_buf.float()*self.step_dt
+        age = age+((self.port_physics_calls-1) % self.cfg.decimation)*self.physics_dt
+        ref = self.task_schedule.reference(age)
+        return ref["requested"] & ref["active"]
 
     def _leg_target_overtravel_mask(self, *, physics=False):
         if self.cfg.port_leg_target_overtravel_scope == "all" or not self._mixed_enabled():
@@ -392,6 +435,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.oscillation.reset(env_ids)
         if self.body_ringing is not None:
             self.body_ringing.reset(env_ids)
+        if self.roll_damping is not None:
+            self.roll_damping.reset(env_ids)
         if self.cornering is not None:
             self.cornering.reset(env_ids)
         if self.flat_position_hold is not None:
@@ -435,6 +480,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.body_ringing is not None:
             self.body_ringing.begin_interval(self.command, self.height_cmd)
             self._ringing_jump_active = self.task_schedule.reference(self._mixed_age())["active"]
+        if self.roll_damping is not None:
+            raw_legs = actions[:, :4][:, self.leg_target_order]
+            self.roll_damping.begin_interval(
+                self.command, self.height_cmd, raw_legs, self._roll_damping_side_signs)
+            if self.body_ringing is None:
+                self._ringing_jump_active = self.task_schedule.reference(self._mixed_age())["active"]
         if self._mixed_enabled():
             self.jump_observer.begin_interval()
             if self.step_up_observer is not None:
@@ -527,9 +578,19 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             leg_velocity = data.joint_vel[:, leg_ids]
             if self.leg_transmission is not None:
                 _, leg_velocity = self.leg_transmission.feedback(data.joint_pos[:, leg_ids], leg_velocity)
+            momentum = None
+            if self.jump_observer.sequence.course is not None:
+                from .launch import pitch_momentum
+                ids = self._pitch_ids
+                momentum = torch.zeros_like(com_height)
+                momentum[ids] = pitch_momentum(
+                    self._pitch_mass, self._pitch_inertia, data.body_com_pos_w[ids],
+                    data.body_com_lin_vel_w[ids], data.body_com_ang_vel_w[ids],
+                    matrix_from_quat(data.body_quat_w[ids]), matrix_from_quat(data.root_quat_w[ids])[:, :, 1])
             kwargs["physics"] = JumpPhysics(com_height, com_vz,
                 self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2],
-                self.motor_effort[:, legs], leg_velocity, chassis_bottom)
+                self.motor_effort[:, legs], leg_velocity, chassis_bottom,
+                pitch_rate=data.root_ang_vel_b[:, 1], wheel_body_x=wheel_body[:, :, 0], pitch_momentum=momentum)
         self.jump_observer.observe(self._mixed_age(physics=True), height,
             self.robot.data.root_lin_vel_w, self.robot.data.projected_gravity_b,
             clearance, wheel_force, other_force, leg_lengths=leg_lengths, **kwargs)
@@ -577,7 +638,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
     def _apply_action(self):
         self._observe_jump()
         super()._apply_action()
-        if self.body_ringing is not None and (self.port_physics_calls-1) % self.feedback_substeps == 0:
+        if (self.body_ringing is not None or self.roll_damping is not None) and (self.port_physics_calls-1) % self.feedback_substeps == 0:
             self._observe_body_ringing()
 
     def _observe_body_ringing(self):
@@ -589,17 +650,20 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             transfer = step.edge_left & (~step.landed | (self._mixed_age(physics=True) < step.land_time+hold_s))
             ready = ready & ~transfer
         data = self.robot.data
-        gravity = data.projected_gravity_b
-        roll = torch.atan2(gravity[:, 1], -gravity[:, 2])
-        if self.cornering is not None:
-            roll = roll-self.cornering.lean
-        torque = (self.applied_physical_effort[:, 2::3]*self._wheel_forward_sign).mean(-1)
-        signal = torch.stack((data.root_ang_vel_b[:, 1], roll, torque), dim=-1)
         force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
-        self.body_ringing.observe(signal, force_z, ready)
+        if self.body_ringing is not None:
+            gravity = data.projected_gravity_b
+            roll = torch.atan2(gravity[:, 1], -gravity[:, 2])
+            if self.cornering is not None:
+                roll = roll-self.cornering.lean
+            torque = (self.applied_physical_effort[:, 2::3]*self._wheel_forward_sign).mean(-1)
+            signal = torch.stack((data.root_ang_vel_b[:, 1], roll, torque), dim=-1)
+            self.body_ringing.observe(signal, force_z, ready)
+        if self.roll_damping is not None:
+            self.roll_damping.observe(data.root_ang_vel_b[:, 0], force_z, ready)
 
     def _observe_motor_request(self, velocity, wheel_target, enabled):
-        if self.body_ringing is not None:
+        if self.body_ringing is not None or self.roll_damping is not None:
             self._ringing_motor_enabled = enabled
         if self.cornering is None and self.oscillation is None:
             return
@@ -651,6 +715,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             terms.update(self.oscillation.reward_terms())
         if self.body_ringing is not None:
             terms.update(self.body_ringing.reward_terms())
+        if self.roll_damping is not None:
+            terms.update(self.roll_damping.reward_terms())
+        if (spin_cfg := (self.cfg.port_mixed_spec or {}).get("spin_curriculum")) is not None:
+            if "track_ang_vel_z_square" in terms:
+                terms["track_ang_vel_z_square"] = terms["track_ang_vel_z_square"].clamp_max(
+                    spin_cfg["ang_vel_z_square_clamp"])
         if getattr(self.cfg,"port_motion",None) is not None:
             from .motion import replace_motion_terms, stationary_command_mask
             speed,eligible,facing = self._motion_state()
@@ -701,6 +771,17 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if sequence is not None and "joint_torque" in terms:
             terms["joint_torque"] = terms["joint_torque"]*torch.where(sequence.push,
                 sequence.spec["push_torque_cost_fraction"], 1.)
+        if (sequence is not None and sequence.course is not None
+                and sequence.course.guards is not None):
+            h_scale = float(sequence.course.guards["push_horizontal_tracking_scale"])
+            in_push_or_flight = (
+                sequence.course.lane
+                & (sequence.push | (ref["push"] & ~self.jump_observer.landed)
+                   | (self.jump_observer.flown & ~self.jump_observer.landed))
+            )
+            for name in ("track_lin_vel_xy", "track_lin_vel_xy_square"):
+                if name in terms:
+                    terms[name] = terms[name] * torch.where(in_push_or_flight, h_scale, 1.)
         relative = self.robot.data.body_pos_w[:, self._wheel_link_idx]-self.robot.data.root_pos_w[:, None, :]
         inverse = self.robot.data.root_quat_w.clone()
         wheel_body = quat_apply_inverse(inverse[:, None, :].expand(-1, 2, -1), relative)
@@ -710,6 +791,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             height = height-self.task_schedule.support_height(xy).mean(-1)
         terms.update(self.jump_observer.reward_terms(age, height,
             self.robot.data.root_lin_vel_w[:, 2], wheel_body, self.step_dt))
+        if sequence is not None and sequence.course is not None:
+            leg_ids = [self.motor_ids[i] for i in (0, 1, 3, 4)]
+            terms["jump_intent_cost"] = sequence.course.intent_penalty(
+                self.jump_observer, self.leg_actions[:, self.leg_target_order],
+                self.robot.data.joint_pos[:, leg_ids])
         if self.platform_observer is not None:
             terms.update(self.platform_observer.reward_terms(age, xy, bottom, self.step_dt))
         if self.step_up_observer is not None:
@@ -720,6 +806,24 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 if name in terms:
                     terms[name] = terms[name]*(~win)
             terms.update(self.terrain_objectives.reward_terms(age,self.step_dt))
+        if (stab_cfg := self.cfg.port_mixed_spec.get("stability_rewards")) is not None:
+            from .stability_rewards import stability_reward_terms
+            from .terrain_objectives import roll_pitch_deg
+            _, pitch_deg = roll_pitch_deg(self.robot.data.projected_gravity_b)
+            s = self.task_schedule
+            step_win = self.terrain_objectives.step_down.interval_window if self.terrain_objectives is not None else None
+            terms.update(stability_reward_terms(
+                stab_cfg,
+                age=age,
+                command=self.command,
+                body_omega=self.robot.data.root_ang_vel_b,
+                pitch_deg=pitch_deg,
+                stand_or_height_mask=s.mask("stand") | s.mask("height"),
+                spin_mask=s.mask("spin"),
+                jump_push_flight_mask=s.mask("jump") & ref["requested"] & ref["active"] & ~self.jump_observer.landed,
+                jump_active_mask=ref["active"],
+                step_down_window_mask=step_win,
+            ))
         if self.cornering is not None:
             from .cornering import replace_level_terms
             replace_level_terms(terms, self.cornering, self.robot.data.projected_gravity_b,
@@ -735,6 +839,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.oscillation.record(~self._numerical_safety_reset_buf, self.task_schedule.mask("stand"))
         if self.body_ringing is not None:
             self.body_ringing.record(~self._numerical_safety_reset_buf)
+        if self.roll_damping is not None:
+            self.roll_damping.record(~self._numerical_safety_reset_buf)
         if self.cornering is not None:
             self.cornering.record(~self._numerical_safety_reset_buf)
         if getattr(self.cfg,"port_motion",None) is not None:
@@ -771,6 +877,15 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                     logs["Mixed/"+name+"/finite_physics_samples_per_step"] = valid.sum().float()
                     logs["Mixed/"+name+"/paid_reward_mean_per_step"] = rewards[mask].mean()
                     logs["Mixed/"+name+"/paid_reward_rms_per_step"] = rewards[mask].square().mean().sqrt()
+            if "spin_curriculum" in self.cfg.port_mixed_spec:
+                spin = self.task_schedule.mask("spin") & ~self._numerical_safety_reset_buf
+                count = spin.sum().clamp_min(1)
+                command = self.command[:, 2]
+                actual = self.robot.data.root_ang_vel_b[:, 2]
+                for key, value in (("command_abs", command.abs()), ("actual_along_command", actual * command.sign()),
+                                   ("error_abs", (actual - command).abs())):
+                    logs["Mixed/spin/" + key + "_mean_rpm"] = (
+                        torch.where(spin, value, 0.).sum() / count * (30. / torch.pi))
             for name in reward_names(self.cfg.port_mixed_spec):
                 logs["Mixed/reward/"+name+"_mean_per_step"] = self._last_reward_terms[name].mean()
             for name in ("air_alignment", "air_tuck", "air_extension"):
