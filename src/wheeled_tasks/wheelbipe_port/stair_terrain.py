@@ -101,7 +101,7 @@ class StairTerrainBank(TerrainBank):
         self.patch_edges: list[tuple[tuple[float, float, float], ...]] = []
         self.patch_finish: list[float] = []
         self.lookup = np.zeros((len(self.kinds), self.levels, self.variants), dtype=np.int64)
-        row_spacing, col_spacing = 24.0, 7.0
+        row_spacing, col_spacing = 24.0, max(7.0, self.width_m + 2.0)
         pid, column = 0, 0
         for kind_idx, kind in enumerate(self.kinds):
             n_var = self.variants if kind in STAIR_KINDS else 1

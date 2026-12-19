@@ -152,6 +152,8 @@ def test_depth_stair_cnn_gru_forward_aux_onnx_and_ppo():
         c[:, -2:] = torch.randint(0, 2, (n, 2)).float()
         with torch.inference_mode():
             dones = torch.zeros(n, dtype=torch.bool)
+            if step == 2:
+                dones[0] = True  # Split one trajectory inside a PPO rollout.
             if rsl_ver.startswith("2."):
                 alg.act(o, c)
                 alg.process_env_step(torch.randn(n), dones, {})

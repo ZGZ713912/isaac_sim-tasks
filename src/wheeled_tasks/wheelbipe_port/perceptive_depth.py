@@ -152,6 +152,8 @@ class AsyncDepthTransport:
         max_inflight = max(4, int(math.ceil((cfg.delay_s + cfg.delay_jitter_s) * cfg.rate_hz)) + 4)
         self.queue_size = max_inflight
         h, w = cfg.rows, cfg.columns
+        self._q_pose = torch.zeros((count, max_inflight, 9), device=self.device)
+        self.latest_pose = torch.zeros((count, 9), device=self.device)
         self._q_depth = torch.full((count, max_inflight, h, w), torch.inf, device=self.device)
         self._q_exp_time = torch.full((count, max_inflight), -1.0, device=self.device)
         self._q_deliv_time = torch.full((count, max_inflight), torch.inf, device=self.device)
@@ -173,6 +175,7 @@ class AsyncDepthTransport:
         self._q_deliv_time[ids] = torch.inf
         self._q_exp_time[ids] = -1.0
         self._q_head[ids] = 0
+        self.latest_pose[ids] = 0
         self.latest_depth[ids] = torch.inf
         self.newest_time[ids] = -1.0
         self.burst_remaining[ids] = 0
@@ -186,7 +189,7 @@ class AsyncDepthTransport:
     def due_mask(self, sim_time_s: torch.Tensor) -> torch.Tensor:
         return sim_time_s >= self.next_exposure_s - 1e-6
 
-    def enqueue(self, due: torch.Tensor, sim_time_s: torch.Tensor, depth: torch.Tensor):
+    def enqueue(self, due: torch.Tensor, sim_time_s: torch.Tensor, depth: torch.Tensor, pose=None):
         if not due.any():
             return
         next_t = self.next_exposure_s + self.cfg.period_s
@@ -218,6 +221,8 @@ class AsyncDepthTransport:
             torch.rand(len(env_idx), device=self.device, generator=self.generator) * self.cfg.delay_jitter_s
             if self.cfg.delay_jitter_s > 0.0 else torch.zeros(len(env_idx), device=self.device)
         )
+        if pose is not None:
+            self._q_pose[env_idx, slot] = pose[env_idx]
         self._q_depth[env_idx, slot] = depth[env_idx]
         self._q_exp_time[env_idx, slot] = sim_time_s[env_idx]
         self._q_deliv_time[env_idx, slot] = sim_time_s[env_idx] + self.cfg.delay_s + jitter
@@ -234,6 +239,10 @@ class AsyncDepthTransport:
             oldest_slot = self._q_exp_time.masked_fill(~ready, torch.inf).argmin(dim=1)
             env_idx = has_ready.nonzero(as_tuple=True)[0]
             slots = oldest_slot[env_idx]
+            newer = self._q_exp_time[env_idx, slots] > self.newest_time[env_idx]
+            self._q_pending[env_idx, slots] = False
+            env_idx, slots = env_idx[newer], slots[newer]
+            self.latest_pose[env_idx] = self._q_pose[env_idx, slots]
             self.latest_depth[env_idx] = self._q_depth[env_idx, slots]
             self.newest_time[env_idx] = self._q_exp_time[env_idx, slots]
             self.received[env_idx] += 1

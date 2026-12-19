@@ -1,0 +1,17 @@
+{
+  "schema": "wheelbipe-terrain-memory-pilot-1",
+  "profile": "foundation-jump-v31",
+  "policy_frames": 5,
+  "depth_range_m": [0.25, 2.50],
+  "horizontal_fov_deg": 45.3,
+  "vertical_fov_deg": 67.9,
+  "exposure_timeout_s": 0.15,
+  "blind_episode_probability": 0.25,
+  "burst_episode_probability": 0.30,
+  "reacquire_frames": 3,
+  "blend_s": 0.30,
+  "max_oblique_deg": 35,
+  "width_m": 9.0,
+  "step_m": [0.05, 0.20],
+  "tunnel": {"base_m": 0.25, "lip_m": 0.03, "top_m": 0.28, "span_m": null, "enabled": false}
+}

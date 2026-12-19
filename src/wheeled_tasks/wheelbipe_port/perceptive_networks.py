@@ -683,17 +683,15 @@ def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: s
                         and torch.isfinite(advantages_batch).all() and torch.isfinite(returns_batch).all()):
                     continue
 
-                if masks_batch is not None and actions_batch.ndim == 3:
-                    unpad = self.policy._unpad
-                    actions_batch = unpad(actions_batch, masks_batch)
-                    target_values_batch = unpad(target_values_batch, masks_batch)
-                    advantages_batch = unpad(advantages_batch, masks_batch)
-                    returns_batch = unpad(returns_batch, masks_batch)
-                    old_actions_log_prob_batch = unpad(old_actions_log_prob_batch, masks_batch)
-                    old_mu_batch = unpad(old_mu_batch, masks_batch)
-                    old_sigma_batch = unpad(old_sigma_batch, masks_batch)
-
                 self.policy.act(obs_t, masks=masks_batch, hidden_states=hid_states_batch[0])
+                # RSL pads observations only. Targets are already [time, env, feature].
+                # The depth actor emits flattened, env-major rows. V101 keeps time-major rows.
+                if actions_batch.ndim == 3 and self.policy.action_mean.ndim == 2:
+                    (actions_batch, target_values_batch, advantages_batch, returns_batch,
+                     old_actions_log_prob_batch, old_mu_batch, old_sigma_batch) = (
+                        item.transpose(0, 1).flatten(0, 1) for item in (
+                            actions_batch, target_values_batch, advantages_batch, returns_batch,
+                            old_actions_log_prob_batch, old_mu_batch, old_sigma_batch))
                 actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
                 value_batch = self.policy.evaluate(
                     critic_obs_t, masks=masks_batch, hidden_states=hid_states_batch[1]
@@ -765,7 +763,9 @@ def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: s
                 for param_group in self.optimizer.param_groups:
                     param_group["lr"] = self.learning_rate
 
-            denom = max(valid_updates, 1)
+            if not valid_updates:
+                raise FloatingPointError("No finite PPO minibatch")
+            denom = valid_updates
             self.last_aux_metrics = {k: v / denom for k, v in aux_accum.items()}
             self.last_aux_metrics["Aux/entropy_coef"] = self.entropy_coef
             self.storage.clear()

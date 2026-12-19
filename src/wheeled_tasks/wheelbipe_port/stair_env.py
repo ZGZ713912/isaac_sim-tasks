@@ -107,6 +107,7 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         render_mode: str | None = None,
     ):
         self.v102_spec = spec
+        self.memory_mode = "memory" in spec
         self.depth_cfg = depth_cfg
         self.layout = layout
         self.active_kinds = active_kinds
@@ -192,6 +193,7 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.patch_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.sim_time_s = z.clone()
         self.speed = z.clone()
+        self.course_yaw = z.clone()
         self.yaw_cmd = z.clone()
         self.target_height = torch.full_like(z, float(spec["standing_height_m"]))
         self.jump_permit = b_false.clone()
@@ -283,6 +285,10 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.ctrl_slots.zero_()
         self.ctrl_slots[:, 0] = (~self.jump_permit).float()
         self.ctrl_slots[:, 1] = self.jump_permit.float()
+        if self.memory_mode:
+            # Ordinary terrain commands must not label terrain or request jumping.
+            self.ctrl_slots[:, 0] = (~self.flat_jump_active).float()
+            self.ctrl_slots[:, 1] = self.flat_jump_active.float()
         self.ctrl_slots[:, 2] = self.flat_jump_active.float()
         self.ctrl_slots[:, 3] = self.flat_jump_apex
 
@@ -322,6 +328,13 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.speed[ids] = speed
 
         yaw_cmd = ((2.0 * r[:, 1] - 1.0) * 0.6) * (kinds == FLAT).float()
+        if self.memory_mode:
+            flat = kinds == FLAT
+            spin = flat & (r[:, 3] < .18)
+            reverse = flat & (r[:, 3] > .65)
+            self.speed[ids] = torch.where(spin, 0., torch.where(reverse, -speed, speed))
+            # Retain a modest bidirectional rotation task during early balancing.
+            yaw_cmd = torch.where(spin, torch.sign(r[:, 1]-.5)*(1.25+1.89*r[:, 4]), yaw_cmd)
         self.yaw_cmd[ids] = yaw_cmd
 
         base_h = float(self.v102_spec["standing_height_m"])
@@ -332,6 +345,8 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             0.25 + 0.12 * r[:, 2],
             torch.where(is_stairs, torch.full_like(speed, stair_h), torch.full_like(speed, base_h)),
         )
+        if self.memory_mode:
+            h_cmd = .27 + .09*r[:, 2]
         self.target_height[ids] = h_cmd
 
         rise = self.bank.rises[pids]
@@ -359,6 +374,10 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         yaw_deg = float(self.v102_spec["course"]["spawn_yaw_deg"])
         oblique = is_stairs | (kinds == STEP_UP)
         spawn_yaw = (2.0 * r[:, 1] - 1.0) * math.radians(yaw_deg) * oblique.float()
+        if self.memory_mode:
+            ramp = (kinds == SLOPE_UP) | (kinds == SLOPE_DOWN)
+            self.course_yaw[ids] = (2*r[:, 1]-1)*math.radians(self.v102_spec["memory"]["max_oblique_deg"])*ramp
+            spawn_yaw += self.course_yaw[ids]
         root[:, 3:7] = quat_from_euler_xyz(torch.zeros_like(spawn_yaw), torch.zeros_like(spawn_yaw), spawn_yaw)
         raised = (kinds == SLOPE_DOWN) | (kinds == STEP_DOWN) | (kinds == STAIRS_DOWN)
         root[:, 2] += torch.where(raised, rise, torch.zeros_like(rise)) - self.collision_support.minimum_z(joints, root[:, 3:7]) + 0.002
@@ -546,6 +565,9 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             step & self.jump_permit & self.landing.clears_edge
             & self.landing.safe_touchdown & self.landing.stable_inside
         )
+        if self.memory_mode:
+            rolled_ok = step & on_upper_deck & (self.wheel_force > 4.).all(-1) & upright
+            jumped_ok = torch.zeros_like(rolled_ok)
         self.succeeded |= (jumped_ok | rolled_ok) & ~self.collision
 
         must_stop = step & ~self.jump_permit & (rise > float(self.v102_spec["rollable_step_limit_m"]))
@@ -654,6 +676,9 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         x, y = local_xy.unbind(-1)
         boundary = (y.abs() > float(self.v102_spec["terrain_width_m"]) / 2.0 - 0.12) | (x < self.spawn_x - 1.2)
         kinds = self.curriculum.kind
+        if self.memory_mode:
+            reverse = (kinds == FLAT) & (self.speed < 0)
+            boundary = torch.where(reverse, (y.abs() > 4.3) | (x > self.spawn_x+1.2), boundary)
         is_stairs = (kinds == STAIRS_UP) | (kinds == STAIRS_DOWN)
         stair_end = self.bank.finish_x[self.patch_ids] + float(self.v102_spec["stairs"]["landing_m"]) - 0.25
         finished = torch.where(
@@ -661,6 +686,8 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             x >= -4.0,
             torch.where(is_stairs, x >= stair_end, x >= 3.2),
         )
+        if self.memory_mode:
+            finished |= (kinds == FLAT) & (x <= -11.)
         done_success = ((kinds == STEP_UP) | (kinds == FLAT_JUMP) | is_stairs) & self.succeeded
         return terminated | boundary | self.exploded, timed_out | finished | done_success
 
@@ -705,7 +732,7 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         signals = StairStepSignals(
             is_flat=is_flat,
             is_flat_jump=is_fjump,
-            is_stairs_up=is_stairs_up,
+            is_stairs_up=is_stairs_up | (is_step_up & self.memory_mode),
             is_stairs_down=is_stairs_down,
             is_step_up=is_step_up,
             is_step_down=is_step_down,
@@ -713,9 +740,9 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             jump_permit=self.jump_permit,
             must_stop=must_stop,
             base_vel_b=data.root_lin_vel_b,
-            base_vel_w=data.root_lin_vel_w,
+            base_vel_w=data.root_lin_vel_b if self.memory_mode else data.root_lin_vel_w,
             base_ang_vel_b=data.root_ang_vel_b,
-            heading_w=data.heading_w,
+            heading_w=data.heading_w - self.course_yaw,
             projected_gravity_b=data.projected_gravity_b,
             target_speed=self.speed,
             yaw_cmd=self.yaw_cmd,
@@ -773,10 +800,10 @@ class StairPerceptiveEnv(WheelbipePortEnv):
                 kinds_e = self.curriculum.kind[ended]
                 is_flat = kinds_e == FLAT
                 if is_flat.any():
-                    stat = self.speed[ended] < 0.05
-                    target_travel = (self.speed[ended] * self.episode_length_buf[ended] * self.step_dt).clamp(max=2.0)
+                    stat = self.speed[ended].abs() < 0.05
+                    target_travel = (self.speed[ended].abs() * self.episode_length_buf[ended] * self.step_dt).clamp(max=2.0)
                     flat_ok = (~self.airborne[ended]) & torch.where(
-                        stat, self.travel[ended].abs() < 0.15, self.travel[ended] >= 0.6 * target_travel,
+                        stat, self.travel[ended].abs() < 0.15, self.travel[ended]*self.speed[ended].sign() >= 0.6 * target_travel,
                     )
                     ep_success = torch.where(is_flat, flat_ok, ep_success)
 

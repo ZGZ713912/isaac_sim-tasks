@@ -48,6 +48,31 @@ def run(args, spec):
     from wheeled_tasks.wheelbipe_port.training_profile import apply_simulation_clock, configure_profile, solver_settings
 
     depth_cfg = _build_depth_config(args)
+    arch = "depth_stair_cnn_gru"
+    if args.memory_geometry:
+        from dataclasses import replace
+        from wheeled_tasks.wheelbipe_port.model import BUNDLE, digest
+        from wheeled_tasks.wheelbipe_port.terrain_memory import MemoryActor, MemoryLayout
+        from wheeled_tasks.wheelbipe_port.terrain_memory_env import MemoryEnv
+        if args.cam_size or args.cam_pitch is not None or args.cam_position is not None:
+            raise ValueError("Geometry mask requires nominal 64x48 calibration")
+        memory = json.loads((ROOT / "contracts/wheelbipe_terrain_memory.json").read_text())
+        geom = json.loads((args.memory_geometry / "geometry.json").read_text())
+        usd = args.memory_geometry.resolve() / "robot.usda"
+        if digest(usd) != geom["usd_sha256"] or digest(BUNDLE / "robot.usda") != geom["v31_sha256"]:
+            raise ValueError("Unexpected collision asset or plant")
+        if len(geom["bodies"]) != 19 or geom["hulls"] <= 78 or memory["profile"] != spec["plant_profile"]:
+            raise ValueError("Expected detailed V3.2 geometry and V31 mechanics")
+        spec.update(memory=memory, geometry=geom, terrain_width_m=memory["width_m"])
+        spec["course"]["no_permit_step_fraction"] = 0.
+        for kind in ("step_up", "step_down"):
+            spec["terrain"][kind] = memory["step_m"]
+        spec["stairs"]["step_height_m"] = memory["step_m"]
+        depth_cfg = replace(depth_cfg, near_m=memory["depth_range_m"][0], far_m=memory["depth_range_m"][1],
+                            horizontal_fov_deg=memory["horizontal_fov_deg"], vertical_fov_deg=memory["vertical_fov_deg"])
+        args.proprio_frames = memory["policy_frames"]
+        DepthStairObsLayout, StairDepthActorCritic, StairPerceptiveEnv = MemoryLayout, MemoryActor, MemoryEnv
+        arch = "wheel_track_memory_v1"
     dp = spec["depth_profile"]
     layout = DepthStairObsLayout(
         proprio_frame_dim=int(spec["proprio_frame_dim"]),
@@ -70,6 +95,8 @@ def run(args, spec):
         )
     cfg.episode_length_s = float(spec["course"]["episode_seconds"])
     configure_profile(cfg, spec["plant_profile"])
+    if args.memory_geometry:
+        cfg.robot_cfg.spawn.usd_path = str(usd)
     solver = solver_settings(cfg.port_mixed_spec)
     cfg.robot_cfg.spawn.articulation_props.solver_position_iteration_count = solver["position_iterations"]
     cfg.robot_cfg.spawn.articulation_props.solver_velocity_iteration_count = solver["velocity_iterations"]
@@ -110,11 +137,14 @@ def run(args, spec):
             course_sha256=hashlib.sha256(CONTRACT.read_bytes()).hexdigest(),
             depth_sha256=depth_cfg.sha256,
             plant_profile=spec["plant_profile"],
-            arch="depth_stair_cnn_gru",
+            arch=arch,
             actor_dim=layout.actor_dim,
             critic_dim=layout.critic_dim,
             allow_leg_support=bool(args.allow_leg_support),
         )
+        if args.memory_geometry:
+            hashes["geometry_sha256"] = geom["usd_sha256"]
+            hashes["effective_sha256"] = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
         receipt = dict(
             contract=hashes, mode=args.mode, ppo_updates=0, observation_shapes=expected,
             arguments=vars(args), depth_camera=vars(depth_cfg), active_kinds=list(active_kinds),
@@ -212,14 +242,16 @@ def run(args, spec):
             runner.logger_type = agent["logger"]
             (args.output / "agent.json").write_text(json.dumps(agent, indent=2) + "\n")
             save(str(args.output / "model_initial.pt"))
-            learn(runner, num_learning_iterations=args.iterations, name="V102-depth-v31")
+            learn(runner, num_learning_iterations=args.iterations, name="V102-memory" if args.memory_geometry else "V102-depth-v31")
             receipt["ppo_updates"] = runner.current_learning_iteration + 1
         else:
             policy.eval()
             if args.checkpoint:
                 weights = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
                 info = weights.get("infos", {})
-                if info.get("arch") != "depth_stair_cnn_gru" or info.get("actor_dim") != layout.actor_dim:
+                if args.memory_geometry and info.get("effective_sha256") != hashes["effective_sha256"]:
+                    raise ValueError("Memory checkpoint mismatch")
+                if info.get("arch") != arch or info.get("actor_dim") != layout.actor_dim:
                     raise ValueError("Checkpoint architecture/layout does not match depth_stair_cnn_gru")
                 policy.load_state_dict(weights["model_state_dict"])
             writer = SummaryWriter(str(args.output))
@@ -263,6 +295,7 @@ def main():
 
     spec = json.loads(CONTRACT.read_text())
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--memory-geometry", type=Path, help="Enable the V3.2 wheel-track memory pilot with a generated asset directory")
     p.add_argument("--mode", choices=("preflight", "train", "evaluate"), required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--num-envs", type=int, required=True)
