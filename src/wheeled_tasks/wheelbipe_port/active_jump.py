@@ -24,6 +24,7 @@ def validate_course(jump):
                 or not rise < row["rise_m"] <= row["clear_m"] <= 1.
                 or row["clear_m"] <= clearance
                 or not 0. < row["push_fraction"] <= 1.
+                or not 0. < row.get("exploration_fraction", 1.) <= 1.
                 or not 0. <= row["intent_cost_per_s"] <= 10.):
             raise ValueError("Invalid active jump stage")
         rise, clearance = row["rise_m"], row["clear_m"]
@@ -72,6 +73,7 @@ class ActiveJump:
         self.rise_target = torch.empty_like(z)
         self.clear_target = torch.empty_like(z)
         self.push_fraction = torch.empty_like(z)
+        self.exploration_fraction = torch.empty_like(z)
         self.intent_cost = torch.empty_like(z)
         self.reset(torch.arange(len(z), device=z.device))
 
@@ -81,6 +83,8 @@ class ActiveJump:
         self.clear_target[ids] = stage["clear_m"]
         self.target[ids] = stage["target_m"]
         self.push_fraction[ids] = stage["push_fraction"]
+        self.exploration_fraction[ids] = stage.get(
+            "exploration_fraction", self.cfg["launch"]["exploration_fraction"])
         self.intent_cost[ids] = stage["intent_cost_per_s"]
 
     def observe(self, observer, age, air, support, legs, delta, speed_error, upright,
@@ -232,7 +236,7 @@ class ActiveJump:
         for name in ("jump_push_velocity", "jump_release_energy", "jump_push_tracking"):
             if name in terms:
                 terms[name] = torch.where(self.lane, terms[name] * self.push_fraction, terms[name])
-        floor = self.cfg["launch"]["exploration_fraction"]
+        floor = self.exploration_fraction
         quality = floor + (1.-floor)*v["launch_quality"]
         terms["jump_release_energy"] = torch.where(self.lane, terms["jump_release_energy"] * quality,
                                                    terms["jump_release_energy"])
