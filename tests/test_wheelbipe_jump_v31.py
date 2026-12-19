@@ -1,4 +1,6 @@
 """Regression checks for pre-flight acquisition and independent physical counters."""
+import math
+
 import pytest
 import torch
 
@@ -15,7 +17,8 @@ def test_v31_inherits_plant_spin_and_checks():
     configure_profile(cfg, REAL2SIM_V31_PROFILE, course_updates=25000)
     assert cfg.observation_space == 175
     old, new = (specification(name) for name in (REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE))
-    for key in ("real2sim", "spin_curriculum", "control", "phases", "tasks"):
+    assert new["spin_curriculum"] == dict(old["spin_curriculum"], start_rad_s=math.pi)
+    for key in ("real2sim", "control", "phases", "tasks"):
         assert old[key] == new[key]
     for key in ("launch", "v30_guards"):
         assert old["jump"]["active_sequence"][key] == new["jump"]["active_sequence"][key]
@@ -50,3 +53,28 @@ def test_physical_air_is_logged_even_when_support_rejected(ticks, accepted):
     for key in ("air_candidate", "sustained_air", "flown"):
         expected = 0 if key == "flown" and not accepted else lane.sum()
         assert logs[f"JumpSequence/jump/{key}_episodes_total"] == expected
+
+
+@pytest.mark.parametrize("budget", [25000, 12500])
+@pytest.mark.parametrize("draw,fraction", [(0., .4), (1., 1.)])
+def test_linear_spin_command_bounds_across_motion_phases(budget, draw, fraction):
+    from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule
+    from wheeled_tasks.wheelbipe_port.training_profile import phase_for_update
+
+    spec = specification(REAL2SIM_V31_PROFILE, budget)
+    s = TaskSchedule(100, "cpu", 107, spec)
+    start, end = spec["spin_curriculum"]["ramp"]
+    assert (start, end) == (7000 * budget // 25000, 19000 * budget // 25000)
+    s.random = lambda n: torch.full((n,), draw)
+    for u in [0, start-1, start, end, end+1, *(
+            phase["start_update"] + delta for phase in spec["phases"]
+            if start < phase["start_update"] < end for delta in (-1, 0, 1))]:
+        phase = dict(phase_for_update(u, spec), completed_update=u)
+        s.reset(torch.arange(100), u)
+        s.next_sample.zero_()
+        cmd, _ = s.update_commands(torch.zeros(100), phase)
+        actual = cmd[s.mask("spin"), 2] * (30 / math.pi)
+        limit = (phase["yaw_max_rad_s"] * 30 / math.pi if u < start
+                 else min(150., 30. + 120. * (u-start) / (end-start)))
+        assert actual.min() < 0 < actual.max()
+        torch.testing.assert_close(actual.abs(), torch.full_like(actual, fraction * limit))
