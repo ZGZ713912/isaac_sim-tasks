@@ -1,15 +1,53 @@
 {
   "schema": "wheelbipe-coupled-real2sim-v30",
   "base_profile": "foundation-jump-v29",
-  "jump_pitch_transfer": {
-    "extension_rate_rad_s": [4.0, 5.5],
-    "full_load_bw": 0.5,
-    "peak_fraction": 0.16,
-    "rear_fraction": 0.75,
-    "start_s": 0.095,
-    "end_s": 0.50
+  "real2sim": "contracts/wheelbipe_real2sim_v30.json",
+  "imu_alignment_overrides": {
+    "fixed_degrees": [0.8, 1.5, 0.26666666666666666],
+    "basis": "Widen pitch mounting/residual DR from v2 reference +/-0.8 deg to +/-1.5 deg to cover measured rear-slope residual (+0.43 +/- 0.05 deg) and post-zero-correction pitch residual."
+  },
+  "level_overrides": {
+    "roll_deadband_deg": 1.0
+  },
+  "spin_curriculum": {
+    "ramp": [7000, 19000],
+    "max_rad_s": 15.707963267948966,
+    "min_fraction": 0.4,
+    "ang_vel_z_square_clamp": 16.0
+  },
+  "reward_overrides": {
+    "track_ang_vel_z": 2.0,
+    "track_ang_vel_z_square": -2.0
+  },
+  "parameter_overrides": {
+    "ang_vel_err_constraint": 2.0
+  },
+  "stability_rewards_overrides": {
+    "spin_wide_sigma_rad_s": 2.0,
+    "reward_weights": {
+      "spin_wide_tracking": 2.0
+    }
+  },
+  "jump_overrides": {
+    "active_sequence": {
+      "v30_guards": {
+        "min_push_duration_s": 0.025,
+        "min_side_load_bw": 0.12,
+        "min_side_impulse_ns": 1.0,
+        "max_push_start_s": 0.45,
+        "defer_buffer_bonus": true,
+        "separate_curriculum_success": true,
+        "push_horizontal_tracking_scale": 0.25
+      }
+    }
   },
   "changes": [
-    "Stress-test signed hip/knee load sharing during supported jump preparation and extension. This is a transfer hypothesis, not an identified motor map."
+    "Remove artificial jump_pitch_transfer hip/knee gain flip (4-5.5 rad/s, +/-16%, 75/25 split, 95-500 ms window) from formal V30 training after 41-jump / 7,220-sample real-vehicle fit yielded c=-0.19% (RMSE 2.241->3.224 Nm when forced to +12%); retain pitch_transfer.py for independent extreme-condition stress tests only.",
+    "Add empirically identified symmetric DM8009 high-speed motoring torque-speed envelope (post-lag, T_cap=clamp(40.2-1.63*|w|, 0, 40.0) Nm nominal with DR T0 [38.5,43.0] Nm, slope [1.30,2.10] Nm/(rad/s), regen keeps +/-40 Nm) fitted on 41 healthy 2026-12-18/19 real jump records (LOFO CV 2.509->2.109 Nm; |w|>=8 rad/s RMSE 8.333->3.494 Nm).",
+    "Fix V30 jump reward/detection loopholes via opt-in active_sequence.v30_guards: contiguous >=25 ms bilateral push duration (>=0.12 BW/side and >=1.0 N*s/side impulse), max_push_start_s=0.45 s against delayed push evasion, deferred buffer_bonus payment until rebound window closes, explicit basic_success_fraction vs curriculum_success_fraction separation, and push/flight horizontal tracking attenuation (0.25).",
+    "Link base_link longitudinal CoM offset to the zero-corrected static standing fit (-0.3 cm instead of V29 raw-encoder -2.0 cm) in wheelbipe_real2sim_v30.json.",
+    "Widen IMU pitch fixed residual DR to +/-1.5 deg via imu_alignment_overrides while leaving wheel_leg_randomization_study_v2.json unchanged for historical V29 reproducibility.",
+    "Add symmetric independent L/R gas-spring DR (force_scale_delta_range [-0.10, +0.10], force_offset_range_n [-25, +25] N) and tighten level_roll deadband from 1.5 to 1.0 deg while keeping static_asym_loss, lr_parity_loss, and leg_diff_action_rate untouched.",
+    "Use wheel_response_v30.json (v2.1.0 airborne P=0.5 closed-loop +/-65 rad/s plateaus as experimental zero_torque_speed_rad_s prior; loaded ground torque-speed remains unidentified), raise V30 spin_curriculum max_rad_s from 105 rpm to 150 rpm (15.7080 rad/s) over ramp [7000, 19000] (10 rpm/1k updates), and eliminate ~20 rpm steady-state spin undershoot by lifting ang_vel_err_constraint (0.8->2.0 rad/s) and ang_vel_z_square_clamp (4.0->16.0), tightening spin_wide_sigma_rad_s (3.5->2.0 rad/s), and raising track_ang_vel_z (1.0->2.0), track_ang_vel_z_square (-1.0->-2.0), and spin_wide_tracking (1.2->2.0)."
   ]
 }

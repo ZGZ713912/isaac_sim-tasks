@@ -249,7 +249,9 @@ class WheelbipePortEnv(WheelbipeV14Env):
         else:
             self.pd_encoder_bias = uniform((self.num_envs,4),ref["encoder_bias_rad"],"encoder_bias")
         self.gyro_bias = uniform((self.num_envs,3),ref["gyro_bias_rad_s"],"observation_noise")
-        angles = uniform((self.num_envs,3),torch.tensor(ref["imu_fixed_degrees"],device=self.device)*torch.pi/180.,"imu_alignment")
+        imu_override = (getattr(self.cfg, "port_mixed_spec", None) or {}).get("imu_alignment_overrides")
+        imu_fixed_deg = list(imu_override["fixed_degrees"]) if imu_override else list(ref["imu_fixed_degrees"])
+        angles = uniform((self.num_envs,3),torch.tensor(imu_fixed_deg,device=self.device)*torch.pi/180.,"imu_alignment")
         self.imu_mount_quat = quat_from_euler_xyz(*angles.unbind(-1))
         self.sensor_amplitude = amplitude("observation_noise")
         timing_enabled = lane*int(bool(profile["timing"]) and strength>0.)
@@ -291,6 +293,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
             contract_sha256=digest(ROOT/"contracts/wheel_leg_randomization_study_v2.json"),
             groups=profile,nominal_fraction=cfg["nominal_fraction"],leg_pd_scale=1.,spring_scale=1.,
             independent_inertia_fraction=ref["independent_inertia_fraction"],imu_wobble=False,
+            imu_fixed_degrees=imu_fixed_deg,
             policy_age_unit="one 20ms policy frame",wheel_aggregate_delay_ms=self.wheel_delay_ms)
         if "wheel_response" in calibration:
             self.domain_receipt["wheel_response"] = self._wheel_response_readback(wheel_ids, added)
@@ -336,6 +339,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
     def _initialize_real2sim(self, amplitude, profile):
         """Measured leg plant (contract-pinned); absent means the historical plant."""
         self.leg_timing = None
+        self.leg_high_speed_envelope = None
         self.policy_action_delay = None
         self.wheel_ground_dynamics = None
         self.ekf_imu = None
@@ -364,6 +368,9 @@ class WheelbipePortEnv(WheelbipeV14Env):
             raise ValueError("Controller gas table differs from the deployed RMCS table")
         timing = amplitude*float(bool(profile["timing"]))
         self.leg_timing = real2sim.LegFeedbackTiming(spec,self.num_envs,self.device,self.feedback_dt,timing)
+        if (env_cfg := spec.get("leg_high_speed_envelope")) is not None and env_cfg.get("enabled", True):
+            self.leg_high_speed_envelope = real2sim.LegHighSpeedEnvelope(
+                spec, self.num_envs, self.device, amplitude)
         if spec["leg_feedback"]["real_parameters"].get("policy_action_delay_ms") is not None:
             self.policy_action_delay = real2sim.PolicyActionDelay(
                 spec, self.num_envs, self.device, self.feedback_dt, timing)
@@ -384,8 +391,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
             if spec["schema"] in real2sim.JOINT_FIT_SCHEMAS:
                 self.joint_fit_force = real2sim.JointFitSpringForce(spec["coupled_leg_model"], self.device)
             gas_cfg = spec["gas_spring_plant"]
-            self.plant_spring_force_scale = torch.tensor(gas_cfg["force_scale"], device=self.device, dtype=torch.float32).unsqueeze(0)
-            self.plant_spring_force_offset = torch.tensor(gas_cfg["force_offset_n"], device=self.device, dtype=torch.float32).unsqueeze(0)
+            self.plant_spring_force_scale, self.plant_spring_force_offset = real2sim.sample_spring_force_params(
+                spec, self.num_envs, amplitude, self.device)
             self.leg_armature = real2sim.sample_armature(spec,self.num_envs,amplitude,self.device,default_base=base)
             self.robot.write_joint_armature_to_sim(self.leg_armature,joint_ids=leg_ids)
             stat, dyn, visc = real2sim.sample_native_leg_friction(spec,self.num_envs,amplitude,self.device)
@@ -412,6 +419,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 contract_sha256=spec["contract_file_sha256"],
                 coupled_leg_plant=spec["coupled_leg_plant"],
                 timing=self.leg_timing.summary(),
+                leg_high_speed_envelope=(self.leg_high_speed_envelope.summary() if self.leg_high_speed_envelope is not None else None),
                 policy_action_delay=(self.policy_action_delay.summary() if self.policy_action_delay is not None else None),
                 wheel_ground_dynamics=(self.wheel_ground_dynamics.summary() if self.wheel_ground_dynamics is not None else None),
                 imu_ekf_randomization=(self.ekf_imu.summary() if self.ekf_imu is not None else None),
@@ -427,6 +435,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 leg_armature_kg_m2={name:stats(self.leg_armature[:,i]) for i,name in enumerate(("left_hip","left_knee","right_hip","right_knee"))},
                 spring_force_scale=list(gas_cfg["force_scale"]),
                 spring_force_offset_n=list(gas_cfg["force_offset_n"]),
+                spring_force_scale_sampled={name:stats(self.plant_spring_force_scale[:,i]) for i,name in enumerate(("left","right"))},
+                spring_force_offset_sampled_n={name:stats(self.plant_spring_force_offset[:,i]) for i,name in enumerate(("left","right"))},
                 spring_slider_friction_n={name:stats(sl_fric[:,i]) for i,name in enumerate(("left","right"))},
                 spring_slider_damping_n_s_per_m={name:stats(sl_damp[:,i]) for i,name in enumerate(("left","right"))},
                 spring_slider_damping_implementation=gas_cfg["damping_implementation"],
@@ -620,6 +630,9 @@ class WheelbipePortEnv(WheelbipeV14Env):
         motor[~enabled] = 0.
         if self.leg_timing is not None:
             motor[:,(0,1,3,4)] = self.leg_timing.actuate(motor[:,(0,1,3,4)])
+            motor[~enabled] = 0.
+        if getattr(self, "leg_high_speed_envelope", None) is not None:
+            motor[:,(0,1,3,4)] = self.leg_high_speed_envelope.apply(motor[:,(0,1,3,4)], dq[:,(0,1,3,4)])
             motor[~enabled] = 0.
         self.motor_effort.copy_(motor)
 

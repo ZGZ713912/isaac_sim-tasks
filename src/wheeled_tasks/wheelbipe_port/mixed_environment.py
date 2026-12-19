@@ -771,6 +771,17 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if sequence is not None and "joint_torque" in terms:
             terms["joint_torque"] = terms["joint_torque"]*torch.where(sequence.push,
                 sequence.spec["push_torque_cost_fraction"], 1.)
+        if (sequence is not None and sequence.course is not None
+                and sequence.course.guards is not None):
+            h_scale = float(sequence.course.guards["push_horizontal_tracking_scale"])
+            in_push_or_flight = (
+                sequence.course.lane
+                & (sequence.push | (ref["push"] & ~self.jump_observer.landed)
+                   | (self.jump_observer.flown & ~self.jump_observer.landed))
+            )
+            for name in ("track_lin_vel_xy", "track_lin_vel_xy_square"):
+                if name in terms:
+                    terms[name] = terms[name] * torch.where(in_push_or_flight, h_scale, 1.)
         relative = self.robot.data.body_pos_w[:, self._wheel_link_idx]-self.robot.data.root_pos_w[:, None, :]
         inverse = self.robot.data.root_quat_w.clone()
         wheel_body = quat_apply_inverse(inverse[:, None, :].expand(-1, 2, -1), relative)
