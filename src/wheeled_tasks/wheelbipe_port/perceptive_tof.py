@@ -438,11 +438,21 @@ class AnalyticProfileRaycaster:
 
     def cast_rays(self, patch_ids: torch.Tensor, base_pos: torch.Tensor,
                   base_quat_wxyz: torch.Tensor, rays_body: torch.Tensor,
-                  lens_body: torch.Tensor, near_m: float, far_m: float) -> torch.Tensor:
+                  lens_body: torch.Tensor, near_m: float, far_m: float,
+                  chunk_size: int = 1024) -> torch.Tensor:
         """Cast rays `[R, 3]` (or `[B, R, 3]`) from base pose against each env's patch profile.
 
         Returns exact hit distances `[B, R]`, with +inf for misses or out-of-range hits.
+        Chunks along R when R > chunk_size to bound peak GPU memory for dense depth images.
         """
+        r_total = rays_body.shape[1] if rays_body.ndim == 3 else rays_body.shape[0]
+        if r_total > chunk_size > 0:
+            chunks = []
+            for start in range(0, r_total, chunk_size):
+                end = min(start + chunk_size, r_total)
+                r_slice = rays_body[:, start:end] if rays_body.ndim == 3 else rays_body[start:end]
+                chunks.append(self.cast_rays(patch_ids, base_pos, base_quat_wxyz, r_slice, lens_body, near_m, far_m, chunk_size=0))
+            return torch.cat(chunks, dim=1)
         b = len(patch_ids)
         if rays_body.ndim == 2:
             rays = rays_body.unsqueeze(0).expand(b, -1, -1)

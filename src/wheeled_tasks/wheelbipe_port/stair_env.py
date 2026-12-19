@@ -1,11 +1,12 @@
-"""V102 multi-step stair-climbing perceptive locomotion environment.
+"""V102 multi-step stair-climbing depth-camera perceptive environment (V31 identified plant).
 
-Built on the V101 8x8 ToF + IMU + egocentric elevation-map pipeline, adding:
-- Multi-step `stairs_up` / `stairs_down` (3..22 cm, 2..8 steps, oblique spawn +-20 deg)
-- Yaw-anchored elevation map with under-wheel blind-zone retention & uncertainty logging
-- Clean open-source-derived stair reward suite (`StairRewardComputer`)
-- Toggleable `--allow-leg-support` (exempting leg links with impact cap vs strict wheel-only)
-- Per-step scuffing, swing-clearance, attitude, double-flight, and `--flatten-map` ablation metrics
+Uses a 640x480 @ 30 Hz depth camera (downsampled to 64x48 portrait for StairDepthCNN)
+mounted at the M_link2 pose from conversation f69c929b (20 deg downward).
+Fixes V102-v1 findings:
+- Anti-farming motion gate on attitude & base_height when forward speed command > 0.05
+- Soft-scuff curriculum ramping riser_contact / wheel_stumble from 0.25 -> 1.0
+- Landing completion on stairs_down / stairs_up / step_down without requiring standstill dwell
+- Flat micro-bounce tolerance (>= 25 ms & vz > 0.15 m/s before flagging airborne)
 """
 from __future__ import annotations
 
@@ -18,18 +19,16 @@ from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_from_euler_
 import numpy as np
 import torch
 
-from .auto_jump import support_geometry
-from .auto_jump_landing import LANDING, LandingMonitor
-from .elevation_map import EgocentricElevationMap
+from .auto_jump_landing import LandingMonitor
+from .depth_stair_net import DepthStairObsLayout
 from .environment import WheelbipePortEnv
 from .motion import PolicyHistory
 from .perceptive_curriculum import (
     FLAT, FLAT_JUMP, SLOPE_DOWN, SLOPE_UP, STEP_DOWN, STEP_UP,
     NumericalSafetyGuard, patch_mesh,
 )
-from .perceptive_networks import PerceptiveObsLayout
-from .perceptive_tof import (
-    AsyncToFTransport, PerceptiveToFConfig, measure_noisy_ranges, register_tof_frame, register_tof_origin,
+from .perceptive_depth import (
+    AsyncDepthTransport, PerceptiveDepthConfig, measure_noisy_depth,
 )
 from .stair_rewards import (
     StairRewardComputer, StairRewardConfig, StairStepSignals,
@@ -38,7 +37,6 @@ from .stair_rewards import (
 from .stair_terrain import (
     STAIRS_DOWN, STAIRS_UP, V102_TERRAIN_KINDS, StairTerrainBank,
 )
-from .tof_array import rolling_twist, rotate_planar
 
 
 V102_CONTRACT_FILE = Path(__file__).resolve().parents[3] / "contracts/wheelbipe_stair_v102.json"
@@ -89,36 +87,34 @@ class StairGameCurriculum:
 
 
 class StairPerceptiveEnv(WheelbipePortEnv):
-    """V102 end-to-end perceptive wheel-legged environment with multi-step stairs."""
+    """V102 depth-camera stair environment running on the V31 identified/delayed robot model."""
 
     def __init__(
         self,
         cfg,
         spec: dict,
-        tof_cfg: PerceptiveToFConfig,
-        layout: PerceptiveObsLayout,
+        depth_cfg: PerceptiveDepthConfig,
+        layout: DepthStairObsLayout,
         active_kinds: tuple[str, ...],
         *,
         allow_leg_support: bool = False,
         max_double_flight_s: float | None = None,
         fixed_level: int | None = None,
         blind: bool = False,
-        flatten_map: bool = False,
-        map_dropout_prob: float = 0.0,
-        map_shift_cells: int = 0,
+        flatten_depth: bool = False,
+        use_soft_scuff_curriculum: bool = True,
         record_episodes: bool = False,
         render_mode: str | None = None,
     ):
         self.v102_spec = spec
-        self.tof_cfg = tof_cfg
+        self.depth_cfg = depth_cfg
         self.layout = layout
         self.active_kinds = active_kinds
         self.allow_leg_support = bool(allow_leg_support)
         self.fixed_level = fixed_level
         self.blind = bool(blind)
-        self.flatten_map = bool(flatten_map)
-        self.map_dropout_prob = map_dropout_prob
-        self.map_shift_cells = map_shift_cells
+        self.flatten_depth = bool(flatten_depth)
+        self.use_soft_scuff_curriculum = bool(use_soft_scuff_curriculum)
         self.episodes = [] if record_episodes else None
         self._v102_ready = False
         self.bank = None
@@ -134,34 +130,33 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             spec, allow_leg_support=self.allow_leg_support, max_double_flight_s=max_double_flight_s,
         )
         self.reward_computer = StairRewardComputer(self.reward_cfg)
-        self.map_cfg = layout.map_cfg
-        self.elevation_map = EgocentricElevationMap(self.num_envs, self.device, self.map_cfg)
         self.proprio_history = PolicyHistory(
             self.num_envs, layout.proprio_frames, layout.proprio_frame_dim, self.device,
         )
-        self.transport = AsyncToFTransport(self.num_envs, self.device, tof_cfg, seed=cfg.seed)
+        self.transport = AsyncDepthTransport(self.num_envs, self.device, depth_cfg, seed=cfg.seed)
         self.generator = torch.Generator(device=self.device).manual_seed(cfg.seed + 8817)
 
-        # Per-env ToF extrinsic perturbations (pitch + translation).
-        if tof_cfg.pitch_error_deg > 0.0:
-            offsets = (torch.rand(self.num_envs, device=self.device, generator=self.generator) * 2.0 - 1.0) * tof_cfg.pitch_error_deg
-            rays_list = [tof_cfg.rays(float(d)) for d in offsets.cpu().tolist()]
+        dp = spec["depth_profile"]
+        self.profile_x = torch.linspace(
+            float(dp["x_range_m"][0]), float(dp["x_range_m"][1]),
+            int(dp["points"]), device=self.device,
+        )
+        self.wheel_y_m = (float(dp["wheel_y_m"][0]), float(dp["wheel_y_m"][1]))
+        self.height_scale_m = float(dp.get("height_scale_m", 0.5))
+
+        # Per-env depth-camera extrinsic perturbations (pitch + optical center offset).
+        if depth_cfg.pitch_error_deg > 0.0:
+            offsets = (torch.rand(self.num_envs, device=self.device, generator=self.generator) * 2.0 - 1.0) * depth_cfg.pitch_error_deg
+            rays_list = [depth_cfg.rays(float(d)) for d in offsets.cpu().tolist()]
             self.rays_body = torch.from_numpy(np.stack(rays_list, axis=0)).to(self.device).reshape(self.num_envs, -1, 3)
         else:
-            self.rays_body = torch.from_numpy(tof_cfg.rays()).to(self.device).reshape(-1, 3)
-        self.rays_grid = torch.from_numpy(tof_cfg.rays()).to(self.device)
-        self.lens_body_nom = torch.tensor(tof_cfg.position_m, dtype=torch.float32, device=self.device)
-        if tof_cfg.pos_error_m > 0.0:
-            pos_err = (torch.rand((self.num_envs, 3), device=self.device, generator=self.generator) * 2.0 - 1.0) * tof_cfg.pos_error_m
+            self.rays_body = torch.from_numpy(depth_cfg.rays()).to(self.device).reshape(-1, 3)
+        self.lens_body_nom = torch.tensor(depth_cfg.position_m, dtype=torch.float32, device=self.device)
+        if depth_cfg.pos_error_m > 0.0:
+            pos_err = (torch.rand((self.num_envs, 3), device=self.device, generator=self.generator) * 2.0 - 1.0) * depth_cfg.pos_error_m
             self.lens_body_sim = self.lens_body_nom[None, :] + pos_err
         else:
             self.lens_body_sim = self.lens_body_nom
-
-        self.encoder = self.asset.encoder_geometry(self.device)
-        self.hip_axes = torch.stack((self.encoder.side0_hip_axis_b, self.encoder.side1_hip_axis_b))
-        self.wheel_axes = torch.stack((self.encoder.side0_wheel_axis_b, self.encoder.side1_wheel_axis_b))
-        self.encoder_ids = [self.motor_ids[i] for i in (0, 1, 3, 4)]
-        self.wheel_obs_ids = [4 + i for i in self.wheel_target_order]
 
         # Separate wheel, leg-support, and always-forbidden (chassis/gimbal/gas-spring) contact sensors.
         self.wheel_sensor_ids = [self._find_contact_sensor_indices(n)[0] for n in ("left_wheel_link", "right_wheel_link")]
@@ -183,11 +178,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.wheel_offset, self.wheel_axis = transforms[:, :3, 3], transforms[:, :3, 2]
         self.radius = torch.tensor([shapes[n]["radius"] for n in names], dtype=torch.float32, device=self.device)
         self.half_width = torch.tensor([shapes[n]["length"] / 2.0 for n in names], dtype=torch.float32, device=self.device)
-        axes = {joint["name"]: joint["axis"] for joint in self.asset.spec["joints"]}
-        self.wheel_sign = torch.tensor(
-            [1.0 if axes[n][2] > 0.0 else -1.0 for n in ("L_joint3", "R_joint3")],
-            dtype=torch.float32, device=self.device,
-        )
         self.landing = LandingMonitor(
             self.num_envs, self.device, self.physics_dt,
             float(spec["deck_depth_m"]), float(spec["terrain_width_m"]),
@@ -216,8 +206,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.air_ticks = z.clone()
         self.double_air_steps = z.clone()
         self.total_phys_steps = z.clone()
-        self.support_ticks = z.clone()
-        self.stair_landing_ticks = z.clone()
         self.stop_ticks = z.clone()
         self.airborne = b_false.clone()
         self.collision = b_false.clone()
@@ -240,7 +228,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.leg_support_peak_force = z.clone()
         self.prev_joint_vel = torch.zeros((self.num_envs, len(self.motor_ids)), device=self.device)
         self.joint_acc_sq = z.clone()
-        # Per-step stair scuffing, clearance, and attitude diagnostics.
         self.scuffed_steps_l = torch.zeros((self.num_envs, self.bank.max_edges), dtype=torch.bool, device=self.device)
         self.scuffed_steps_r = torch.zeros((self.num_envs, self.bank.max_edges), dtype=torch.bool, device=self.device)
         self.highest_step_both = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -251,12 +238,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.abs_pitch_peak = z.clone()
         self.abs_roll_sum = z.clone()
         self.abs_roll_peak = z.clone()
-        self.odom = torch.zeros((self.num_envs, 3), device=self.device)
-        self.prev_odom = torch.zeros((self.num_envs, 3), device=self.device)
-        self.prev_twist = torch.zeros((self.num_envs, 3), device=self.device)
-        self.last_odom_time = z.clone()
-        self.last_support_height = torch.full_like(z, float(spec["standing_height_m"]))
-        self.odom_gyro_bias = z.clone()
         self.ctrl_slots = torch.zeros((self.num_envs, 7), device=self.device)
         self._v102_ready = True
 
@@ -310,6 +291,18 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             return torch.zeros((self.num_envs, 7), device=self.device)
         return self.ctrl_slots.clone()
 
+    def _scuff_curriculum_scale(self) -> float:
+        if not self.use_soft_scuff_curriculum:
+            return 1.0
+        warm = float(self.v102_spec["course"].get("soft_scuff_warmup_updates", 1500))
+        start = float(self.v102_spec["course"].get("soft_scuff_start_scale", 0.25))
+        if warm <= 0.0:
+            return 1.0
+        steps_per_iter = float(self.v102_spec["ppo"]["steps_per_env"])
+        updates = float(self.common_step_counter) / max(steps_per_iter, 1.0)
+        frac = min(1.0, max(0.0, updates / warm))
+        return start + (1.0 - start) * frac
+
     def _custom_reset_random(self, ids):
         super()._custom_reset_random(ids)
         if not self._v102_ready or len(ids) == 0:
@@ -331,7 +324,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         yaw_cmd = ((2.0 * r[:, 1] - 1.0) * 0.6) * (kinds == FLAT).float()
         self.yaw_cmd[ids] = yaw_cmd
 
-        # Elevated standing height on stairs so stance leg keeps full clearance stroke.
         base_h = float(self.v102_spec["standing_height_m"])
         stair_h = float(self.v102_spec["stair_standing_height_m"])
         is_stairs = (kinds == STAIRS_UP) | (kinds == STAIRS_DOWN)
@@ -342,7 +334,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         )
         self.target_height[ids] = h_cmd
 
-        # Reuse jump_permit=1 on stairs_up for initial verification, alongside flat_jump and step_up.
         rise = self.bank.rises[pids]
         tall_step = (kinds == STEP_UP) & (rise > float(self.v102_spec["rollable_step_limit_m"]))
         forbid = tall_step & (r[:, 3] < float(self.v102_spec["course"]["no_permit_step_fraction"]))
@@ -377,24 +368,14 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.predefined_reset_ground_zero_torque_until_time[ids] = 0.0
 
         self.proprio_history.reset(ids)
-        self.elevation_map.reset(ids)
         self.transport.reset(ids)
         self.landing.reset(ids)
         self.sim_time_s[ids] = 0.0
-        self.last_odom_time[ids] = 0.0
-        self.odom[ids] = 0.0
-        self.prev_odom[ids] = 0.0
-        self.prev_twist[ids] = 0.0
-        self.last_support_height[ids] = h_cmd
-        self.odom_gyro_bias[ids] = (
-            torch.randn(n, device=self.device, generator=self.generator) * self.tof_cfg.gyro_bias_std
-            if self.tof_cfg.gyro_bias_std > 0.0 else 0.0
-        )
         self.prev_joint_vel[ids] = 0.0
         self.min_swing_clearance[ids] = math.inf
         for name in (
-            "travel", "air_ticks", "double_air_steps", "total_phys_steps", "support_ticks",
-            "stair_landing_ticks", "stop_ticks", "flat_jump_peak_clearance", "flat_air_delta",
+            "travel", "air_ticks", "double_air_steps", "total_phys_steps",
+            "stop_ticks", "flat_jump_peak_clearance", "flat_air_delta",
             "airborne", "collision", "exploded", "succeeded", "safe_stopped",
             "paid_success", "paid_safe_stop", "paid_flat_jump", "paid_step_up",
             "wheel_force_w", "wheel_force", "wheel_xyz", "wheel_bottom_z", "wheel_extent_x",
@@ -407,56 +388,17 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             getattr(self, name)[ids] = 0
         self._on_command_updated()
 
-    def _compute_odometry_and_support(self):
-        q = self.obs_joint_pos[:, self.leg_target_order] + self.default_joint_pos[:, self.encoder_ids]
-        dq = self.obs_joint_vel[:, self.leg_target_order]
-        geometry = self.encoder(q, dq)
-        gyro = self.obs_root_ang_vel_b
-        gravity, height, _ = support_geometry(
-            self.obs_projected_gravity_b, geometry["wheel_body_m"],
-            geometry["wheel_body_velocity_m_s"], gyro, self.radius,
-        )
-        valid = geometry["valid"].all(-1) & (gravity[:, 2] < -0.55)
-        twist = rolling_twist(
-            geometry, gravity, gyro, self.hip_axes, self.wheel_axes, dq,
-            self.obs_joint_vel[:, self.wheel_obs_ids], self.radius,
-        )
-        if self.tof_cfg.odom_slip_std > 0.0:
-            slip_noise = torch.randn((self.num_envs, 2), device=self.device, generator=self.generator) * self.tof_cfg.odom_slip_std
-            twist = twist.clone()
-            twist[:, :2] = twist[:, :2] * (1.0 + slip_noise)
-        if self.tof_cfg.gyro_bias_std > 0.0:
-            twist = twist.clone()
-            twist[:, 2] = twist[:, 2] + self.odom_gyro_bias
-        return gravity, height.mean(-1), twist, valid
-
-    def _integrate_odometry(self, twist: torch.Tensor, valid: torch.Tensor):
-        dt = (self.sim_time_s - self.last_odom_time).clamp_min(0.0)
-        safe_twist = torch.where(
-            valid[:, None] & torch.isfinite(twist).all(-1, keepdim=True),
-            twist, torch.zeros_like(twist),
-        )
-        motion = 0.5 * (self.prev_twist + safe_twist) * dt[:, None]
-        yaw_mid = self.odom[:, 2] + 0.5 * motion[:, 2]
-        self.odom[:, :2] += rotate_planar(motion[:, :2], yaw_mid)
-        self.odom[:, 2] += motion[:, 2]
-        self.prev_twist.copy_(safe_twist)
-        self.last_odom_time.copy_(self.sim_time_s)
-
-    def _step_tof_substep(self):
+    def _step_depth_substep(self):
         due = self.transport.due_mask(self.sim_time_s)
         if due.any():
-            gravity, sup_h, twist, valid = self._compute_odometry_and_support()
-            self._integrate_odometry(twist, valid)
             root = self.robot.data.root_link_pose_w
             base_local = root[:, :3] - self.terrain.env_origins
             radial = self.bank.raycaster.cast_rays(
                 self.patch_ids, base_local, root[:, 3:7], self.rays_body,
-                self.lens_body_sim, self.tof_cfg.near_m, self.tof_cfg.far_m,
-            ).reshape(self.num_envs, self.tof_cfg.rows, self.tof_cfg.columns)
-            measured = measure_noisy_ranges(radial, self.tof_cfg, self.generator)
-            pose = torch.cat((self.odom, sup_h[:, None], gravity), dim=-1)
-            self.transport.enqueue(due, self.sim_time_s, measured, pose, root, valid)
+                self.lens_body_sim, self.depth_cfg.near_m, self.depth_cfg.far_m,
+            ).reshape(self.num_envs, self.depth_cfg.rows, self.depth_cfg.columns)
+            measured = measure_noisy_depth(radial, self.depth_cfg, self.generator)
+            self.transport.enqueue(due, self.sim_time_s, measured)
         self.transport.deliver(self.sim_time_s)
 
     def _apply_action(self):
@@ -465,7 +407,7 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             return
         self.sim_time_s += self.physics_dt
         self.total_phys_steps += 1.0
-        self._step_tof_substep()
+        self._step_depth_substep()
 
         data = self.robot.data
         q = data.body_link_quat_w[:, self.wheel_body_ids]
@@ -492,9 +434,9 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         air = (self.wheel_force < 3.0).all(-1)
         self.air_ticks = torch.where(air, self.air_ticks + 1.0, torch.zeros_like(self.air_ticks))
         self.double_air_steps += air.float()
-        self.airborne |= (self.air_ticks >= 3.0) & (data.root_lin_vel_w[:, 2] > 0.08)
+        # Require >= 25 ms (5 ticks @ 200 Hz) and vz > 0.15 m/s to ignore flat micro-bounces.
+        self.airborne |= (self.air_ticks >= 5.0) & (data.root_lin_vel_w[:, 2] > 0.15)
 
-        # Contact force tracking (forbidden vs optional leg-support links).
         forb_f = force[:, self.forbidden_sensor_ids].norm(dim=-1).amax(-1) if self.forbidden_sensor_ids else torch.zeros_like(self.sim_time_s)
         leg_f = force[:, self.leg_support_sensor_ids].norm(dim=-1).amax(-1) if self.leg_support_sensor_ids else torch.zeros_like(self.sim_time_s)
         self.forbidden_force_max = torch.maximum(self.forbidden_force_max, forb_f)
@@ -505,7 +447,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.leg_support_touched |= settled & (leg_f > self.reward_cfg.forbidden_force_n)
         self.leg_support_peak_force = torch.maximum(self.leg_support_peak_force, torch.where(settled, leg_f, torch.zeros_like(leg_f)))
 
-        # Attitude diagnostics (degrees).
         roll_rad, pitch_rad = body_roll_pitch_from_gravity(data.projected_gravity_b)
         abs_p_deg = pitch_rad.abs() * (180.0 / math.pi)
         abs_r_deg = roll_rad.abs() * (180.0 / math.pi)
@@ -514,13 +455,11 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.abs_roll_sum += abs_r_deg
         self.abs_roll_peak = torch.maximum(self.abs_roll_peak, abs_r_deg)
 
-        # Joint acceleration magnitude for smoothness penalty.
         cur_dq = data.joint_vel[:, self.motor_ids]
         acc = (cur_dq - self.prev_joint_vel) / self.physics_dt
         self.joint_acc_sq = torch.maximum(self.joint_acc_sq, acc.square().mean(-1))
         self.prev_joint_vel.copy_(cur_dq)
 
-        # Per-edge riser scuff detection & swing clearance tracking.
         kinds = self.curriculum.kind
         x = centers[..., 0]
         bottom = self.wheel_bottom_z
@@ -531,9 +470,8 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             x, self.wheel_extent_x, bottom, self.wheel_force_w[..., 0],
             next_ex, next_z0, next_z1, next_exists, self.reward_cfg,
         )
-        # Map scuffed wheel hits to their nearest edge index k.
         if (settled[:, None] & scuff).any():
-            ex_all = self.bank.edges_x[self.patch_ids]  # [B, K]
+            ex_all = self.bank.edges_x[self.patch_ids]
             ev_all = self.bank.edges_valid[self.patch_ids]
             for w_idx, buf in ((0, self.scuffed_steps_l), (1, self.scuffed_steps_r)):
                 hit = settled & scuff[:, w_idx]
@@ -543,7 +481,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
                     env_i = hit.nonzero(as_tuple=True)[0]
                     buf[env_i, k_hit[env_i]] = True
 
-        # Track minimum swing clearance when passing upward stair edges.
         is_stairs_up = kinds == STAIRS_UP
         is_stairs_down = kinds == STAIRS_DOWN
         is_stairs = is_stairs_up | is_stairs_down
@@ -556,7 +493,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             clr = (bottom - next_z1).masked_fill(~in_win, math.inf).amin(-1)
             self.min_swing_clearance = torch.minimum(self.min_swing_clearance, clr)
 
-        # Stair step-advance milestone (clean vs scuffed).
         cur_step = self.bank.step_index_at(self.patch_ids, x, margin_m=0.04).amin(-1)
         adv = is_stairs & (cur_step > self.highest_step_both) & ~self.collision
         if adv.any():
@@ -572,31 +508,26 @@ class StairPerceptiveEnv(WheelbipePortEnv):
                         self.step_advance_clean[idx_e] += 1.0
             self.highest_step_both[env_i] = cur_step[env_i]
 
-        # Track maximum forward x reached on corridor.
         root_x = (data.root_link_pos_w - self.terrain.env_origins)[:, 0]
         self.max_x_reached = torch.maximum(self.max_x_reached, root_x)
 
-        # Success checks across all 8 terrains.
+        # Fix #2: completion checks do NOT force standstill dwell while forward velocity is commanded.
+        upright = data.projected_gravity_b[:, 2] < -0.90
         calm = (data.projected_gravity_b[:, 2] < -0.95) & (data.root_lin_vel_w[:, 2].abs() < 0.30)
         rise = self.bank.rises[self.patch_ids]
         finish_x = self.bank.finish_x[self.patch_ids]
 
-        # Multi-step stairs completion (stable on top/bottom landing).
         landing_z = torch.where(is_stairs_up, rise, torch.zeros_like(rise))
-        on_stair_landing = (
+        stair_done = (
             is_stairs
-            & (x - self.wheel_extent_x >= finish_x[:, None] + 0.12).all(-1)
-            & ((bottom - landing_z[:, None]).abs() < 0.045).all(-1)
+            & (x - self.wheel_extent_x >= finish_x[:, None] + 0.15).all(-1)
+            & ((bottom - landing_z[:, None]).abs() < 0.055).all(-1)
             & (self.wheel_force > 4.0).all(-1)
-            & calm
+            & upright
             & ~self.collision
         )
-        self.stair_landing_ticks = torch.where(
-            on_stair_landing, self.stair_landing_ticks + 1.0, torch.zeros_like(self.stair_landing_ticks)
-        )
-        self.succeeded |= (self.stair_landing_ticks * self.physics_dt >= 0.25)
+        self.succeeded |= stair_done
 
-        # Single step_up (jump or rollable) + safe_stop.
         step = kinds == STEP_UP
         clearance_step = bottom - rise[:, None]
         self.landing.observe(
@@ -606,11 +537,11 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         )
         rollable = step & (rise <= float(self.v102_spec["rollable_step_limit_m"]))
         on_upper_deck = (
-            (x - self.wheel_extent_x >= 0.06).all(-1)
+            (x - self.wheel_extent_x >= 0.08).all(-1)
             & (x + self.wheel_extent_x <= float(self.v102_spec["deck_depth_m"]) - 0.04).all(-1)
-            & (clearance_step.abs() < 0.03).all(-1)
+            & (clearance_step.abs() < 0.035).all(-1)
         )
-        rolled_ok = rollable & on_upper_deck & (self.wheel_force > 4.0).all(-1) & calm
+        rolled_ok = rollable & on_upper_deck & (self.wheel_force > 4.0).all(-1) & upright
         jumped_ok = (
             step & self.jump_permit & self.landing.clears_edge
             & self.landing.safe_touchdown & self.landing.stable_inside
@@ -623,7 +554,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.safe_stopped |= (self.stop_ticks * self.physics_dt >= 0.30)
         self.succeeded |= self.safe_stopped & ~self.collision
 
-        # Flat jump.
         fjump = kinds == FLAT_JUMP
         flat_clear = bottom.amin(-1).clamp_min(0.0) * fjump.float() * (~self.collision).float()
         next_flat_peak = torch.maximum(self.flat_jump_peak_clearance, flat_clear)
@@ -631,98 +561,52 @@ class StairPerceptiveEnv(WheelbipePortEnv):
         self.flat_jump_peak_clearance = next_flat_peak
         self.succeeded |= (
             fjump & (self.flat_jump_peak_clearance >= 0.75 * self.flat_jump_apex)
-            & (self.wheel_force > 4.0).all(-1) & calm & ~self.collision
+            & (self.wheel_force > 4.0).all(-1) & upright & ~self.collision
         )
 
-        # Single step_down & ramps.
         drop = kinds == STEP_DOWN
-        on_lower_deck = drop & (x - self.wheel_extent_x >= 0.06).all(-1) & (bottom.abs() < 0.03).all(-1)
-        stable_drop = on_lower_deck & (self.wheel_force > 4.0).all(-1) & calm
-        self.support_ticks = torch.where(stable_drop, self.support_ticks + 1.0, torch.zeros_like(self.support_ticks))
-        self.succeeded |= (self.support_ticks * self.physics_dt >= LANDING["minimum_stable_support_s"]) & ~self.collision
+        self.succeeded |= (
+            drop
+            & (x - self.wheel_extent_x >= 0.20).all(-1)
+            & (bottom.abs() < 0.045).all(-1)
+            & (self.wheel_force > 4.0).all(-1)
+            & upright
+            & ~self.collision
+        )
 
         ramp = (kinds == SLOPE_UP) | (kinds == SLOPE_DOWN)
         self.succeeded |= (
             ramp & (x - self.wheel_extent_x > float(self.v102_spec["ramp_length_m"]) + 0.15).all(-1)
-            & (self.wheel_force > 4.0).all(-1) & ~self.collision
+            & (self.wheel_force > 4.0).all(-1) & upright & ~self.collision
         )
 
-    def _build_tof_history_obs(self, gravity: torch.Tensor) -> torch.Tensor:
-        h = self.layout.active_tof_frames
-        depth = self.transport.history[:, :h]
-        poses = self.transport.pose_history[:, :h]
-        times = self.transport.history_times[:, :h]
-        xy, z, valid = register_tof_frame(depth, self.rays_grid, self.lens_body_nom, poses, self.odom, gravity)
-        slot = times >= 0.0
-        age = torch.where(slot, (self.sim_time_s[:, None] - times).clamp(0.0, 3.0), torch.zeros_like(times))
-        valid = valid & slot[..., None, None]
-        if self.flatten_map:
-            z = torch.zeros_like(z)
-        feats = torch.stack((
-            depth.masked_fill(~valid, 0.0) / self.tof_cfg.far_m,
-            valid.float(),
-            xy[..., 0].masked_fill(~valid, 0.0) / self.tof_cfg.far_m,
-            xy[..., 1].masked_fill(~valid, 0.0) / self.tof_cfg.far_m,
-            z.masked_fill(~valid, 0.0) / 0.5,
-        ), dim=2).clamp(-2.0, 2.0)
-        return torch.cat((feats.flatten(2), (age / 2.0)[..., None], slot.float()[..., None]), dim=-1).flatten(1)
+    def _build_depth_obs(self) -> torch.Tensor:
+        depth = self.transport.latest_depth  # [B, H, W]
+        valid = torch.isfinite(depth)
+        norm = (depth.masked_fill(~valid, 0.0) / self.depth_cfg.far_m).clamp(0.0, 1.0)
+        if self.flatten_depth:
+            norm = torch.zeros_like(norm)
+        age = (self.transport.newest_age(self.sim_time_s).clamp(0.0, 1.0) / 1.0)[:, None]
+        out = torch.cat((norm.flatten(1), age), dim=-1)
+        if self.blind:
+            out = torch.zeros_like(out)
+        return out
 
     def _get_observations(self):
         obs = super()._get_observations()
         if not self._v102_ready:
             return obs
 
-        gravity, sup_h, twist, odom_ok = self._compute_odometry_and_support()
-        self._integrate_odometry(twist, odom_ok)
-        delta_world = self.odom[:, :2] - self.prev_odom[:, :2]
-        delta_body = rotate_planar(delta_world, -self.prev_odom[:, 2])
-        dyaw = self.odom[:, 2] - self.prev_odom[:, 2]
-        dz_sup = sup_h - self.last_support_height
-        wheel_speed = self.robot.data.joint_vel[:, [self.motor_ids[i] for i in (2, 5)]] * self.radius * self.wheel_sign
-        slip_mag = (wheel_speed.mean(-1) - twist[:, 0]).abs()
-        self.elevation_map.predict_motion(
-            delta_body[:, 0], delta_body[:, 1], dyaw, self.step_dt,
-            slip_mag=slip_mag, airborne=self.airborne, dz_support=dz_sup,
-        )
-        self.prev_odom.copy_(self.odom)
-        self.last_support_height.copy_(sup_h)
-
-        fresh = self.transport.consume_fresh()
-        if fresh.any():
-            xy0, z0, val0 = register_tof_frame(
-                self.transport.history[:, 0], self.rays_grid, self.lens_body_nom,
-                self.transport.pose_history[:, 0], self.odom, gravity,
-            )
-            ray_orig0 = register_tof_origin(self.lens_body_nom, self.transport.pose_history[:, 0], self.odom)
-            age0 = self.transport.newest_age(self.sim_time_s)
-            self.elevation_map.update_points(
-                xy0, z0, val0, env_mask=fresh, point_age_s=age0, ray_origin=ray_orig0,
-            )
-
         proprio = self.proprio_history.update(obs["policy"], self.common_step_counter)
-        extero_parts: list[torch.Tensor] = []
-        if self.layout.uses_map:
-            if not self.flatten_map and (self.map_dropout_prob > 0.0 or self.map_shift_cells > 0):
-                extero_parts.append(self.elevation_map.inject_map_perturbation(
-                    dropout_prob=self.map_dropout_prob, shift_cells=self.map_shift_cells,
-                    generator=self.generator,
-                ))
-            else:
-                extero_parts.append(self.elevation_map.flatten_observation(flatten_height=self.flatten_map))
-        if self.layout.active_tof_frames > 0:
-            extero_parts.append(self._build_tof_history_obs(gravity))
-        extero = torch.cat(extero_parts, dim=-1) if len(extero_parts) > 1 else extero_parts[0]
-        if self.blind:
-            extero = torch.zeros_like(extero)
-        obs["policy"] = torch.cat((proprio, extero), dim=-1)
+        depth_obs = self._build_depth_obs()
+        obs["policy"] = torch.cat((proprio, depth_obs), dim=-1)
 
-        # Privileged critic & auxiliary ground-truth targets (never enter actor).
         data = self.robot.data
         root_local = data.root_link_pos_w - self.terrain.env_origins
         support_z_gt = self.wheel_xyz[..., 2].mean(-1) - self.radius.mean()
         gt_profiles = self.bank.query_wheel_profiles_gt(
             self.patch_ids, root_local[:, :2], data.heading_w, support_z_gt,
-            self.map_cfg.wheel_y_m, self.elevation_map.profile_x, self.map_cfg.height_scale_m,
+            self.wheel_y_m, self.profile_x, self.height_scale_m,
         )
         gt_vel = data.root_lin_vel_b.clamp(-5.0, 5.0)
         gt_edge = self.bank.query_edge_targets(self.patch_ids, self.wheel_xyz[..., 0])
@@ -740,16 +624,15 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             self.succeeded.float(),
         ))
         obs["critic"] = torch.cat((obs["critic"], kinds_oh, extra_priv, aux_targets), dim=-1)
-
         obs["policy"] = torch.nan_to_num(obs["policy"], nan=0.0, posinf=0.0, neginf=0.0)
         obs["critic"] = torch.nan_to_num(obs["critic"], nan=0.0, posinf=0.0, neginf=0.0)
 
-        under_u = self.elevation_map.under_wheel_uncertainty()
+        valid_frac = torch.isfinite(self.transport.latest_depth).float().mean()
         logs = self.extras.setdefault("log", {})
         logs.update({
-            "V102/Map/known_fraction": (self.elevation_map.confidence > 0.05).float().mean(),
-            "V102/Map/under_wheel_uncertainty": under_u.mean(),
-            "V102/ToF/newest_age_s": self.transport.newest_age(self.sim_time_s).clamp(max=1.0).mean(),
+            "V102/Depth/valid_fraction": valid_frac,
+            "V102/Depth/newest_age_s": self.transport.newest_age(self.sim_time_s).clamp(max=1.0).mean(),
+            "V102/Curriculum/scuff_scale": self._scuff_curriculum_scale(),
             "V102/Safety/explosion_reset_total": float(self.safety_guard.total_explosions),
         })
         logs.update(self.curriculum.metrics())
@@ -867,11 +750,11 @@ class StairPerceptiveEnv(WheelbipePortEnv):
             ev_terminated=self.reset_terminated,
             exploded=self.exploded,
             step_dt=self.step_dt,
+            scuff_curriculum_scale=self._scuff_curriculum_scale(),
         )
         new_terms, _ = self.reward_computer.compute(signals)
         terms.update(new_terms)
 
-        # Reset per-policy-step accumulators.
         self.forbidden_force_max.zero_()
         self.leg_support_force_max.zero_()
         self.joint_acc_sq.zero_()
@@ -906,7 +789,6 @@ class StairPerceptiveEnv(WheelbipePortEnv):
                 scuff_any = (self.scuffed_steps_l[ended] | self.scuffed_steps_r[ended]).sum(-1).float()
                 scuff_ratio = (scuff_any / n_edges).clamp(0.0, 1.0)
 
-                # Distance-ratio promotion for stairs (Wheel-Legged-Lab / Rudin style).
                 prom_thr = float(self.v102_spec["course"]["stair_promote_progress"])
                 promote = torch.where(
                     is_stairs,

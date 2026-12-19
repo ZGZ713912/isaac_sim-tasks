@@ -103,6 +103,7 @@ class StairStepSignals:
     ev_terminated: torch.Tensor       # [B] bool
     exploded: torch.Tensor            # [B] bool
     step_dt: float
+    scuff_curriculum_scale: float = 1.0
 
 
 def detect_riser_scuff(
@@ -232,14 +233,20 @@ class StairRewardComputer:
         )
 
         # 6. Attitude (gimbal-like roll + slope-relative pitch), terrain-relative height, smoothness.
+        # Gate attitude & height by forward motion when speed command > 0.05 so standing still cannot farm points.
+        motion_gate = torch.where(
+            v_cmd > 0.05,
+            (v_actual / (0.35 * v_cmd).clamp_min(0.05)).clamp(0.15, 1.0),
+            torch.ones_like(v_cmd),
+        )
         roll, pitch = body_roll_pitch_from_gravity(s.projected_gravity_b)
         target_pitch = -c.pitch_slope_gain * s.mean_slope_rad  # slope up -> slight nose-up if gain > 0
         att_err_sq = (roll / c.attitude_sigma_rad).square() + ((pitch - target_pitch) / c.attitude_sigma_rad).square()
-        attitude = torch.exp(-att_err_sq) * corridor_align
+        attitude = torch.exp(-att_err_sq) * corridor_align * motion_gate
 
         rel_h = s.base_z_local - s.ground_z_under_wheels.mean(dim=-1)
         height_err = (rel_h - s.target_height).abs()
-        base_height = torch.exp(-(height_err / c.height_sigma_m).square()) * (~s.is_flat_jump).float()
+        base_height = torch.exp(-(height_err / c.height_sigma_m).square()) * (~s.is_flat_jump).float() * motion_gate
 
         action_rate = s.action_delta_sq.clamp(0.0, 1.0)
         joint_torque = (s.torque_sq / (c.torque_scale_nm ** 2)).clamp(0.0, 1.0)
@@ -258,9 +265,9 @@ class StairRewardComputer:
             vel_tracking=valid * vel_tracking,
             yaw_tracking=valid * yaw_tracking,
             stair_progress=valid * stair_progress,
-            wheel_stumble=valid * wheel_stumble,
-            riser_contact=valid * riser_contact,
-            edge_contact=valid * edge_contact,
+            wheel_stumble=valid * wheel_stumble * s.scuff_curriculum_scale,
+            riser_contact=valid * riser_contact * s.scuff_curriculum_scale,
+            edge_contact=valid * edge_contact * s.scuff_curriculum_scale,
             swing_clearance=valid * swing_clearance,
             alternating_step=valid * alternating_step,
             double_flight=valid * double_flight,

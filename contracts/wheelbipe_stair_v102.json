@@ -1,12 +1,10 @@
 {
-  "schema": "wheelbipe-stair-perceptive-v102-v1",
-  "plant_profile": "foundation-jump-v24",
+  "schema": "wheelbipe-stair-perceptive-v102-v2",
+  "plant_profile": "foundation-jump-v31",
   "physics_hz": 200,
   "policy_hz": 50,
   "proprio_frame_dim": 35,
   "proprio_history_frames": 10,
-  "tof_history_frames": 16,
-  "sensor_dropout": 0.02,
   "standing_height_m": 0.305,
   "stair_standing_height_m": 0.375,
   "landing_target_m": 0.12,
@@ -15,21 +13,11 @@
   "deck_depth_m": 1.6,
   "ramp_length_m": 1.25,
   "curriculum_levels": 10,
-  "elevation_map": {
-    "x_range_m": [-0.40, 2.20],
-    "y_range_m": [-0.44, 0.44],
-    "resolution_m": 0.04,
-    "confidence_half_life_s": 2.5,
-    "slip_decay_rate": 0.5,
-    "airborne_decay_rate": 2.0,
-    "height_ema_alpha": 0.65,
-    "max_age_s": 4.5,
+  "depth_profile": {
+    "x_range_m": [-0.15, 1.50],
+    "points": 32,
     "wheel_y_m": [0.22, -0.22],
-    "profile_x_range_m": [-0.15, 1.80],
-    "profile_step_m": 0.05,
-    "reanchor_yaw_rad": 0.35,
-    "blind_zone_x_max_m": 0.65,
-    "blind_zone_half_life_scale": 4.0
+    "height_scale_m": 0.5
   },
   "terrain": {
     "flat": [0.0, 0.0],
@@ -57,14 +45,16 @@
       "slope_down": [0.35, 1.1],
       "step_down": [0.35, 1.0],
       "step_up": [0.45, 1.4],
-      "stairs_up": [0.20, 0.55],
-      "stairs_down": [0.20, 0.50]
+      "stairs_up": [0.25, 0.60],
+      "stairs_down": [0.25, 0.55]
     },
-    "start_distance_m": [1.05, 1.75],
+    "start_distance_m": [0.85, 1.45],
     "spawn_yaw_deg": 20.0,
     "no_permit_step_fraction": 0.15,
     "episode_seconds": 12.0,
-    "stair_promote_progress": 0.85
+    "stair_promote_progress": 0.85,
+    "soft_scuff_warmup_updates": 1500,
+    "soft_scuff_start_scale": 0.25
   },
   "safety_guard": {
     "max_joint_speed_rad_s": 120.0,
@@ -99,9 +89,9 @@
     "allow_leg_support": false
   },
   "reward_weights": {
-    "vel_tracking": 1.5,
+    "vel_tracking": 1.8,
     "yaw_tracking": 0.7,
-    "stair_progress": 1.2,
+    "stair_progress": 2.5,
     "wheel_stumble": -1.5,
     "riser_contact": -3.0,
     "edge_contact": -0.8,
@@ -116,8 +106,8 @@
     "forbidden_contact": -4.0,
     "leg_support_impact": -1.0,
     "flat_jump_air": 1.8,
-    "stair_step_clean": 3.5,
-    "stair_step_scuffed": 1.0,
+    "stair_step_clean": 4.0,
+    "stair_step_scuffed": 1.5,
     "stair_complete": 10.0,
     "step_up_complete": 8.0,
     "flat_jump_complete": 6.0,

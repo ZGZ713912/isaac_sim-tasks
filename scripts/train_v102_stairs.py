@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V102 zero-scuff multi-step stair locomotion: preflight, fresh PPO (trainctl), or evaluation."""
+"""V102 depth-camera (640x480 @ 30 Hz -> 64x48) stair locomotion on V31 identified/delayed model."""
 from __future__ import annotations
 
 import argparse
@@ -18,60 +18,56 @@ sys.path.insert(0, str(ROOT / "src"))
 CONTRACT = ROOT / "contracts/wheelbipe_stair_v102.json"
 
 
-def _build_tof_config(args):
-    from wheeled_tasks.wheelbipe_port.perceptive_tof import PerceptiveToFConfig, realism_preset
+def _build_depth_config(args):
+    from wheeled_tasks.wheelbipe_port.perceptive_depth import PerceptiveDepthConfig, depth_realism_preset
 
-    base = PerceptiveToFConfig()
-    cfg = realism_preset(args.sensor_stage, base) if args.sensor_stage != "contract" else base
-    data = {f.name: getattr(cfg, f.name) for f in PerceptiveToFConfig.__dataclass_fields__.values()}
-    if args.tof_pitch is not None:
-        data["pitch_down_deg"] = args.tof_pitch
-    if args.tof_rate_hz is not None:
-        data["rate_hz"] = args.tof_rate_hz
-    if args.tof_delay_s is not None:
-        data["delay_s"] = args.tof_delay_s
-    if args.tof_history_frames is not None:
-        data["history_frames"] = args.tof_history_frames
-    if args.sensor_dropout is not None:
-        data["dropout"] = args.sensor_dropout
-    if args.tof_position is not None:
-        data["position_m"] = tuple(args.tof_position)
-    return PerceptiveToFConfig(**data)
+    base = PerceptiveDepthConfig()
+    cfg = depth_realism_preset(args.sensor_stage, base)
+    data = {f.name: getattr(cfg, f.name) for f in PerceptiveDepthConfig.__dataclass_fields__.values()}
+    if args.cam_pitch is not None:
+        data["pitch_down_deg"] = args.cam_pitch
+    if args.cam_rate_hz is not None:
+        data["rate_hz"] = args.cam_rate_hz
+    if args.cam_delay_s is not None:
+        data["delay_s"] = args.cam_delay_s
+    if args.cam_position is not None:
+        data["position_m"] = tuple(args.cam_position)
+    if args.cam_size is not None:
+        data["rows"], data["columns"] = args.cam_size
+    return PerceptiveDepthConfig(**data)
 
 
 def run(args, spec):
     import torch
     from torch.utils.tensorboard import SummaryWriter
     from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg
-    from wheeled_tasks.wheelbipe_port.elevation_map import ElevationMapConfig
-    from wheeled_tasks.wheelbipe_port.perceptive_networks import (
-        PerceptiveActorCritic, PerceptiveObsLayout, build_perceptive_ppo,
-    )
+    from wheeled_tasks.wheelbipe_port.depth_stair_net import DepthStairObsLayout, StairDepthActorCritic
+    from wheeled_tasks.wheelbipe_port.perceptive_networks import build_perceptive_ppo
     from wheeled_tasks.wheelbipe_port.stair_env import StairPerceptiveEnv
     from wheeled_tasks.wheelbipe_port.stair_terrain import V102_TERRAIN_KINDS
     from wheeled_tasks.wheelbipe_port.training_profile import apply_simulation_clock, configure_profile, solver_settings
 
-    tof_cfg = _build_tof_config(args)
-    map_cfg = ElevationMapConfig.from_contract(spec)
-    layout = PerceptiveObsLayout(
-        arch=args.arch,
+    depth_cfg = _build_depth_config(args)
+    dp = spec["depth_profile"]
+    layout = DepthStairObsLayout(
         proprio_frame_dim=int(spec["proprio_frame_dim"]),
         proprio_frames=args.proprio_frames,
-        map_cfg=map_cfg,
-        tof_rows=tof_cfg.rows,
-        tof_cols=tof_cfg.columns,
-        tof_history_frames=tof_cfg.history_frames,
+        depth_rows=depth_cfg.rows,
+        depth_cols=depth_cfg.columns,
+        aux_profile_points=int(dp["points"]),
         num_terrains=len(V102_TERRAIN_KINDS),
+        height_scale_m=float(dp.get("height_scale_m", 0.5)),
     )
     active_kinds = tuple(args.terrain or V102_TERRAIN_KINDS)
 
     cfg = WheelbipePortFlatCfg()
     cfg.scene.num_envs, cfg.scene.env_spacing, cfg.seed = args.num_envs, 4.0, args.seed
     cfg.sim.device = args.device
-    cfg.sim.physx.gpu_found_lost_aggregate_pairs_capacity = max(
-        int(getattr(cfg.sim.physx, "gpu_found_lost_aggregate_pairs_capacity", 0)),
-        2**28,
-    )
+    if args.num_envs >= 512:
+        cfg.sim.physx.gpu_found_lost_aggregate_pairs_capacity = max(
+            int(getattr(cfg.sim.physx, "gpu_found_lost_aggregate_pairs_capacity", 0)),
+            2**28,
+        )
     cfg.episode_length_s = float(spec["course"]["episode_seconds"])
     configure_profile(cfg, spec["plant_profile"])
     solver = solver_settings(cfg.port_mixed_spec)
@@ -92,14 +88,13 @@ def run(args, spec):
 
     args.output.mkdir(parents=True, exist_ok=False)
     env = StairPerceptiveEnv(
-        cfg, spec, tof_cfg, layout, active_kinds,
+        cfg, spec, depth_cfg, layout, active_kinds,
         allow_leg_support=args.allow_leg_support,
         max_double_flight_s=args.max_double_flight_s,
         fixed_level=args.fixed_level,
         blind=args.blind,
-        flatten_map=args.flatten_map,
-        map_dropout_prob=args.map_dropout if args.mode == "train" else 0.0,
-        map_shift_cells=args.map_shift if args.mode == "train" else 0,
+        flatten_depth=args.flatten_depth,
+        use_soft_scuff_curriculum=(args.mode == "train" and not args.no_scuff_curriculum),
         record_episodes=(args.mode == "evaluate"),
         render_mode="human" if args.gui else None,
     )
@@ -113,15 +108,16 @@ def run(args, spec):
 
         hashes = dict(
             course_sha256=hashlib.sha256(CONTRACT.read_bytes()).hexdigest(),
-            tof_sha256=tof_cfg.sha256,
-            arch=args.arch,
+            depth_sha256=depth_cfg.sha256,
+            plant_profile=spec["plant_profile"],
+            arch="depth_stair_cnn_gru",
             actor_dim=layout.actor_dim,
             critic_dim=layout.critic_dim,
             allow_leg_support=bool(args.allow_leg_support),
         )
         receipt = dict(
             contract=hashes, mode=args.mode, ppo_updates=0, observation_shapes=expected,
-            arguments=vars(args), tof=vars(tof_cfg), active_kinds=list(active_kinds),
+            arguments=vars(args), depth_camera=vars(depth_cfg), active_kinds=list(active_kinds),
         )
         receipt_file = args.output / "receipt.json"
         receipt_file.write_text(json.dumps(dict(receipt, status="running"), indent=2, default=str) + "\n")
@@ -129,7 +125,7 @@ def run(args, spec):
         ppo_spec = dict(spec["ppo"])
         if args.no_aux:
             ppo_spec["aux_loss_coef"] = 0.0
-        policy = PerceptiveActorCritic(
+        policy = StairDepthActorCritic(
             layout,
             num_actions=6,
             init_noise_std=float(ppo_spec["initial_std"]),
@@ -216,15 +212,15 @@ def run(args, spec):
             runner.logger_type = agent["logger"]
             (args.output / "agent.json").write_text(json.dumps(agent, indent=2) + "\n")
             save(str(args.output / "model_initial.pt"))
-            learn(runner, num_learning_iterations=args.iterations, name=f"V102-{args.arch}")
+            learn(runner, num_learning_iterations=args.iterations, name="V102-depth-v31")
             receipt["ppo_updates"] = runner.current_learning_iteration + 1
         else:
             policy.eval()
             if args.checkpoint:
                 weights = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
                 info = weights.get("infos", {})
-                if info.get("arch") != args.arch or info.get("actor_dim") != layout.actor_dim:
-                    raise ValueError("Checkpoint architecture/layout does not match evaluation flags")
+                if info.get("arch") != "depth_stair_cnn_gru" or info.get("actor_dim") != layout.actor_dim:
+                    raise ValueError("Checkpoint architecture/layout does not match depth_stair_cnn_gru")
                 policy.load_state_dict(weights["model_state_dict"])
             writer = SummaryWriter(str(args.output))
             completed = torch.zeros(args.num_envs, dtype=torch.long, device=args.device)
@@ -244,15 +240,14 @@ def run(args, spec):
                 steps=args.steps,
                 received_frames=env.transport.total_received.cpu().tolist(),
                 completed_episodes=completed.cpu().tolist(),
-                map_known_fraction=float((env.elevation_map.confidence > 0.05).float().mean().item()),
-                under_wheel_uncertainty=float(env.elevation_map.under_wheel_uncertainty().mean().item()),
+                depth_valid_fraction=float(torch.isfinite(env.transport.latest_depth).float().mean().item()),
                 explosion_resets=env.safety_guard.total_explosions,
             )
             if env.episodes is not None:
                 (args.output / "episodes.json").write_text(json.dumps(env.episodes, indent=2, allow_nan=False) + "\n")
             if args.mode == "preflight" and args.steps >= 10:
                 if env.transport.total_received.min().item() < 1:
-                    raise RuntimeError("Preflight expected at least one delivered ToF frame per env")
+                    raise RuntimeError("Preflight expected at least one delivered depth frame per env")
         receipt_file.write_text(json.dumps(dict(receipt, status="complete"), indent=2, default=str) + "\n")
         print(json.dumps(receipt, default=str), flush=True)
     finally:
@@ -264,13 +259,11 @@ def run(args, spec):
 
 
 def main():
-    from wheeled_tasks.wheelbipe_port.perceptive_networks import ARCH_NAMES
     from wheeled_tasks.wheelbipe_port.stair_terrain import V102_TERRAIN_KINDS
 
     spec = json.loads(CONTRACT.read_text())
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=("preflight", "train", "evaluate"), required=True)
-    p.add_argument("--arch", choices=ARCH_NAMES, default="dual_gru")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--num-envs", type=int, required=True)
     p.add_argument("--physics-hz", type=int, choices=(spec["physics_hz"],), required=True)
@@ -280,29 +273,23 @@ def main():
     p.add_argument("--iterations", type=int)
     p.add_argument("--save-interval", type=int, default=250)
     p.add_argument("--steps", type=int, default=60)
-    p.add_argument(
-        "--sensor-stage",
-        choices=("contract", "ideal", "rate15", "noisy", "full", "stair_noisy", "stair_full", "fast4x4", "delayed300ms"),
-        default="stair_noisy",
-    )
-    p.add_argument("--tof-pitch", type=float, default=None, help="Pitch downward in deg (negative tilts upward)")
-    p.add_argument("--tof-position", type=float, nargs=3, default=None, help="Optical center (x y z) in base_link m")
-    p.add_argument("--tof-rate-hz", type=float, default=None)
-    p.add_argument("--tof-delay-s", type=float, default=None)
-    p.add_argument("--tof-history-frames", type=int, default=None)
+    p.add_argument("--sensor-stage", choices=("ideal", "noisy", "full"), default="noisy")
+    p.add_argument("--cam-pitch", type=float, default=None, help="Depth camera pitch downward in deg (default 20.0)")
+    p.add_argument("--cam-position", type=float, nargs=3, default=None, help="Optical center (x y z) in base_link m")
+    p.add_argument("--cam-rate-hz", type=float, default=None)
+    p.add_argument("--cam-delay-s", type=float, default=None)
+    p.add_argument("--cam-size", type=int, nargs=2, default=None, help="Downsampled depth H W for CNN (default 64 48)")
     p.add_argument("--proprio-frames", type=int, default=int(spec["proprio_history_frames"]))
-    p.add_argument("--sensor-dropout", type=float, default=None)
     p.add_argument("--fixed-level", type=int, default=None)
-    p.add_argument("--allow-leg-support", action="store_true", help="Permit leg-link contact support on stairs (chassis/gimbal/springs stay forbidden)")
-    p.add_argument("--max-double-flight-s", type=float, default=None, help="Max simultaneous dual-wheel flight before penalty (s)")
-    p.add_argument("--blind", action="store_true", help="Zero full exteroception vector (ablation)")
-    p.add_argument("--flatten-map", action="store_true", help="Flatten elevation height channel to 0 (3D perception ablation)")
+    p.add_argument("--allow-leg-support", action="store_true")
+    p.add_argument("--no-scuff-curriculum", action="store_true")
+    p.add_argument("--max-double-flight-s", type=float, default=None)
+    p.add_argument("--blind", action="store_true", help="Zero entire depth observation (ablation)")
+    p.add_argument("--flatten-depth", action="store_true", help="Zero depth pixels while keeping frame age (ablation)")
     p.add_argument("--no-aux", action="store_true")
     p.add_argument("--no-gate", action="store_true")
     p.add_argument("--no-proprio-norm", action="store_true")
-    p.add_argument("--map-dropout", type=float, default=0.05)
-    p.add_argument("--map-shift", type=int, default=1)
-    p.add_argument("--randomization", choices=("nominal", "requested"), default="nominal")
+    p.add_argument("--randomization", choices=("nominal", "requested"), default="requested")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--checkpoint", type=Path)
     p.add_argument("--gui", action="store_true")

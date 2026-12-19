@@ -683,6 +683,16 @@ def build_perceptive_ppo(policy: PerceptiveActorCritic, ppo_cfg: dict, device: s
                         and torch.isfinite(advantages_batch).all() and torch.isfinite(returns_batch).all()):
                     continue
 
+                if masks_batch is not None and actions_batch.ndim == 3:
+                    unpad = self.policy._unpad
+                    actions_batch = unpad(actions_batch, masks_batch)
+                    target_values_batch = unpad(target_values_batch, masks_batch)
+                    advantages_batch = unpad(advantages_batch, masks_batch)
+                    returns_batch = unpad(returns_batch, masks_batch)
+                    old_actions_log_prob_batch = unpad(old_actions_log_prob_batch, masks_batch)
+                    old_mu_batch = unpad(old_mu_batch, masks_batch)
+                    old_sigma_batch = unpad(old_sigma_batch, masks_batch)
+
                 self.policy.act(obs_t, masks=masks_batch, hidden_states=hid_states_batch[0])
                 actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
                 value_batch = self.policy.evaluate(

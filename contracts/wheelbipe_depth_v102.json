@@ -1,0 +1,18 @@
+{
+  "schema": "wheelbipe-depth-camera-v102-v1",
+  "source_conversation": "f69c929b-6dd5-4451-9f19-d19f5f668744",
+  "mount_link": "M_link2",
+  "raw_width": 640,
+  "raw_height": 480,
+  "rows": 64,
+  "columns": 48,
+  "vertical_fov_deg": 67.9,
+  "horizontal_fov_deg": 45.32,
+  "projection": "rectilinear_zone_centers_from_horizontal_and_vertical_fov",
+  "depth_range_m": [0.10, 3.50],
+  "sample_hz": 30.0,
+  "transport_delay_s": 0.033,
+  "delay_jitter_s": 0.010,
+  "position_m": [0.109489, 0.044013, 0.209216],
+  "pitch_down_deg": 20.0
+}
