@@ -46,6 +46,16 @@ def validate_course(jump):
         raise ValueError("Invalid active jump landing stability bounds")
     if cfg["buffer_window_s"] > jump["landing_buffer_duration_s"]:
         raise ValueError("Compression must occur during the landing buffer")
+    if (guards := cfg.get("v30_guards")) is not None:
+        if (not isinstance(guards, dict)
+                or not 0. < float(guards["min_push_duration_s"]) <= 0.15
+                or not 0. < float(guards["min_side_load_bw"]) <= 0.5
+                or not 0. < float(guards["min_side_impulse_ns"]) <= 20.
+                or not 0. < float(guards["max_push_start_s"]) <= 1.0
+                or not isinstance(guards["defer_buffer_bonus"], bool)
+                or not isinstance(guards["separate_curriculum_success"], bool)
+                or not 0. <= float(guards["push_horizontal_tracking_scale"]) <= 1.0):
+            raise ValueError("Invalid active_sequence.v30_guards")
 
 
 class ActiveJump:
@@ -56,6 +66,7 @@ class ActiveJump:
         self.lane = schedule.mask("jump")
         self.j = schedule.spec["jump"]
         self.cfg = self.j["active_sequence"]
+        self.guards = self.cfg.get("v30_guards")
         z = schedule.height
         self.target = torch.empty_like(z)
         self.rise_target = torch.empty_like(z)
@@ -145,13 +156,18 @@ class ActiveJump:
         v["lesson_buffered"] |= buffer_event
         v["buffer_compression"] = torch.where(self.lane, v["early_compression"], v["buffer_compression"])
         v["buffered"] = torch.where(self.lane, buffered & v["extended"] & ~v["rebounded"], v["buffered"])
+        defer_buffer = bool(self.guards is not None and self.guards["defer_buffer_bonus"])
+        buffer_pay = torch.zeros_like(buffer_event) if defer_buffer else buffer_event
+        # Delay the second half of height (and V30 buffer_bonus) until the rebound window has closed.
+        window_closed = (v["contact_age"] > cfg["buffer_window_s"] + 1.e-7)
+        if defer_buffer:
+            buffer_settled = supported & v["lesson_buffered"] & ~v["rebounded"] & ~v["buffer_paid"] & window_closed
+            v["buffer_paid"] |= buffer_settled
+            buffer_pay = buffer_settled
         v["interval_milestones"] += (cfg["tuck_peak_bonus"] * gain + cfg["hold_bonus"] * hold_event
-                                     + cfg["extension_bonus"] * extend_event + cfg["buffer_bonus"] * buffer_event)
-        # Delay the second half until the rebound window has closed. Reset
-        # is per episode, so subsequent squats cannot replay this event.
+                                     + cfg["extension_bonus"] * extend_event + cfg["buffer_bonus"] * buffer_pay)
         verified = (supported & v["lesson_buffered"] & ~v["rebounded"] & ~v["height_paid"]
-                    & (v["contact_age"] > cfg["buffer_window_s"] + 1.e-7)
-                    & launch_valid(v, cfg["launch"]))
+                    & window_closed & launch_valid(v, cfg["launch"]))
         v["height_paid"] |= verified
         v["interval_height"] += (0.5 * cfg["launch"]["height_bonus"] * v["height_credit"]
                                  * (hold_event.float() + verified.float()))

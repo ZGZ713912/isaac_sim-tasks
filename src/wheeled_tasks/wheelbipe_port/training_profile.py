@@ -169,8 +169,16 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             expected_base = REAL2SIM_V29_PROFILE
             expected_schema = "wheelbipe-coupled-real2sim-v30"
             status = "real2sim_v30_unqualified"
-            from .pitch_transfer import validate_transfer
-            validate_transfer(overlay["jump_pitch_transfer"])
+            if "jump_pitch_transfer" in overlay:
+                from .pitch_transfer import validate_transfer
+                validate_transfer(overlay["jump_pitch_transfer"])
+            if "imu_alignment_overrides" in overlay:
+                imu_ov = overlay["imu_alignment_overrides"]
+                deg = imu_ov.get("fixed_degrees") if isinstance(imu_ov, dict) else None
+                if (not isinstance(deg, (list, tuple)) or len(deg) != 3
+                        or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                   and math.isfinite(v) and 0. <= v <= 10. for v in deg)):
+                    raise ValueError("imu_alignment_overrides.fixed_degrees must be 3 finite values in [0, 10] deg")
         if overlay["schema"] != expected_schema or overlay["base_profile"] != expected_base:
             raise ValueError(f"{name} requires {expected_base} as its base")
         spec = specification(expected_base)
@@ -181,6 +189,13 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             spec["control"].update(ctrl_ov)
         if "reward_overrides" in overlay:
             spec["reward_overrides"].update(overlay.pop("reward_overrides"))
+        if "parameter_overrides" in overlay:
+            spec["parameter_overrides"].update(overlay.pop("parameter_overrides"))
+        if "stability_rewards_overrides" in overlay:
+            stab_ov = overlay.pop("stability_rewards_overrides")
+            if "reward_weights" in stab_ov:
+                spec["stability_rewards"]["reward_weights"].update(stab_ov.pop("reward_weights"))
+            spec["stability_rewards"].update(stab_ov)
         if "terrain_reward_weights_overrides" in overlay:
             spec["terrain_reward_weights"].update(overlay.pop("terrain_reward_weights_overrides"))
         if "level_overrides" in overlay:
@@ -199,6 +214,9 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             spec["motion"].update(mot_ov)
         if "jump_overrides" in overlay:
             jmp_ov = overlay.pop("jump_overrides")
+            if "active_sequence" in jmp_ov and isinstance(spec["jump"].get("active_sequence"), dict):
+                seq_ov = jmp_ov.pop("active_sequence")
+                spec["jump"]["active_sequence"].update(seq_ov)
             for nested in ("sequence_objective", "moving_jump", "supported_push_tracking"):
                 if nested in jmp_ov and isinstance(spec["jump"].get(nested), dict):
                     spec["jump"][nested].update(jmp_ov.pop(nested))

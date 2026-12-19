@@ -95,12 +95,13 @@ class JumpSequence:
             from .active_jump import ActiveJump
             self.course = ActiveJump(schedule)
             for key in ("release_momentum", "release_rate", "release_pitch", "launch_quality", "last_support",
+                        "push_streak", "push_start_elapsed", "push_impulse_left", "push_impulse_right",
                         "flight_pitch", "touch_pitch", "height_credit", "interval_height", "lesson_peak", "air_credit", "strict_time", "rebound_time", "lesson_time", "lesson_extension", "contact_age",
                         "early_compression", "interval_milestones", "interval_recovery",
                         "interval_landing_stability", "landing_unload_time",
                         "landing_pitch_peak_deg", "landing_pitch_rate_peak_rad_s"):
                 self.values[key] = torch.zeros_like(z)
-            for key in ("supported_launch", "height_paid", "height_reached", "strict_apex", "strict_ready", "hold_ready", "landing_supported", "rebounded",
+            for key in ("supported_launch", "height_paid", "buffer_paid", "height_reached", "strict_apex", "strict_ready", "hold_ready", "landing_supported", "rebounded",
                         "lesson_held", "lesson_extended", "lesson_buffered", "apex_checked", "lesson_apex",
                         "apex_tucked", "tuck_window", "extension_window", "settled"):
                 self.values[key] = torch.zeros_like(z, dtype=torch.bool)
@@ -164,12 +165,27 @@ class JumpSequence:
         if self.course is not None:
             from .launch import sample_launch
             # Detect early loaded extension without paying for the downward crouch.
-            bilateral = (physics.wheel_force_z > self.course.j["force_threshold_n"]).all(-1)
-            early = (age - s.delay) >= self.course.j["crouch_seconds"] - self.course.cfg["launch"]["early_push_s"]
+            guards = self.course.guards
+            if guards is not None:
+                min_side_f = observer.weight[:, None] * float(guards["min_side_load_bw"])
+                bilateral = (physics.wheel_force_z >= min_side_f).all(-1)
+            else:
+                bilateral = (physics.wheel_force_z > self.course.j["force_threshold_n"]).all(-1)
+            elapsed = age - s.delay
+            early = elapsed >= self.course.j["crouch_seconds"] - self.course.cfg["launch"]["early_push_s"]
             actual = (active & early & support & bilateral & ~air & ~observer.flown & upright
                       & (nonwheel_force <= 2.) & (physics.com_vz > 0.))
+            support_valid = actual
+            if guards is not None:
+                v["push_streak"] = torch.where(actual, v["push_streak"] + self.dt, 0.)
+                first_start = actual & (v["push_start_elapsed"] == 0.)
+                v["push_start_elapsed"] = torch.where(first_start, elapsed.clamp_min(1.e-6), v["push_start_elapsed"])
+                v["push_impulse_left"] += actual * physics.wheel_force_z[:, 0].clamp_min(0.) * self.dt
+                v["push_impulse_right"] += actual * physics.wheel_force_z[:, 1].clamp_min(0.) * self.dt
+                support_valid = actual & (v["push_streak"] >= float(guards["min_push_duration_s"]) - 1.e-7)
             self.push = torch.where(self.course.lane, actual, self.push)
-            sample_launch(self.course, self, observer, age, first_air, air, gravity, physics, actual)
+            sample_launch(self.course, self, observer, age, first_air, air, gravity, physics, actual,
+                          support_valid=support_valid)
         force_z = physics.wheel_force_z.sum(-1)
         effort = physics.motor_effort
         positive_power = (effort*physics.joint_velocity).clamp_min(0.).sum(-1)
@@ -290,6 +306,7 @@ class JumpSequence:
             if self.course is not None and task == "jump":
                 for key in ("height_reached", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled"):
                     counts[key] = mask & v[key]
+                counts["curriculum_succeeded"] = counts["succeeded"] & v["height_reached"]
             for name, selected in counts.items():
                 totals[name] = totals.get(name, torch.zeros((), device=mask.device, dtype=torch.long))+selected.sum()
             for name in ("release_vz", "flight_com_rise", "max_tuck", "max_wheel_clearance",
@@ -334,7 +351,9 @@ class JumpSequence:
                 continue
             counters = COUNTERS
             if self.course is not None and task == "jump":
-                counters += ("height_reached", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled")
+                counters += ("height_reached", "curriculum_succeeded", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled")
+                logs[prefix+"basic_success_fraction"] = totals["succeeded"].float()/totals["completed"].clamp_min(1)
+                logs[prefix+"curriculum_success_fraction"] = totals["curriculum_succeeded"].float()/totals["completed"].clamp_min(1)
                 logs[prefix+"lesson_target_mean_m"] = self.course.target[self.course.lane].mean()
                 logs[prefix+"rise_target_mean_m"] = self.course.rise_target[self.course.lane].mean()
                 logs[prefix+"clear_target_mean_m"] = self.course.clear_target[self.course.lane].mean()
