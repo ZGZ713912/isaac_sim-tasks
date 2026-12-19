@@ -30,7 +30,8 @@ def validate_launch(cfg):
         raise ValueError("Invalid launch limits")
 
 
-def sample_launch(course, seq, observer, age, first_air, air, gravity, physics, supported):
+def sample_launch(course, seq, observer, age, first_air, air, gravity, physics, supported,
+                  support_valid=None):
     """Keep the release sample separate from subsequent internal leg motion."""
     v, cfg = seq.values, course.cfg["launch"]
     if physics.pitch_momentum is None or physics.pitch_rate is None:
@@ -38,7 +39,8 @@ def sample_launch(course, seq, observer, age, first_air, air, gravity, physics, 
     pitch = torch.rad2deg(torch.atan2(-gravity[:, 0], -gravity[:, 2]))
     rate = -physics.pitch_rate
     momentum = physics.pitch_momentum
-    v["last_support"] = torch.where(supported, age, v["last_support"])
+    valid_support = supported if support_valid is None else support_valid
+    v["last_support"] = torch.where(valid_support, age, v["last_support"])
     first = first_air & course.lane
     for key, signal in (("release_pitch", pitch), ("release_rate", rate), ("release_momentum", momentum)):
         v[key] = torch.where(first, signal, v[key])
@@ -49,6 +51,12 @@ def sample_launch(course, seq, observer, age, first_air, air, gravity, physics, 
             + (momentum / cfg["momentum_nms"]).square() + (forecast / cfg["forecast_deg"]).square())
     quality = (1. + loss).reciprocal()
     fresh = (v["last_support"] > 0.) & (age - v["last_support"] <= cfg["fresh_support_s"])
+    if course.guards is not None:
+        g = course.guards
+        imp_ok = (v["push_impulse_left"] >= g["min_side_impulse_ns"]) & (
+            v["push_impulse_right"] >= g["min_side_impulse_ns"])
+        delay_ok = (v["push_start_elapsed"] > 0.) & (v["push_start_elapsed"] <= g["max_push_start_s"])
+        fresh = fresh & imp_ok & delay_ok
     v["supported_launch"] = torch.where(first, fresh, v["supported_launch"])
     v["launch_quality"] = torch.where(first, quality * fresh, v["launch_quality"])
     # A single good frame at release cannot hide a rapid pitch excursion.

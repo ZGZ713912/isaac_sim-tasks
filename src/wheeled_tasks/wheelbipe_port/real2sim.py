@@ -260,6 +260,14 @@ def _load_v25(spec, root):
     _validate_unit_scale_range(
         gas.get("slider_damping_scale_range"), "slider_damping_scale_range",
         gas.get("slider_damping_nominal_scale", 1.))
+    for key, bound in (("force_scale_delta_range", 0.5), ("force_offset_range_n", 100.)):
+        if key in gas:
+            r = gas[key]
+            if (not isinstance(r, (list, tuple)) or len(r) != 2
+                    or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                               and math.isfinite(v) for v in r)
+                    or not -bound <= r[0] <= 0. <= r[1] <= bound):
+                raise ValueError(f"Invalid gas_spring_plant.{key}")
 
     arm = spec["leg_armature"]
     if (arm.get("nominal_kg_m2") != model["armature_kg_m2"]
@@ -368,6 +376,10 @@ def _load_v25(spec, root):
     if imu_ekf is not None:
         _validate_imu_ekf(imu_ekf)
 
+    leg_env = spec.get("leg_high_speed_envelope")
+    if leg_env is not None:
+        _validate_leg_high_speed_envelope(leg_env)
+
     wheel_cfg, encoder, wheel_quantum = _load_wheel_and_encoders(spec, root)
     result = dict(
         schema=spec["schema"],
@@ -398,7 +410,81 @@ def _load_v25(spec, root):
         result["ground_calibration"] = ground_cal
     if imu_ekf is not None:
         result["imu_ekf"] = imu_ekf
+    if leg_env is not None:
+        result["leg_high_speed_envelope"] = leg_env
     return result
+
+
+def _validate_leg_high_speed_envelope(cfg):
+    if not isinstance(cfg, dict):
+        raise ValueError("Invalid leg_high_speed_envelope configuration")
+    if not isinstance(cfg.get("enabled", True), bool):
+        raise ValueError("leg_high_speed_envelope.enabled must be boolean")
+    if cfg.get("model") != "motoring_linear_droop_v1":
+        raise ValueError("Unsupported leg_high_speed_envelope.model")
+    if cfg.get("apply_stage", "post_lag") not in ("post_lag", "pre_lag"):
+        raise ValueError("Invalid leg_high_speed_envelope.apply_stage")
+    if not isinstance(cfg.get("braking_retains_full_cap", True), bool):
+        raise ValueError("leg_high_speed_envelope.braking_retains_full_cap must be boolean")
+    peak = float(cfg.get("peak_torque_nm", 40.0))
+    if not math.isfinite(peak) or peak <= 0. or peak > 60.:
+        raise ValueError("Invalid leg_high_speed_envelope.peak_torque_nm")
+    w_min = float(cfg.get("zero_torque_speed_min_rad_s", 15.0))
+    if not math.isfinite(w_min) or w_min <= 0. or w_min > 45.:
+        raise ValueError("Invalid leg_high_speed_envelope.zero_torque_speed_min_rad_s")
+    for key, lo_b, hi_b in (("zero_load_torque_nm", 20., 65.), ("slope_nm_per_rad_s", 0., 5.)):
+        row = cfg.get(key)
+        if not isinstance(row, dict) or "nominal" not in row or "range" not in row:
+            raise ValueError(f"Invalid leg_high_speed_envelope.{key}")
+        low, high = row["range"]
+        nom = row["nominal"]
+        if (not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for v in (low, nom, high))
+                or not lo_b <= low <= nom <= high <= hi_b):
+            raise ValueError(f"Invalid leg_high_speed_envelope.{key} bounds")
+    return cfg
+
+
+class LegHighSpeedEnvelope:
+    """Empirical DM8009 motoring torque-speed envelope (post-lag); braking retains full cap."""
+
+    def __init__(self, spec, count, device, amplitude):
+        cfg = spec["leg_high_speed_envelope"]
+        self.cfg = cfg
+        self.peak_torque_nm = float(cfg["peak_torque_nm"])
+        self.braking_retains_full_cap = bool(cfg.get("braking_retains_full_cap", True))
+        self.apply_stage = cfg.get("apply_stage", "post_lag")
+        self.w_min = float(cfg.get("zero_torque_speed_min_rad_s", 15.0))
+        t0_row = cfg["zero_load_torque_nm"]
+        kv_row = cfg["slope_nm_per_rad_s"]
+        # Shared per-env motor characteristic across all 4 identical DM8009 axes.
+        self.zero_load_torque_nm = sample((count, 1), t0_row["nominal"], *t0_row["range"], amplitude, device)
+        self.slope_nm_per_rad_s = sample((count, 1), kv_row["nominal"], *kv_row["range"], amplitude, device)
+        # Keep zero-torque speed >= w_min for every sampled environment.
+        max_slope = (self.zero_load_torque_nm / self.w_min).clamp_min(0.)
+        self.slope_nm_per_rad_s = torch.minimum(self.slope_nm_per_rad_s, max_slope)
+
+    def apply(self, torque, velocity):
+        """Limit motoring torque (torque * velocity > 0) to clamp(T0 - kv * |w|, 0, T_peak)."""
+        cap = (self.zero_load_torque_nm - self.slope_nm_per_rad_s * velocity.abs()).clamp(0., self.peak_torque_nm)
+        motoring = (torque * velocity) > 0.
+        limited = torque.sign() * torch.minimum(torque.abs(), cap)
+        if self.braking_retains_full_cap:
+            return torch.where(motoring, limited, torque.clamp(-self.peak_torque_nm, self.peak_torque_nm))
+        return limited
+
+    def summary(self):
+        stats = lambda x: [float(x.min()), float(x.mean()), float(x.max())]
+        w0 = self.zero_load_torque_nm / self.slope_nm_per_rad_s.clamp_min(1.e-6)
+        return dict(
+            model=self.cfg["model"],
+            apply_stage=self.apply_stage,
+            peak_torque_nm=self.peak_torque_nm,
+            braking_retains_full_cap=self.braking_retains_full_cap,
+            zero_load_torque_nm=stats(self.zero_load_torque_nm),
+            slope_nm_per_rad_s=stats(self.slope_nm_per_rad_s),
+            zero_torque_speed_rad_s=stats(w0),
+        )
 
 
 def control_substeps(spec, physics_dt, decimation):
@@ -488,6 +574,20 @@ class JointFitSpringForce:
             for side, row in enumerate(self.correction)
         ], dim=1)
         return gas.physical_force(x) * scale + offset + correction
+
+
+def sample_spring_force_params(spec, count, amplitude, device):
+    """Per-env independent L/R (force_scale, force_offset_n) tensors of shape (count, 2)."""
+    gas = spec["gas_spring_plant"]
+    base_scale = torch.tensor(gas["force_scale"], device=device, dtype=torch.float32).unsqueeze(0)
+    base_offset = torch.tensor(gas["force_offset_n"], device=device, dtype=torch.float32).unsqueeze(0)
+    scale = base_scale.expand(count, -1).clone()
+    offset = base_offset.expand(count, -1).clone()
+    if (dr := gas.get("force_scale_delta_range")) is not None:
+        scale = scale + sample((count, 2), 0., dr[0], dr[1], amplitude, device)
+    if (orng := gas.get("force_offset_range_n")) is not None:
+        offset = offset + sample((count, 2), 0., orng[0], orng[1], amplitude, device)
+    return scale, offset
 
 
 def sample_spring_dissipation(spec, count, amplitude, device):
