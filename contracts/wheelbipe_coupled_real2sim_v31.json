@@ -1,6 +1,13 @@
 {
   "schema": "wheelbipe-coupled-real2sim-v31",
   "base_profile": "foundation-jump-v30",
+  "spin_curriculum": {
+    "ramp": [7000, 19000],
+    "start_rad_s": 3.141592653589793,
+    "max_rad_s": 15.707963267948966,
+    "min_fraction": 0.4,
+    "ang_vel_z_square_clamp": 16.0
+  },
   "jump_overrides": {
     "sequence_objective": {
       "push_payment": "Stage-specific immediate share of supported peak gain, remainder capped by confirmed release speed and launch quality",
@@ -18,6 +25,7 @@
     }
   },
   "changes": [
+    "Ramp the spin command ceiling linearly from 30 to 150 rpm independently of ordinary yaw phase changes at updates 9000 and 12000.",
     "Restore full supported peak gain during acquisition, then taper and shift credit toward launch quality. Keep V30 physical gates and final success criteria."
   ]
 }

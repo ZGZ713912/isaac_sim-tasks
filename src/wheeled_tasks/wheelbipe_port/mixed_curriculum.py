@@ -154,6 +154,8 @@ def validate(spec):
                 or not math.isfinite(float(spin_cfg.get("ang_vel_z_square_clamp", 0.)))
                 or float(spin_cfg["ang_vel_z_square_clamp"]) <= 0.):
             raise ValueError("Invalid spin_curriculum bounds")
+        if "start_rad_s" in spin_cfg and not 0. < spin_cfg["start_rad_s"] <= spin_cfg["max_rad_s"]:
+            raise ValueError("Invalid spin_curriculum start_rad_s")
     if (mhw := spec.get("moving_height_wave")) is not None:
         mtasks = mhw.get("motion_tasks")
         if (not isinstance(mtasks, (list, tuple)) or not mtasks
@@ -569,7 +571,10 @@ class TaskSchedule:
                 completed = phase.get("completed_update", phase["start_update"])
                 ramp = spin_cfg["ramp"]
                 progress = min(max((completed-ramp[0])/max(ramp[1]-ramp[0], 1), 0.), 1.)
-                spinmax = max(yawmax, yawmax+(spin_cfg["max_rad_s"]-yawmax)*progress)
+                # Keep the early balance course. Once the ramp starts, V31 anchors
+                # interpolation to a fixed speed independent of ordinary yaw phases.
+                start = spin_cfg.get("start_rad_s", yawmax) if completed >= ramp[0] else yawmax
+                spinmax = max(start, start+(spin_cfg["max_rad_s"]-start)*progress)
                 low_frac = spin_cfg["min_fraction"]
                 cmd[:, 2] = torch.where(spin, sign*spinmax*(low_frac+(1.-low_frac)*self.random(n)), cmd[:, 2])
             else:
