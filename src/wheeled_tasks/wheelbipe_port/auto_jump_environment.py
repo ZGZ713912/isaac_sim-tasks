@@ -276,6 +276,10 @@ class AutoJumpEnv(WheelbipePortEnv):
         if hasattr(self,"pilot"):
             detected, state = self.pilot.decide(self)
             fire = ready & detected
+            if self.brake_speed is not None:
+                short = fire & torch.isfinite(self.pilot.track.second)
+                self.crossing_speed[short] = self.brake_speed
+                self.crossing_start[short] = self.brake_start
         elif self.mode == "oracle":
             fire = ready & self.up & (self._lens_distance_truth() <= self.request_distance)
             if state is None and fire.any():
