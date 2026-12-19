@@ -877,6 +877,15 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                     logs["Mixed/"+name+"/finite_physics_samples_per_step"] = valid.sum().float()
                     logs["Mixed/"+name+"/paid_reward_mean_per_step"] = rewards[mask].mean()
                     logs["Mixed/"+name+"/paid_reward_rms_per_step"] = rewards[mask].square().mean().sqrt()
+            if "spin_curriculum" in self.cfg.port_mixed_spec:
+                spin = self.task_schedule.mask("spin") & ~self._numerical_safety_reset_buf
+                count = spin.sum().clamp_min(1)
+                command = self.command[:, 2]
+                actual = self.robot.data.root_ang_vel_b[:, 2]
+                for key, value in (("command_abs", command.abs()), ("actual_along_command", actual * command.sign()),
+                                   ("error_abs", (actual - command).abs())):
+                    logs["Mixed/spin/" + key + "_mean_rpm"] = (
+                        torch.where(spin, value, 0.).sum() / count * (30. / torch.pi))
             for name in reward_names(self.cfg.port_mixed_spec):
                 logs["Mixed/reward/"+name+"_mean_per_step"] = self._last_reward_terms[name].mean()
             for name in ("air_alignment", "air_tuck", "air_extension"):
