@@ -16,6 +16,16 @@ def validate_course(jump):
             or rows[-1]["target_m"] != jump["tuck_target_delta_m"]):
         raise ValueError("Invalid active jump course or final target")
     validate_launch(cfg["launch"])
+    if "air_course" in cfg:
+        air = cfg["air_course"]
+        if (not cfg.get("v30_guards", {}).get("defer_buffer_bonus")
+                or not 0. < air["motor_work_fraction"] <= 1.
+                or not 0. < air["post_apex_s"] < jump["apex_tuck_hold_seconds"]
+                or not jump["sequence_objective"]["extension_lead_s"] <= air["extension_lead_s"] <= .3
+                or any(not 0. <= row["hold_share"] <= 1. for row in rows)
+                or any(not 0. < air[k] <= 20. for k in ("apex_deficit_cost", "braking_speed_m_s",
+                                                       "placement_tuck_scale", "placement_extension_scale"))):
+            raise ValueError("Invalid air course")
     rise = clearance = 0.
     previous, target = -1, 0.
     for row in rows:
@@ -67,8 +77,10 @@ class ActiveJump:
         self.lane = schedule.mask("jump")
         self.j = schedule.spec["jump"]
         self.cfg = self.j["active_sequence"]
+        self.air_course = self.cfg.get("air_course")
         self.guards = self.cfg.get("v30_guards")
         z = schedule.height
+        self.hold_share = torch.empty_like(z)
         self.target = torch.empty_like(z)
         self.rise_target = torch.empty_like(z)
         self.clear_target = torch.empty_like(z)
@@ -81,6 +93,7 @@ class ActiveJump:
         stage = next(row for row in reversed(self.cfg["stages"]) if row["update"] <= self.schedule.update)
         self.rise_target[ids] = stage["rise_m"]
         self.clear_target[ids] = stage["clear_m"]
+        self.hold_share[ids] = stage.get("hold_share", 0.)
         self.target[ids] = stage["target_m"]
         self.push_fraction[ids] = stage["push_fraction"]
         self.exploration_fraction[ids] = stage.get(
@@ -96,9 +109,10 @@ class ActiveJump:
         active = (self.lane & (elapsed >= 0.) & (age < self.j["outcome_seconds"])
                   & (~self.schedule.handover_active | (elapsed < self.schedule.handover_duration)))
         flight = active & observer.flown & ~observer.landed & air & upright
-        tuck = flight & ~observer.extension_started
+        deploy = v["deploy"] if self.air_course else observer.extension_started
+        tuck = flight & ~deploy
         v["tuck_window"] = tuck
-        v["extension_window"] = flight & observer.extension_started
+        v["extension_window"] = flight & deploy
         progress = (delta / self.target).clamp(0., 1.) * tuck
         gain = (progress - v["lesson_peak"]).clamp_min(0.)
         v["lesson_peak"] += gain
@@ -113,16 +127,33 @@ class ActiveJump:
         v["apex_tucked"] |= first_apex & tuck & (delta >= self.j["minimum_bilateral_tuck_delta_m"])
         # A single uninterrupted hold must include the apex. Allow
         # gradual deployment after that hold. Keep the raw pre-apex hold counter for diagnosis.
-        in_tuck_phase = active & observer.flown & ~observer.landed & ~observer.extension_started
+        airborne = active & observer.flown & ~observer.landed
+        in_tuck_phase = airborne & ~deploy
         v["lesson_apex"] |= first_apex & holding
         v["lesson_apex"] &= ~in_tuck_phase | holding
-        strict_holding = tuck & (delta >= self.j["minimum_bilateral_tuck_delta_m"])
+        formal_tuck = flight & ~observer.extension_started
+        strict_holding = formal_tuck & (delta >= self.j["minimum_bilateral_tuck_delta_m"])
         v["strict_apex"] |= first_apex & strict_holding
-        v["strict_apex"] &= ~in_tuck_phase | strict_holding
+        v["strict_apex"] &= ~(airborne & ~observer.extension_started) | strict_holding
         v["strict_time"] = torch.where(strict_holding, v["strict_time"] + seq.dt, 0.)
         v["strict_ready"] |= v["strict_apex"] & (v["strict_time"] >= seq.spec["tuck_hold_s"] - 1.e-7)
         v["lesson_held"] |= held
         hold_event = held & v["lesson_apex"] & ~v["hold_ready"]
+        if self.air_course:
+            # Require uninterrupted contraction on both sides of the apex.
+            # Keep the official 40 ms test independent of the shaping duration.
+            at_apex = first_apex & active
+            v["apex_delta"] = torch.where(at_apex, delta, v["apex_delta"])
+            # At least one sample before the apex, then stay tucked after it.
+            v["entered_tucked"] |= at_apex & holding & (v["lesson_time"] > seq.dt)
+            v["post_time"] += (holding & v["lesson_apex"] & ~first_apex) * seq.dt
+            high = v["flight_com_rise"] >= seq.spec["minimum_flight_com_rise_m"]
+            hold_event &= high & v["entered_tucked"] & (v["post_time"] >= self.air_course["post_apex_s"] - 1.e-7)
+            v["interval_release_bonus"] += hold_event * v["held_release"]
+            deficit = (1. - progress) * at_apex * self.hold_share
+            v["interval_milestones"] -= self.air_course["apex_deficit_cost"] * deficit
+            # No new peak bonus for folding only after passing the apex.
+            gain = gain * (~observer.apex_seen | first_apex)
         v["hold_ready"] |= hold_event
         # Only alignment retains credit during deployment. Rewarding clearance
         # on descent would encourage delaying the extension.
@@ -134,14 +165,25 @@ class ActiveJump:
         eligible = v["extension_window"] & v["hold_ready"]
         # Require actual extension in flight. In the clearance dead band it
         # may be lost, but cannot be earned by ground contact.
-        approaching = active & observer.flown & ~observer.landed & observer.extension_started
+        approaching = airborne & deploy
         amount = torch.where(eligible, extension, torch.minimum(extension, v["lesson_extension"]))
         v["lesson_extension"] = torch.where(approaching, amount, v["lesson_extension"])
         need = (.5 * threshold).clamp_max(seq.spec["minimum_reextension_m"])
         v["lesson_extended"] = v["lesson_extension"] >= need
         extend_event = active & observer.landed & (v["contact_age"] == 0.) & v["lesson_extended"]
         strict = v["strict_ready"]
-        v["reextension"] = torch.where(self.lane, v["lesson_extension"] * strict, v["reextension"])
+        formal = v["lesson_extension"]
+        if self.air_course:
+            # Keep the V31 pre-contact comparator independent of the earlier
+            # reward window. A change to timing alone must not buy success.
+            anchor = torch.where(formal_tuck[:, None], legs, v["formal_anchor"])
+            v["formal_anchor"] = anchor
+            distance = (legs - anchor).amin(-1).clamp_min(0.)
+            previous = v["formal_extension"]
+            retained = torch.where(flight & strict, distance, torch.minimum(previous, distance))
+            formal = torch.where(airborne & observer.extension_started, retained, previous)
+            v["formal_extension"] = formal
+        v["reextension"] = torch.where(self.lane, formal * strict, v["reextension"])
         v["extended"] = torch.where(self.lane, v["reextension"] >= seq.spec["minimum_reextension_m"],
                                     v["extended"])
         landed = active & observer.landed
@@ -164,10 +206,23 @@ class ActiveJump:
         buffer_pay = torch.zeros_like(buffer_event) if defer_buffer else buffer_event
         # Delay the second half of height (and V30 buffer_bonus) until the rebound window has closed.
         window_closed = (v["contact_age"] > cfg["buffer_window_s"] + 1.e-7)
+        if self.air_course:
+            window_closed &= v["contact_age"] <= cfg["buffer_window_s"] + seq.dt + 1.e-7
         if defer_buffer:
             buffer_settled = supported & v["lesson_buffered"] & ~v["rebounded"] & ~v["buffer_paid"] & window_closed
             v["buffer_paid"] |= buffer_settled
             buffer_pay = buffer_settled
+        if self.air_course:
+            # Preserve a graded signal for short deployments, paid only at
+            # first contact using the last in-air geometry.
+            first_touch = landed & (v["contact_age"] <= seq.dt + 1.e-7)
+            deployed = (v["lesson_extension"] / need).clamp(0., 1.)
+            extend_event = first_touch * v["hold_ready"] * deployed
+            # Settle at window close, never wait for an arbitrary later
+            # recovery. More compression beyond the threshold earns nothing.
+            braking = torch.exp(-(physics.com_vz / self.air_course["braking_speed_m_s"]).square())
+            calm = torch.exp(-(physics.pitch_rate / cfg["launch"]["rate_rad_s"]).square())
+            buffer_pay = buffer_pay * braking * calm
         v["interval_milestones"] += (cfg["tuck_peak_bonus"] * gain + cfg["hold_bonus"] * hold_event
                                      + cfg["extension_bonus"] * extend_event + cfg["buffer_bonus"] * buffer_pay)
         verified = (supported & v["lesson_buffered"] & ~v["rebounded"] & ~v["height_paid"]
@@ -217,6 +272,10 @@ class ActiveJump:
         fraction = (moved / observer.sequence.spec["minimum_reextension_m"]).clamp_max(1.)
         extension = shape.amin(-1) * fraction * v["hold_ready"]
         align = alignment * v["air_credit"] * (v["tuck_window"] | v["extension_window"])
+        if self.air_course:
+            # Keep other lanes and the actor-facing reference unchanged.
+            tuck = progress.amin(-1) * self.air_course["placement_tuck_scale"] / self.j["air_tuck_scale"]
+            extension = extension * self.air_course["placement_extension_scale"] / self.j["air_extension_scale"]
         return align, tuck * v["tuck_window"], extension * v["extension_window"]
 
     def intent_penalty(self, observer, desired, measured):
