@@ -13,6 +13,7 @@ from .training_profile import apply_phase, phase_for_update
 
 class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
     def __init__(self, *args, **kwargs):
+        self.scan = None
         self.task_schedule = self.jump_observer = self.platform_observer = None
         self.step_up_observer = None
         self._step_up_wheel_materials = None
@@ -116,6 +117,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         collisions = [bodies[name]["collisions"][0] for name in wheel_names]
         if any(c["type"] != "cylinder" for c in collisions):
             raise ValueError("Wheel clearance must use the authenticated cylinder geometry")
+        if "gimbal_scan" in spec:
+            from .spin_course import GimbalScan
+            self.scan = GimbalScan(self.robot, self.task_schedule)
         self._mixed_wheel_ids = [self.robot.cad_body_names.index(name) for name in wheel_names]
         self._mixed_wheel_offset = torch.tensor([[row[3] for row in c["origin"][:3]] for c in collisions], device=self.device)
         self._mixed_wheel_axis = torch.tensor([[row[2] for row in c["origin"][:3]] for c in collisions], device=self.device)
@@ -212,6 +216,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             # Reward-only: height above the surface under the wheels.
             xy, _ = self._wheel_geometry()
             surface = self.task_schedule.support_height(xy).mean(-1)
+            if self.task_schedule.spec.get("bump", {}).get("side_offset_m"):
+                # Keep the chassis at the original floor height on one-sided steps.
+                surface = surface.masked_fill(self.task_schedule.mask("bump"), 0.)
             if self.step_up_observer is not None:
                 surface = torch.where(self.step_up_observer.upper_support_now, self.task_schedule.rise, surface)
             value = value-surface
@@ -334,6 +341,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         schedule.reset(env_ids, getattr(self, "_mixed_update", 0))
         if self._step_up_wheel_materials is not None:
             self._update_ground_recovery_friction(env_ids)
+        if self.scan is not None:
+            self.scan.reset(env_ids)
         self.jump_observer.reset(env_ids)
         selected = (schedule.mask("jump") | schedule.mask("airborne"))[env_ids]
         ids = env_ids[selected]
@@ -638,6 +647,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
     def _apply_action(self):
         self._observe_jump()
         super()._apply_action()
+        if self.scan is not None:
+            self.scan.apply(self._mixed_age(physics=True), getattr(self, "_mixed_update", 0))
         if (self.body_ringing is not None or self.roll_damping is not None) and (self.port_physics_calls-1) % self.feedback_substeps == 0:
             self._observe_body_ringing()
 
@@ -831,6 +842,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             terms.update(self.cornering.reward_terms(self.cfg.decimation//self.feedback_substeps))
         if self.step_up_observer is not None:
             self.step_up_observer.adjust_posture_terms(terms, self.robot.data.root_ang_vel_b[:, 1])
+        if self.task_schedule.spin_course is not None:
+            self.task_schedule.spin_course.shape(terms, self.command[:, 2],
+                self.robot.data.root_ang_vel_b[:, 2], self.terrain_objectives)
         return terms
 
     def _get_rewards(self):
@@ -859,6 +873,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             if self.terrain_objectives is not None:
                 from .diagnostics import grouped_sum
                 schedule = self.task_schedule
+                if schedule.spin_course is not None:
+                    schedule.spin_course.log(logs, self.command[:, 2], self.robot.data.root_ang_vel_b[:, 2],
+                        self.terrain_objectives, rewards, self.reset_terminated)
+                    for i, axis in enumerate(("yaw", "pitch")):
+                        logs[f"Gimbal/{axis}_mae_rad"] = self.scan.error[:, i].abs().mean()
+                        logs[f"Gimbal/{axis}_abs_rad"] = self.robot.data.joint_pos[:, self.scan.ids[i]].abs().mean()
                 counts = schedule.task_counts
                 rows = grouped_sum(schedule.role,torch.stack((rewards,rewards.square(),
                     (~self._numerical_safety_reset_buf).float()),-1),len(schedule.tasks))

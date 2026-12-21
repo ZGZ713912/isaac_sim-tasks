@@ -269,6 +269,13 @@ class BumpObserver:
         shape = (len(schedule.role), 4)
         for name in ("entered_at", "max_tilt", "max_hdev", "entry_along"):
             setattr(self, name, torch.zeros(shape, device=schedule.device))
+        self.unilateral = "side_offset_m" in self.cfg
+        if self.unilateral:
+            for name in ("entry_reach", "prev_reach", "work", "peak_tuck", "quality", "approach"):
+                setattr(self, name, torch.zeros(shape, device=schedule.device))
+            for name in ("contacted", "done_now", "passed_now"):
+                setattr(self, name, torch.zeros(shape, device=schedule.device, dtype=torch.bool))
+            self.tuck_credit = torch.zeros_like(schedule.height)
         self.min_ratio = torch.ones(shape, device=schedule.device)
         for name in ("in_window", "nonwheel_seen", "settled", "strip_succeeded"):
             setattr(self, name, torch.zeros(shape, device=schedule.device, dtype=torch.bool))
@@ -284,9 +291,23 @@ class BumpObserver:
     def begin_interval(self):
         self.success_count.zero_(); self.failure_count.zero_(); self.interval_window.zero_()
 
-    def observe(self, age, xy, roll, pitch, speed, cmd, height_error, nonwheel):
+        if self.unilateral:
+            self.passed_now.zero_()
+            self.done_now.zero_()
+            self.tuck_credit.zero_()
+
+    def observe(self, age, xy, roll, pitch, speed, cmd, height_error, nonwheel,
+                *, leg_reach=None, force_z=None, leg_power=None):
         c = self.cfg
-        window = self.s.terrain.bump_windows(xy, c["window_margin_m"]).any(1)
+        if self.unilateral:
+            # Score against longitudinal gates even when the robot dodges a strip.
+            t = self.s.terrain
+            x = xy[..., 0].mean(-1, keepdim=True)
+            start, end = t.strip_starts, t.strip_starts+t.strip_widths
+            window = ((x >= start-c["window_margin_m"]) & (x <= end+c["window_margin_m"])
+                      & (self.s.mask("bump") & t.active)[:, None])
+        else:
+            window = self.s.terrain.bump_windows(xy, c["window_margin_m"]).any(1)
         active = window & ~self.settled
         entered = active & ~self.in_window
         self.entered_at = torch.where(entered, age[:, None], self.entered_at)
@@ -310,16 +331,47 @@ class BumpObserver:
         passed = (settle & crossed & ~stalled & (self.max_tilt <= c["success"]["max_tilt_deg"])
             & (self.min_ratio >= c["success"]["min_speed_ratio"])
             & (self.max_hdev <= c["success"]["max_height_dev_m"]) & ~self.nonwheel_seen)
+        if self.unilateral:
+            side = (t.strip_offsets < 0.).long()
+            reach = leg_reach.gather(1, side)
+            other = leg_reach.gather(1, 1-side)
+            self.entry_reach = torch.where(entered, reach, self.entry_reach)
+            h = t.terrain_height[:, None].clamp_min(.03)
+            over = t.bump_windows(xy).gather(1, side[:, None]).squeeze(1)
+            loaded = force_z.gather(1, 1-side) > 10.
+            self.contacted |= active & over & (force_z.gather(1, side) > 5.) & loaded
+            near = t.bump_windows(xy, .09).gather(1, side[:, None]).squeeze(1)
+            shortening = active & near & ~entered & loaded & (reach < self.prev_reach) & (x < start+.15)
+            self.work += self.dt*shortening*leg_power.gather(1, side).clamp_min(0.)
+            self.prev_reach.copy_(reach)
+            tuck = torch.minimum(self.entry_reach-reach, other-reach).clamp_min(0.)
+            self.peak_tuck = torch.maximum(self.peak_tuck, tuck*active)
+            quality = torch.exp(-((tuck/h-.85)/.4).square())*(self.work/.25).clamp_max(1.)
+            # Only pay improvements on the approach, not dwell time or oscillations.
+            approach = quality*near*shortening*(ratio > .25)*(tilt < 8.)*(x > self.entry_along+.02)
+            self.tuck_credit += .25*(approach-self.approach).clamp_min(0.).sum(-1)
+            self.approach = torch.maximum(self.approach, approach)
+            self.quality = torch.maximum(self.quality, quality*over*active*loaded*(ratio > .5))
+            restored = (other-reach).abs() < .025
+            crossed = (self.entry_along < center) & (x > end+c["window_margin_m"])
+            passed &= crossed & self.contacted & restored & (self.quality > .25) & (self.approach > .05) & (self.peak_tuck < 1.6*h)
+            self.done_now |= settle
+            self.passed_now |= passed
+            # One bounded credit per strip. No standing or repeated pumping payout.
+            credit = (self.quality*settle*crossed*self.contacted*~stalled*(self.max_tilt < 8.)
+                      *(self.peak_tuck < 1.6*h)*restored*~self.nonwheel_seen*(self.approach > .05))
+            self.tuck_credit += (.45*credit).sum(-1)
         self.success_count += passed.sum(-1)
         self.failure_count += (settle & ~passed).sum(-1)
         self.strip_succeeded |= passed
         self.settled |= settle
-        self.interval_window |= window.any(-1) | exited.any(-1)
+        self.interval_window |= (active if self.unilateral else window).any(-1) | exited.any(-1)
         self.in_window = window
 
     def reward_terms(self, roll, pitch, speed, cmd, vz, policy_dt):
         win, b = self.interval_window, self.cfg["event_bonuses"]
-        return dict(bump_level=win*(deadband_square(roll, 1.5, 2., 25.)+deadband_square(pitch, 1.5, 2., 25.)),
+        return dict(**({"bump_tuck": self.tuck_credit/policy_dt} if self.unilateral else {}),
+            bump_level=win*(deadband_square(roll, 1.5, 2., 25.)+deadband_square(pitch, 1.5, 2., 25.)),
             bump_speed=win*torch.exp(-((speed-cmd)/.2).square()), bump_body_vz=win*vz.square(),
             bump_events=(b["success"]*self.success_count+b["failure"]*self.failure_count)/policy_dt)
 
@@ -419,7 +471,7 @@ class TerrainObjectives:
         self.slope_requested = request
 
     def observe(self, age, root_xy, wheel_xy, bottom, support, force_z, height, velocity_z,
-                gravity, speed, cmd, nonwheel, com_vz, slip, jump_observer, *, leg_reach=None):
+                gravity, speed, cmd, nonwheel, com_vz, slip, jump_observer, *, leg_reach=None, leg_power=None):
         from .terrain_curriculum import SPIN,JUMP
         s,t = self.s,self.s.terrain
         self.roll,self.pitch = roll_pitch_deg(gravity)
@@ -435,6 +487,9 @@ class TerrainObjectives:
         self.air_land_time = torch.where(first_air_land,age,self.air_land_time)
         self.air_landed |= first_air_land
         if "slope" not in s.tasks:
+            if self.bump is not None:
+                self.bump.observe(age, wheel_xy, self.roll, self.pitch, speed, cmd, height-s.height,
+                                  nonwheel, leg_reach=leg_reach, force_z=force_z, leg_power=leg_power)
             self.step_down.observe(age,wheel_xy,bottom,support,force_z,height,velocity_z,
                 self.roll,self.pitch,speed,cmd,nonwheel,leg_reach=leg_reach)
             return
@@ -498,6 +553,8 @@ class TerrainObjectives:
             else:
                 mask = self.s.mask(task) & self.s.terrain.active
                 passed = self.bump.strip_succeeded.any(-1) & (~self.bump.settled | self.bump.strip_succeeded).all(-1)
+                if self.bump.unilateral:
+                    passed = self.bump.strip_succeeded.all(-1)
                 tilt,radius = self.bump.max_tilt.amax(-1),self.hold.radius_max
             selected = mask & done
             row["completed"] += selected.sum()

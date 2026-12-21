@@ -27,7 +27,7 @@ FLAT, OVER, DRIVE_OFF = 0, 1, 2
 def tasks_for(spec):
     """Contracts without an explicit list keep the historical nine-task order."""
     names = tuple(spec.get("tasks", TASKS))
-    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS, TERRAIN_BASE_TASKS, STEP_UP_TASKS, STEP_DOWN_TASKS):
+    if names not in (TASKS, PLATFORM_TASKS, TERRAIN_TASKS, TERRAIN_WITHOUT_PLATFORM_TASKS, TERRAIN_BASE_TASKS, STEP_UP_TASKS, STEP_DOWN_TASKS, STEP_DOWN_TASKS + ("bump",)):
         raise ValueError("Unsupported mixed task list")
     return names
 
@@ -272,6 +272,10 @@ class TaskSchedule:
         self.height = torch.full((count,), spec["jump"]["standing_height_m"], device=device)
         self.pre_jump_height = torch.full((count,), spec["jump"]["standing_height_m"], device=device)
         self.next_sample = torch.zeros(count, device=device)
+        self.spin_course = None
+        if "spin_course" in spec:
+            from .spin_course import SpinCourse
+            self.spin_course = SpinCourse(self)
         self.delay = torch.zeros_like(self.height)
         self.apex = torch.zeros_like(self.height)
         self.drop = torch.zeros_like(self.height)
@@ -365,6 +369,8 @@ class TaskSchedule:
         self.delay[ids] = low+(high-low)*self.random(len(ids))
         self.wave_phase[ids] = 2*math.pi*self.random(len(ids))
         self.next_sample[ids] = 0.
+        if self.spin_course is not None:
+            self.spin_course.reset(ids)
         self.pre_jump_height[ids] = j["standing_height_m"]
         if (pre_range := j.get("pre_jump_height_range_m")) is not None:
             if update >= j.get("pre_jump_height_start_update", 0):
@@ -644,6 +650,10 @@ class TaskSchedule:
                 self.height[ids[plat]] = self.spec["jump"]["standing_height_m"]
                 hold = torch.where(plat, 1e3, hold)
             self.next_sample[ids] = age[ids]+hold
+            if self.spin_course is not None:
+                self.spin_course.sample(ids[spin], age, spinmax)
+        if self.spin_course is not None:
+            self.spin_course.step(age)
         if self.terrain is not None:
             self.terrain.update_commands(age)
         evaluation = self.spec.get("evaluation")

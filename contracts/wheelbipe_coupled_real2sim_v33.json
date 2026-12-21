@@ -1,0 +1,130 @@
+{
+  "schema": "wheelbipe-coupled-real2sim-v33",
+  "base_profile": "foundation-jump-v32",
+  "tasks": [
+    "stand",
+    "forward",
+    "reverse",
+    "height",
+    "turn",
+    "dash",
+    "spin",
+    "jump",
+    "airborne",
+    "step_down",
+    "bump"
+  ],
+  "task_fractions": {
+    "stand": 0.14,
+    "forward": 0.09,
+    "reverse": 0.09,
+    "height": 0.055,
+    "turn": 0.065,
+    "dash": 0.045,
+    "spin": 0.1,
+    "jump": 0.1848,
+    "airborne": 0.0616,
+    "step_down": 0.0986,
+    "bump": 0.07
+  },
+  "bump": {
+    "lane_heights_m": [
+      0.03,
+      0.04,
+      0.05,
+      0.06,
+      0.07
+    ],
+    "unlock": {
+      "start_update": 5000,
+      "full_update": 16000,
+      "start_height_m": 0.03,
+      "final_height_m": 0.07
+    },
+    "strip_widths_m": [
+      0.32,
+      0.4,
+      0.45,
+      0.5
+    ],
+    "strip_length_m": 0.38,
+    "first_strip_x_m": 0.8,
+    "gap_m": 0.55,
+    "lane_yaws_deg": [
+      0.0
+    ],
+    "speed_range_m_s": [
+      0.65,
+      1.05
+    ],
+    "reverse_fraction": 0.0,
+    "arc_fraction": 0.0,
+    "arc_yaw_rad_s": 0.5,
+    "height_range_m": [
+      0.3,
+      0.36
+    ],
+    "flat_offset_m": 40,
+    "episode_seconds": 8,
+    "window_margin_m": 0.13,
+    "success": {
+      "max_tilt_deg": 6,
+      "min_speed_ratio": 0.6,
+      "max_height_dev_m": 0.04
+    },
+    "stall_extra_s": 1,
+    "event_bonuses": {
+      "success": 0.5,
+      "failure": -1
+    },
+    "side_offset_m": 0.22
+  },
+  "spin_course": {
+    "ramp_s": [
+      1.4,
+      2.0
+    ],
+    "settle_s": 2.0,
+    "cap_probability": 0.35
+  },
+  "gimbal_scan": {
+    "ramp": [
+      15000,
+      21500
+    ],
+    "amplitude_rad": [
+      0.8,
+      0.3
+    ],
+    "period_min_s": [
+      3.0,
+      2.0
+    ],
+    "period_max_s": [
+      6.0,
+      4.0
+    ],
+    "kp": [
+      12.0,
+      10.0
+    ],
+    "kd": [
+      0.85,
+      0.5
+    ],
+    "cap_nm": [
+      2.0,
+      10.0
+    ]
+  },
+  "terrain_reward_weights_overrides": {
+    "bump_level": -0.5,
+    "bump_speed": 1.0,
+    "bump_body_vz": -2.0,
+    "bump_events": 1.0,
+    "bump_tuck": 1.0,
+    "spin_capture": 2.0,
+    "spin_return": 1.0,
+    "spin_reverse": 1.0
+  }
+}
