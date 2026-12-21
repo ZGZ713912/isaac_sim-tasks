@@ -28,6 +28,7 @@ class JumpPhysics:
     pitch_rate: torch.Tensor | None = None
     wheel_body_x: torch.Tensor | None = None
     pitch_momentum: torch.Tensor | None = None
+    forward_speed: torch.Tensor | None = None
 
 
 def validate_objective(j):
@@ -85,6 +86,8 @@ class JumpSequence:
             "interval_push_payment", "interval_clearance_payment", "best_push_shape")
         if self.push_tracking is not None:
             names += ("interval_push_tracking",)
+        if "fast_forward_jump" in schedule.spec:
+            names += ("fast_release_vx", "fast_touch_vx", "fast_runup_vx")
         if "high_jump" in schedule.spec:
             names += ("apex_clearance",)
         self.values = {key: torch.zeros_like(z) for key in names}
@@ -164,6 +167,15 @@ class JumpSequence:
         active = ref["active"]
         for key in ("release_vz", "release_com_height", "air_start_age"):
             v[key][lost_candidate] = 0.
+        if "fast_forward_jump" in s.spec:
+            if physics.forward_speed is None:
+                if (s.fast_jump_vx > 0.).any():
+                    raise ValueError("Fast jump requires physical forward speed")
+            else:
+                fast = s.fast_jump_vx > 0.
+                v["fast_runup_vx"] = torch.where(fast & (age < s.delay), physics.forward_speed, v["fast_runup_vx"])
+                v["fast_release_vx"][lost_candidate] = 0.
+                v["fast_release_vx"] = torch.where(fast & first_air, physics.forward_speed, v["fast_release_vx"])
         v["capture_valid"][lost_candidate] = False
         v["capture_valid"] |= first_air
         for key, measured in (("release_vz", physics.com_vz),
@@ -297,6 +309,9 @@ class JumpSequence:
 
     def after_observe(self, observer, new_flight, landing, leg_lengths, wheel_clearance, physics):
         v = self.values
+        if "fast_forward_jump" in self.schedule.spec and physics.forward_speed is not None:
+            v["fast_touch_vx"] = torch.where(landing & (self.schedule.fast_jump_vx > 0.),
+                                              physics.forward_speed, v["fast_touch_vx"])
         release = v["release_vz"]
         if self.air_course:
             release = torch.where(self.course.lane, torch.minimum(release, v["last_earned"]), release)
@@ -355,6 +370,24 @@ class JumpSequence:
                 for key in ("air_candidate", "sustained_air", "height_reached", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled"):
                     counts[key] = mask & v[key]
                 counts["curriculum_succeeded"] = counts["succeeded"] & v["height_reached"]
+                if "fast_forward_jump" in self.schedule.spec:
+                    target = self.schedule.fast_jump_vx
+                    cfg = self.schedule.spec["fast_forward_jump"]
+                    # Report separate cohorts; unsuccessful requests remain in the denominator.
+                    for label, cohort in (("fast", target > 0.), ("over_2_5", target >= 2.5-1e-6)):
+                        asked = mask & cohort
+                        launched = asked & observer.flown
+                        landed = asked & observer.landed
+                        speed_ok = (v["fast_release_vx"]-target).abs() <= cfg["release_tolerance_m_s"]
+                        counts[label+"_requested"] = asked
+                        counts[label+"_flown"] = launched
+                        counts[label+"_speed_launch"] = launched & speed_ok
+                        counts[label+"_landed"] = landed
+                        counts[label+"_success"] = asked & counts["succeeded"]
+                        for key, sample in (("target", asked), ("runup", asked), ("release", launched), ("touch", landed)):
+                            value = target if key == "target" else v["fast_"+key+"_vx"]
+                            name = label+"_"+key+"_vx_sum"
+                            totals[name] = totals.get(name, 0.)+(value*sample).sum()
                 if "apex_clearance" in v:
                     full = mask & self.schedule.high_jump & (self.schedule.high_progress >= 1.)
                     reached = full & (v["apex_clearance"] >= self.schedule.spec["high_jump"]["clearance_m"][1])
@@ -410,6 +443,18 @@ class JumpSequence:
             counters = COUNTERS
             if self.course is not None and task == "jump":
                 counters += ("air_candidate", "sustained_air", "height_reached", "curriculum_succeeded", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled")
+                if "fast_requested" in totals:
+                    for label in ("fast", "over_2_5"):
+                        requested = totals[label+"_requested"].clamp_min(1.)
+                        for key in ("requested", "flown", "speed_launch", "landed", "success"):
+                            name = label+"_"+key
+                            counters += (name,)
+                            if key != "requested":
+                                logs[prefix+name+"_fraction"] = totals[name]/requested
+                        for key, denom in (("target", "requested"), ("runup", "requested"),
+                                           ("release", "flown"), ("touch", "landed")):
+                            logs[prefix+label+"_"+key+"_vx_mean_m_s"] = (
+                                totals[label+"_"+key+"_vx_sum"]/totals[label+"_"+denom].clamp_min(1.))
                 if "high_requested" in totals:
                     counters += ("high_requested", "high_reached", "high_landed")
                     denom = totals["high_requested"].clamp_min(1)

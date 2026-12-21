@@ -35,7 +35,7 @@ def main():
     from wheeled_tasks.wheelbipe_port.training_profile import FLAT_MOTION_PROFILES, RIGID_PROFILES
 
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--suite",choices=("platform","step_up","slope_spin","slope_still","step_down","bump","slope_jump","balls","motion","arc","flat_jump","regression","retention","jump_retention"),default="platform")
+    p.add_argument("--suite",choices=("platform","step_up","slope_spin","slope_still","step_down","bump","slope_jump","balls","motion","arc","flat_jump","regression","retention","jump_retention","fast_jump"),default="platform")
     p.add_argument("--course-update",type=int,default=20000)
     p.add_argument("--course-updates",type=int,default=None,help="Match an explicitly scaled training course")
     p.add_argument("--episodes",type=int,default=64)
@@ -57,8 +57,10 @@ def main():
     a = p.parse_args()
     no_platform_profiles = ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", *FLAT_MOTION_PROFILES)
     step_up_profiles = ("foundation-jump-v15", "foundation-jump-v20")
-    if a.suite == "jump_retention" and a.training_profile not in ("foundation-jump-v28", "foundation-jump-v29", "foundation-jump-v30", "foundation-jump-v31", "foundation-jump-v32", "foundation-jump-v33"):
-        p.error("jump_retention requires a V28 through V33 profile")
+    if a.suite == "fast_jump" and a.training_profile != "foundation-jump-v34":
+        p.error("fast_jump requires foundation-jump-v34")
+    if a.suite == "jump_retention" and a.training_profile not in ("foundation-jump-v28", "foundation-jump-v29", "foundation-jump-v30", "foundation-jump-v31", "foundation-jump-v32", "foundation-jump-v33", "foundation-jump-v34"):
+        p.error("jump_retention requires a V28 through V34 profile")
     if a.suite == "step_up" and a.training_profile not in step_up_profiles:
         p.error("The chassis-first step-up suite requires foundation-jump-v15 or foundation-jump-v20")
     if a.suite == "balls" and a.training_profile in RIGID_PROFILES:

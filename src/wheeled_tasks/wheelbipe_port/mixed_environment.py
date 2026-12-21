@@ -599,10 +599,15 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                     self._pitch_mass, self._pitch_inertia, data.body_com_pos_w[ids],
                     data.body_com_lin_vel_w[ids], data.body_com_ang_vel_w[ids],
                     matrix_from_quat(data.body_quat_w[ids]), matrix_from_quat(data.root_quat_w[ids])[:, :, 1])
+            forward_speed = None
+            if "fast_forward_jump" in self.cfg.port_mixed_spec:
+                heading = quat_apply(root_quat, data.root_pos_w.new_tensor([1., 0., 0.]).expand(self.num_envs, -1))[:, :2]
+                heading = heading/heading.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                forward_speed = (data.root_lin_vel_w[:, :2]*heading).sum(-1)
             kwargs["physics"] = JumpPhysics(com_height, com_vz,
                 self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2],
                 self.motor_effort[:, legs], leg_velocity, chassis_bottom,
-                pitch_rate=data.root_ang_vel_b[:, 1], wheel_body_x=wheel_body[:, :, 0], pitch_momentum=momentum)
+                pitch_rate=data.root_ang_vel_b[:, 1], wheel_body_x=wheel_body[:, :, 0], pitch_momentum=momentum, forward_speed=forward_speed)
         self.jump_observer.observe(self._mixed_age(physics=True), height,
             self.robot.data.root_lin_vel_w, self.robot.data.projected_gravity_b,
             clearance, wheel_force, other_force, leg_lengths=leg_lengths, **kwargs)
@@ -796,6 +801,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             for name in ("track_lin_vel_xy", "track_lin_vel_xy_square"):
                 if name in terms:
                     terms[name] = terms[name] * torch.where(in_push_or_flight, h_scale, 1.)
+        if fast := self.cfg.port_mixed_spec.get("fast_forward_jump"):
+            speed, _, _ = self._motion_state()
+            target = self.task_schedule.fast_jump_vx
+            error = (speed-target)/fast["tracking_width_m_s"]
+            terms["fast_jump_speed_error"] = (target > 0.)*ref["requested"]*ref["active"]*(
+                torch.sqrt(1.+error.square())-1.)
         relative = self.robot.data.body_pos_w[:, self._wheel_link_idx]-self.robot.data.root_pos_w[:, None, :]
         inverse = self.robot.data.root_quat_w.clone()
         wheel_body = quat_apply_inverse(inverse[:, None, :].expand(-1, 2, -1), relative)
