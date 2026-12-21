@@ -176,5 +176,25 @@
     "correction_max_m_s2": 0.7,
     "entry_s": 0.65,
     "exit_s": 3.9
+  },
+  "high_jump": {
+    "ramp": [
+      15000,
+      21000
+    ],
+    "fraction": 0.5,
+    "apex_m": [
+      0.62,
+      0.705
+    ],
+    "rise_m": [
+      0.19,
+      0.28
+    ],
+    "clearance_m": [
+      0.3,
+      0.4
+    ],
+    "extra_bonus": 2.0
   }
 }

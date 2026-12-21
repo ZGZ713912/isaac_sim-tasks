@@ -85,6 +85,8 @@ class JumpSequence:
             "interval_push_payment", "interval_clearance_payment", "best_push_shape")
         if self.push_tracking is not None:
             names += ("interval_push_tracking",)
+        if "high_jump" in schedule.spec:
+            names += ("apex_clearance",)
         self.values = {key: torch.zeros_like(z) for key in names}
         for key in ("capture_valid", "tuck_held", "extended", "buffered", "apex_sampled", "recorded"):
             self.values[key] = torch.zeros_like(z, dtype=torch.bool)
@@ -323,6 +325,9 @@ class JumpSequence:
         apex = observer.apex_seen & ~v["apex_sampled"]
         v["chassis_clearance_at_apex"] = torch.where(apex, physics.chassis_clearance_lower_bound,
             v["chassis_clearance_at_apex"])
+        if "apex_clearance" in v:
+            clear = wheel_clearance.amin(-1).clamp_min(0.)
+            v["apex_clearance"] = torch.where(apex & ~observer.landed, clear, v["apex_clearance"])
         v["apex_sampled"] |= apex
         if leg_lengths is not None:
             if "touch_leg_lengths" not in v:
@@ -350,6 +355,12 @@ class JumpSequence:
                 for key in ("air_candidate", "sustained_air", "height_reached", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled"):
                     counts[key] = mask & v[key]
                 counts["curriculum_succeeded"] = counts["succeeded"] & v["height_reached"]
+                if "apex_clearance" in v:
+                    full = mask & self.schedule.high_jump & (self.schedule.high_progress >= 1.)
+                    reached = full & (v["apex_clearance"] >= self.schedule.spec["high_jump"]["clearance_m"][1])
+                    counts.update(high_requested=full, high_reached=reached,
+                                  high_landed=reached & counts["succeeded"])
+                    totals["high_clearance_sum"] = totals.get("high_clearance_sum", 0.)+(v["apex_clearance"]*full).sum()
             for name, selected in counts.items():
                 totals[name] = totals.get(name, torch.zeros((), device=mask.device, dtype=torch.long))+selected.sum()
             for name in ("release_vz", "flight_com_rise", "max_tuck", "max_wheel_clearance",
@@ -399,6 +410,12 @@ class JumpSequence:
             counters = COUNTERS
             if self.course is not None and task == "jump":
                 counters += ("air_candidate", "sustained_air", "height_reached", "curriculum_succeeded", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled")
+                if "high_requested" in totals:
+                    counters += ("high_requested", "high_reached", "high_landed")
+                    denom = totals["high_requested"].clamp_min(1)
+                    logs[prefix+"high_apex_clearance_mean_m"] = totals["high_clearance_sum"]/denom
+                    logs[prefix+"high_40cm_fraction"] = totals["high_reached"]/denom
+                    logs[prefix+"high_40cm_stable_fraction"] = totals["high_landed"]/denom
                 logs[prefix+"basic_success_fraction"] = totals["succeeded"].float()/totals["completed"].clamp_min(1)
                 logs[prefix+"curriculum_success_fraction"] = totals["curriculum_succeeded"].float()/totals["completed"].clamp_min(1)
                 logs[prefix+"lesson_target_mean_m"] = self.course.target[self.course.lane].mean()
