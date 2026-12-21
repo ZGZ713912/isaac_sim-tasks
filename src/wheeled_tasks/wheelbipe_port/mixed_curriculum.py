@@ -272,6 +272,10 @@ class TaskSchedule:
         self.height = torch.full((count,), spec["jump"]["standing_height_m"], device=device)
         self.pre_jump_height = torch.full((count,), spec["jump"]["standing_height_m"], device=device)
         self.next_sample = torch.zeros(count, device=device)
+        if "correction_fraction" in spec.get("arc_commands", {}):
+            self.arc_yaw = torch.zeros_like(self.height)
+            self.arc_entry = torch.zeros_like(self.height)
+            self.arc_exit = torch.zeros_like(self.height)
         self.spin_course = None
         if "spin_course" in spec:
             from .spin_course import SpinCourse
@@ -616,6 +620,15 @@ class TaskSchedule:
                     fast_yaw = yaw_sign*(yaw_low+(fast_limit-yaw_low)*(lateral+(1.-lateral)*yaw_draw))
                     cmd[:, 0] = torch.where(fast_pick, cmd[:, 0].sign()*fast_vx, cmd[:, 0])
                     yaw = torch.where(fast_pick, fast_yaw, yaw)
+                if "correction_fraction" in arc:
+                    correction = self.random(n) < arc["correction_fraction"]
+                    small = .35*(.25+.75*self.random(n))
+                    small = torch.minimum(small, arc["correction_max_m_s2"]/cmd[:, 0].abs().clamp_min(.1))
+                    yaw = torch.where(correction, yaw.sign()*small, yaw)
+                    self.arc_yaw[ids] = torch.where(pick, yaw, 0.)
+                    self.arc_entry[ids] = age[ids]+arc["entry_s"]
+                    length = .12+.38*self.random(n)
+                    self.arc_exit[ids] = torch.where(correction, self.arc_entry[ids]+length, age[ids]+arc["exit_s"])
                 cmd[:, 2] = torch.where(pick, yaw, cmd[:, 2])
             self.commands[ids] = cmd
             hlow, hhigh = phase["height_range_m"]
@@ -651,7 +664,11 @@ class TaskSchedule:
                 hold = torch.where(plat, 1e3, hold)
             self.next_sample[ids] = age[ids]+hold
             if self.spin_course is not None:
-                self.spin_course.sample(ids[spin], age, spinmax)
+                self.spin_course.sample(ids[spin], age, spinmax, phase["height_range_m"])
+                self.wave_active[ids] &= self.arc_yaw[ids] == 0.
+        if hasattr(self, "arc_yaw"):
+            inside = (age >= self.arc_entry) & (age < self.arc_exit)
+            self.commands[:, 2] = torch.where(self.arc_yaw != 0., self.arc_yaw*inside, self.commands[:, 2])
         if self.spin_course is not None:
             self.spin_course.step(age)
         if self.terrain is not None:

@@ -512,7 +512,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 self._step_up_learning_mask = ~passive
                 actions = actions.masked_fill(passive[:, None], 0.)
             if self.cornering is not None:
-                self.cornering.begin_interval(self.command, self.height_cmd, self._mixed_interval_age)
+                feedback = {}
+                if self.cornering.bank:
+                    feedback = dict(speed=self._motion_state()[0], yaw_rate=self.robot.data.root_ang_vel_w[:, 2])
+                self.cornering.begin_interval(self.command, self.height_cmd, self._mixed_interval_age, **feedback)
         super()._pre_physics_step(actions)
         if self.terrain_objectives is not None and self._mixed_enabled():
             xy = self.robot.data.root_pos_w[:,:2]-self.terrain.env_origins[:,:2]
@@ -840,11 +843,14 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             replace_level_terms(terms, self.cornering, self.robot.data.projected_gravity_b,
                 self.command, self.cfg, self.cfg.port_mixed_spec["level"])
             terms.update(self.cornering.reward_terms(self.cfg.decimation//self.feedback_substeps))
+            if self.cornering.bank:
+                terms.update(self.cornering.motion_terms(height, self.robot.data.projected_gravity_b,
+                                                        self.robot.data.root_ang_vel_b))
         if self.step_up_observer is not None:
             self.step_up_observer.adjust_posture_terms(terms, self.robot.data.root_ang_vel_b[:, 1])
         if self.task_schedule.spin_course is not None:
             self.task_schedule.spin_course.shape(terms, self.command[:, 2],
-                self.robot.data.root_ang_vel_b[:, 2], self.terrain_objectives)
+                self.robot.data.root_ang_vel_b[:, 2], self.terrain_objectives, height, self.height_cmd)
         return terms
 
     def _get_rewards(self):
@@ -874,6 +880,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 from .diagnostics import grouped_sum
                 schedule = self.task_schedule
                 if schedule.spin_course is not None:
+                    self.cornering.motion_log(logs)
                     schedule.spin_course.log(logs, self.command[:, 2], self.robot.data.root_ang_vel_b[:, 2],
                         self.terrain_objectives, rewards, self.reset_terminated)
                     for i, axis in enumerate(("yaw", "pitch")):
