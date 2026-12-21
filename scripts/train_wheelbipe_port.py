@@ -388,7 +388,13 @@ def main():
         native["loop_excluded_from_articulation"] = all(UsdPhysics.Joint(p).GetExcludeFromArticulationAttr().Get() for p in loops)
         if not native["loop_excluded_from_articulation"]:
             raise ValueError("A loop was inserted into the reduced-coordinate tree")
-        if env.robot.num_joints!=18 or env.robot.num_bodies!=21:
+        expected_joints = set(JOINT_ALIASES)
+        if (getattr(cfg, "port_mixed_spec", None) or {}).get("gimbal_scan"):
+            expected_joints.update(("M_joint1", "M_joint2"))
+            native["gimbal_asset_sha256"] = sha(BUNDLE/"robot_gimbal_free.usda")
+        if (env.robot.num_joints != len(expected_joints) or env.robot.num_bodies != len(BODY_ALIASES)
+                or set(env.robot.cad_joint_names) != expected_joints
+                or set(env.robot.cad_body_names) != set(BODY_ALIASES)):
             raise ValueError("Full v2.0.2 topology differs")
         if rigid_course:
             from wheeled_tasks.wheelbipe_port.mixed_curriculum import quota_counts
