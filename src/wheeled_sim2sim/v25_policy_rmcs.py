@@ -245,7 +245,8 @@ class V25PolicyRunner:
         obs = np.concatenate(list(self.history), axis=0).reshape(1, -1).astype(np.float32)
         raw_pol = self.session.run(None, {self.in_name: obs})[0][0].astype(np.float64)
 
-        raw_ctrl = raw_pol[CONTROL_FROM_POLICY]
+        ctrl_from_policy = np.argsort(self.contract.joint_select)
+        raw_ctrl = raw_pol[ctrl_from_policy]
         # Wheel clip in RMCS YAML: scale=10.0, clip=[-90, 90] -> raw clip [-9, 9]
         max_w_raw = self.contract.wheel_target_limit / max(self.contract.wheel_action_scale, 1e-6)
         raw_ctrl[4:] = np.clip(raw_ctrl[4:], -max_w_raw, max_w_raw)
