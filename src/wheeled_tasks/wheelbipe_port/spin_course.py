@@ -11,7 +11,8 @@ class SpinCourse:
     def __init__(self, schedule):
         self.s = schedule
         self.cfg = schedule.spec["spin_course"]
-        for name in ("mode", "goal", "origin", "start", "duration", "stance", "last_radius", "last_error"):
+        self.bins = schedule.height.new_tensor(self.cfg["height_bins_m"])
+        for name in ("mode", "goal", "origin", "start", "duration", "stance", "next_stance", "last_radius", "last_error"):
             setattr(self, name, torch.zeros_like(schedule.height))
 
     def reset(self, ids):
@@ -20,7 +21,7 @@ class SpinCourse:
         self.last_radius[ids] = 0.
         self.last_error[ids] = 0.
 
-    def sample(self, ids, age, ceiling):
+    def sample(self, ids, age, ceiling, height_range):
         s = self.s
         old, mode = self.goal[ids], self.mode[ids]
         new = s.commands[ids, 2]
@@ -28,9 +29,13 @@ class SpinCourse:
         mag = torch.where(capped, ceiling, new.abs())
         # 50% long holds, 20% same-direction changes, 20% ramp, 10% step.
         sign = torch.where(old == 0., new.sign(), torch.where(mode >= .7, -old.sign(), old.sign()))
-        self.stance[ids] = torch.where(old == 0., s.height[ids], self.stance[ids])
-        s.height[ids] = self.stance[ids]
-        s.wave_active[ids] &= mode < .5
+        # Reserve explicit low and nominal holds in both directions.
+        choice = s.random(len(ids))
+        fixed = self.bins[(choice*5.).long().clamp_max(3)].clamp(*height_range)
+        initial = torch.where(choice < .7, fixed, s.height[ids])
+        self.stance[ids] = torch.where(old == 0., initial, self.stance[ids])
+        self.next_stance[ids] = torch.where(self.stance[ids] <= .265, .305, .23).clamp(*height_range)
+        s.wave_active[ids] = (mode >= .4) & (mode < .5)
         self.origin[ids], self.start[ids] = old, age[ids]
         mag = torch.where((mode >= .7) & (old != 0.), old.abs(), mag)
         self.goal[ids] = sign*mag
@@ -45,6 +50,16 @@ class SpinCourse:
         self.spin = s.mask("spin")
         fraction = torch.where(self.duration > 0., (elapsed/self.duration.clamp_min(.01)).clamp(0., 1.), 1.)
         s.commands[:, 2] = torch.where(self.spin, torch.lerp(self.origin, self.goal, fraction), s.commands[:, 2])
+        # 20% of spin lanes practice RMCS height changes at constant RPM.
+        change = self.spin & (self.mode >= .2) & (self.mode < .4)
+        delta = self.next_stance-self.stance
+        returning = elapsed >= 7.
+        elapsed_change = (elapsed-torch.where(returning, 7., 2.)).clamp_min(0.)
+        travel = elapsed_change*self.cfg["height_rate_m_s"]
+        self.height_transition = change & (elapsed >= 2.) & (travel < delta.abs()+.4)
+        offset = delta.sign()*torch.minimum(delta.abs(), travel)
+        new_height = torch.where(returning, self.next_stance-offset, self.stance+offset)
+        s.height.copy_(torch.where(self.spin, torch.where(change, new_height, self.stance), s.height))
         flipped = self.spin & (self.origin*self.goal < 0.)
         self.steady = self.spin & (elapsed >= self.cfg["settle_s"])
         self.reverse = flipped & ~self.steady
@@ -52,7 +67,16 @@ class SpinCourse:
         self.first = self.spin & (self.origin == 0.)
         self.changed = elapsed < 1e-5
 
-    def shape(self, terms, cmd, omega, obj):
+    def shape(self, terms, cmd, omega, obj, height, requested):
+        self.height_error = height-requested
+        self.requested = requested.clone()
+        scaled = self.height_error.abs()/self.cfg["height_width_m"]
+        # Cauchy tracking retains a gradient at 10-17 cm overshoot.
+        gate = 1./(1.+scaled.square())
+        terms["spin_height_hold"] = self.spin*gate
+        terms["spin_height"] = self.spin*(torch.sqrt(1.+scaled.square())-1.)
+        for key in ("track_ang_vel_z", "spin_wide_tracking"):
+            terms[key] = torch.where(self.spin, terms[key]*(.2+.8*gate), terms[key])
         hold = obj.hold
         err = (cmd-omega).abs()
         tilt = torch.maximum(obj.roll.abs(), obj.pitch.abs())
@@ -63,7 +87,7 @@ class SpinCourse:
         cost = .25*core.square()+.6*(err-core)
         terms["track_ang_vel_z_square"] = torch.where(self.spin,
             cost*torch.where(self.reverse, .25, 1.), terms["track_ang_vel_z_square"])
-        terms["spin_capture"] = (self.spin & (cmd.abs()*RPM >= 100.))*stable*torch.exp(-(err/3.).square())
+        terms["spin_capture"] = (self.spin & (cmd.abs()*RPM >= 100.))*stable*gate*torch.exp(-(err/3.).square())
         remaining = (self.goal-omega).abs()
         progress = self.last_error-remaining
         terms["spin_reverse"] = self.reverse*(~self.changed)*(progress.clamp(-1., 1.)*stable- (tilt/6.).square().clamp_max(5.))
@@ -79,14 +103,27 @@ class SpinCourse:
         tilt = torch.maximum(obj.roll.abs(), obj.pitch.abs())
         values = torch.stack((cmd.abs()*RPM, omega*cmd.sign()*RPM, (cmd-omega).abs()*RPM,
             obj.hold.radius, tilt, (tilt > 6.).float(), reward, done.float(),
-            (self.goal-omega).abs()*RPM), 1)
+            (self.goal-omega).abs()*RPM, self.height_error.abs(), self.height_error,
+            (self.height_error.abs() > .03).float(), self.requested), 1)
         labels = ("command_rpm", "along_rpm", "mae_rpm", "radius_m", "tilt_deg",
-                  "over6_fraction", "paid", "terminated_fraction", "goal_mae_rpm")
-        steady = self.steady & ~self.after
+                  "over6_fraction", "paid", "terminated_fraction", "goal_mae_rpm", "height_mae_m",
+                  "height_bias_m", "height_over3cm_fraction", "height_target_m")
+        steady = self.steady & ~self.after & ~self.height_transition & ~self.s.wave_active
+        high = steady & (cmd.abs()*RPM >= 135.)
         masks = dict(steady=steady, at150=steady & (cmd.abs()*RPM >= 149.99),
-                     ramp=self.reverse & (self.duration > 0.), step=self.reverse & (self.duration == 0.),
+                     high_low=high & (self.requested < .27), high_mid=high & (self.requested >= .27) & (self.requested < .35),
+                     high_tall=high & (self.requested >= .35), high_positive=high & (cmd > 0.),
+                     high_negative=high & (cmd < 0.), height_change=self.height_transition,
+                     wave=self.spin & self.s.wave_active, ramp=self.reverse & (self.duration > 0.), step=self.reverse & (self.duration == 0.),
                      post_reverse=self.after, startup=self.first & ~self.steady,
                      same_direction=self.spin & ~self.first & ~self.steady & ~self.reverse)
+        for direction, selected in (("positive", cmd > 0.), ("negative", cmd < 0.)):
+            low = high & selected & (self.requested < .27)
+            prefix = f"Spin/high_low_{direction}/"
+            logs[prefix+"envs"] = low.sum().float()
+            logs[prefix+"height_error_m_sum"] = (self.height_error.abs()*low).sum()
+            logs[prefix+"height_bias_m_sum"] = (self.height_error*low).sum()
+            logs[prefix+"along_rpm_sum"] = (omega*cmd.sign()*RPM*low).sum()
         weights = torch.stack(list(masks.values())).float()
         counts = weights.sum(1)
         totals = weights @ values

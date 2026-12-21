@@ -85,7 +85,15 @@
       2.0
     ],
     "settle_s": 2.0,
-    "cap_probability": 0.35
+    "cap_probability": 0.35,
+    "height_bins_m": [
+      0.23,
+      0.305,
+      0.37,
+      0.42
+    ],
+    "height_rate_m_s": 0.6666666666666666,
+    "height_width_m": 0.035
   },
   "gimbal_scan": {
     "ramp": [
@@ -125,6 +133,48 @@
     "bump_tuck": 1.0,
     "spin_capture": 2.0,
     "spin_return": 1.0,
-    "spin_reverse": 1.0
+    "spin_reverse": 1.0,
+    "spin_height": -1.6,
+    "spin_height_hold": 2.0,
+    "arc_height": -1.1,
+    "motion_roll": -0.8,
+    "motion_roll_rate": -0.35
+  },
+  "cornering": {
+    "basis": "Signed measured forward speed times world yaw rate, with command intent and height-limited bank.",
+    "activation_m_s2": 1.0,
+    "release_m_s2": 0.75,
+    "reference_tau_s": 0.16,
+    "reach_margin_m": 0.003,
+    "reach_scale_m": 0.023,
+    "minimum_wheel_load_bw": 0.22,
+    "reward_weights": {
+      "cornering_leg_reach": -1.4,
+      "cornering_low_wheel_load": -2.0
+    },
+    "evaluation": {
+      "vx_mae_m_s": 0.2,
+      "yaw_mae_rad_s": 0.25,
+      "reach_mae_m": 0.05
+    },
+    "full_bank_m_s2": 2.1,
+    "max_bank_deg": 11.0
+  },
+  "arc_commands": {
+    "probability": 0.65,
+    "min_yaw_rad_s": 0.2,
+    "max_centripetal_m_s2": 2.5,
+    "min_speed_m_s": 0.2,
+    "lanes": "forward, reverse and dash resamples; both yaw signs; requested lateral acceleration magnitude stays within 2.5 m/s^2",
+    "fast": {
+      "minimum_phase_vx_m_s": 1.5,
+      "conditional_probability": 0.55,
+      "speed_fraction_min": 0.8,
+      "lateral_fraction_min": 0.7
+    },
+    "correction_fraction": 0.35,
+    "correction_max_m_s2": 0.7,
+    "entry_s": 0.65,
+    "exit_s": 3.9
   }
 }

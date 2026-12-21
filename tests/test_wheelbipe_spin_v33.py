@@ -101,3 +101,60 @@ def test_scan_neutral_then_periodic():
     scan.apply(q[:, 0]+2., 24999)
     assert (scan.error.abs() <= scan.amplitude_rad).all()
     assert (scan.error.max(0).values > .2).all() and (scan.error.min(0).values < -.2).all()
+
+
+def test_corrections_measured_bank_and_height_limits():
+    from test_wheelbipe_cornering import make_corner
+    c = make_corner(schedule().spec, [True]*7+[False])
+    height = torch.tensor([.305]*5+[.23, .42, .305])
+    age = torch.ones_like(height)
+    cmd = torch.zeros(8, 3)
+    cmd[:, 0] = 2.
+    cmd[:, 2] = torch.tensor([.2, 1., 1., 1., -1., 1.25, -1.25, 1.])
+    measured = torch.tensor([1., .4, -1., 1., -1., 1.25, -1.25, 1.])
+    for _ in range(70):
+        c.begin_interval(cmd, height, age, speed=cmd[:, 0], yaw_rate=measured)
+    assert not c.lean[:3].any() and not c.lean[-1]
+    assert 0. < c.lean[5] < c.lean[3] <= torch.deg2rad(torch.tensor(11.))
+    assert c.lean[4] < c.lean[6] < 0.
+    assert torch.equal(c.height, height)
+    y, radius, width, lo, hi = c.geometry
+    assert ((c.reach >= lo) & (c.reach <= hi)).all()
+    a = c.lean[:, None]
+    reconstructed = (radius+c.reach)*a.cos()+width*a.sin().abs()+y*a.sin()
+    torch.testing.assert_close(reconstructed, height[:, None].expand(-1, 2))
+    cmd[:, 2] = 0.
+    for _ in range(55):
+        c.begin_interval(cmd, height, age, speed=cmd[:, 0], yaw_rate=measured)
+    assert c.lean.abs().max() < .001
+    g = torch.tensor([.6, 0., -.8]).repeat(8, 1)
+    assert c.motion_terms(height, g, -g*10.)["motion_roll_rate"].max() == 0.
+    assert c.motion_terms(height, g, g.roll(1, dims=1))["motion_roll_rate"][0] > 0.
+
+
+def test_spin_height_tracking_and_slew():
+    s = schedule()
+    c = s.spin_course
+    phase = dict(phase_for_update(24999, s.spec), completed_update=24999)
+    ids = s.mask("spin").nonzero().flatten()
+    c.mode[ids] = .3
+
+    def step(t):
+        return s.update_commands(torch.full_like(s.height, t), phase)[1].clone()
+
+    initial = step(0)
+    assert torch.equal(step(2.)[ids], initial[ids])
+    assert (step(2.02)[ids]-initial[ids]).abs().max() <= .01334
+    assert torch.allclose(step(3.)[ids], c.next_stance[ids])
+    assert torch.allclose(step(8.)[ids], initial[ids])
+    z = torch.zeros_like(initial)
+    obj = SimpleNamespace(roll=z, pitch=z, hold=SimpleNamespace(radius=z, valid=z.bool()))
+    terms = {k: z+1 for k in ("position_hold", "spin_wide_tracking", "track_ang_vel_z", "track_ang_vel_z_square")}
+    error = z.clone()
+    error[ids[:3]] = torch.tensor([0., .10, .17])
+    c.shape(terms, z+15., z+15., obj, initial+error, initial)
+    a,b,d = ids[:3]
+    assert terms["spin_capture"][a] > terms["spin_capture"][b] > terms["spin_capture"][d]
+    assert terms["spin_height"][a] < terms["spin_height"][b] < terms["spin_height"][d]
+    assert not terms["spin_height_hold"][~c.spin].any()
+    assert (terms["track_ang_vel_z"][~c.spin] == 1.).all()
