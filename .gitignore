@@ -39,6 +39,8 @@ logs/
 *.bundle
 *.patch
 events.out.tfevents.*
+MUJOCO_LOG.TXT
+session.jsonl
 
 # Markdown belongs in docs/, apart from repository entry points and notices.
 *.md
