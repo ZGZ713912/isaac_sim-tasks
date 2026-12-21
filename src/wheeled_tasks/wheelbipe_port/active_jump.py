@@ -93,6 +93,11 @@ class ActiveJump:
         stage = next(row for row in reversed(self.cfg["stages"]) if row["update"] <= self.schedule.update)
         self.rise_target[ids] = stage["rise_m"]
         self.clear_target[ids] = stage["clear_m"]
+        if high := self.schedule.spec.get("high_jump"):
+            for key, value in (("clearance_m", self.clear_target), ("rise_m", self.rise_target)):
+                low, top = high[key]
+                lesson = low+(top-low)*self.schedule.high_progress[ids]
+                value[ids] = torch.where(self.schedule.high_jump[ids], lesson, value[ids])
         self.hold_share[ids] = stage.get("hold_share", 0.)
         self.target[ids] = stage["target_m"]
         self.push_fraction[ids] = stage["push_fraction"]
@@ -228,7 +233,12 @@ class ActiveJump:
         verified = (supported & v["lesson_buffered"] & ~v["rebounded"] & ~v["height_paid"]
                     & window_closed & launch_valid(v, cfg["launch"]))
         v["height_paid"] |= verified
-        v["interval_height"] += (0.5 * cfg["launch"]["height_bonus"] * v["height_credit"]
+        bonus = cfg["launch"]["height_bonus"]
+        if high := self.schedule.spec.get("high_jump"):
+            # Keep the same hold and buffered-landing gates as the base course.
+            score = (v["apex_clearance"]/self.clear_target).clamp(0., 1.)
+            bonus = bonus + high["extra_bonus"]*self.schedule.high_jump*score.square()
+        v["interval_height"] += (0.5 * bonus * v["height_credit"]
                                  * (hold_event.float() + verified.float()))
         pitch_deg = torch.rad2deg(torch.atan2(-gravity[:, 0], -gravity[:, 2]))
         wy = physics.pitch_rate

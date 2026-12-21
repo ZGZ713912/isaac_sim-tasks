@@ -141,6 +141,13 @@ def validate(spec):
     if "roll_damping" in spec:
         from .roll_damping import validate_roll_damping
         validate_roll_damping(spec["roll_damping"], 1. / spec["feedback_pd_hz"])
+    if "high_jump" in spec:
+        high = spec["high_jump"]
+        if not (0 <= high["ramp"][0] < high["ramp"][1] <= spec["total_updates"]
+                and 0. < high["fraction"] < 1. and 0. < high["extra_bonus"] <= 5.
+                and high["apex_m"][0] < high["apex_m"][1]
+                and all(0. < r < c < h for r,c,h in zip(high["rise_m"], high["clearance_m"], high["apex_m"]))):
+            raise ValueError("Invalid high jump curriculum")
     if "cornering" in spec:
         from .cornering import validate_cornering
         validate_cornering(spec)
@@ -282,6 +289,9 @@ class TaskSchedule:
             self.spin_course = SpinCourse(self)
         self.delay = torch.zeros_like(self.height)
         self.apex = torch.zeros_like(self.height)
+        if "high_jump" in spec:
+            self.high_jump = torch.zeros_like(self.apex, dtype=torch.bool)
+            self.high_progress = torch.zeros_like(self.apex)
         self.drop = torch.zeros_like(self.height)
         self.wave_phase = torch.zeros_like(self.height)
         self.wave_active = torch.zeros(count, device=device, dtype=torch.bool)
@@ -368,6 +378,19 @@ class TaskSchedule:
             low, high = [a+(b-a)*progress for a, b in zip(j[key+"_start_m"], j[key+"_final_m"])]
             return low+(high-low)*self.random(len(ids))
         self.apex[ids] = sample("apex")
+        if high := self.spec.get("high_jump"):
+            start, end = high["ramp"]
+            fraction = min(1., max(0., (update-start)/(end-start)))
+            low, top = high["apex_m"]
+            if self.spec.get("evaluation"):
+                chosen = self.apex[ids] >= top-1.e-6
+                fraction = 1.
+            else:
+                chosen = (self.random(len(ids)) < high["fraction"]) & (update >= start)
+            selected = chosen & self.mask("jump")[ids]
+            self.high_jump[ids] = selected
+            self.high_progress[ids] = fraction
+            self.apex[ids] = torch.where(selected, low+(top-low)*fraction, self.apex[ids])
         self.drop[ids] = sample("air_clearance")
         low, high = j["request_delay_s"]
         self.delay[ids] = low+(high-low)*self.random(len(ids))
@@ -996,6 +1019,9 @@ class JumpObserver:
             self.sequence.course.observe(self, age, air, support, leg_lengths, bilateral_delta,
                                          speed_error, upright, gravity, physics, wheel_clearance)
         apex_ok = drop | (self.peak_height >= s.apex-.025)
+        if "high_jump" in s.spec:
+            # Both wheel bottoms at the same physical apex, never a union of peaks.
+            apex_ok &= ~s.high_jump | (self.sequence.values["apex_clearance"] >= self.sequence.course.clear_target)
         if s.has_platform:
             # A step jump counts only once both wheels are supported on top;
             # the edge itself enforces the clearance instead of an apex gate.

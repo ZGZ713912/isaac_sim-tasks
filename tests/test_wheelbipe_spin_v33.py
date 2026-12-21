@@ -158,3 +158,37 @@ def test_spin_height_tracking_and_slew():
     assert terms["spin_height"][a] < terms["spin_height"][b] < terms["spin_height"][d]
     assert not terms["spin_height_hold"][~c.spin].any()
     assert (terms["track_ang_vel_z"][~c.spin] == 1.).all()
+
+
+def test_high_jump_stage_and_bilateral_apex():
+    from wheeled_tasks.wheelbipe_port.mixed_curriculum import JumpObserver
+    from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid
+    from test_wheelbipe_jump_v8 import tick
+
+    s = schedule()
+    ids = torch.arange(len(s.role))
+    o = JumpObserver(s, .005, torch.full_like(s.height, 23.))
+    seq = o.sequence
+    s.reset(ids, 14999)
+    assert not s.high_jump.any()
+    for update, apex, clearance in [(15000, .62, .30), (18000, .6625, .35), (21000, .705, .40)]:
+        s.reset(ids, update)
+        o.reset(ids)
+        high = s.high_jump
+        assert high.any() and not high[~s.mask("jump")].any()
+        assert torch.allclose(s.apex[high], torch.full_like(s.apex[high], apex))
+        assert torch.allclose(seq.course.clear_target[high], torch.full_like(s.apex[high], clearance))
+    physics = tick(s, o)
+    o.flown[high] = True
+    o.apex_seen[high] = True
+    empty = torch.zeros_like(high)
+    legs = s.height.new_full((len(ids), 2), .2)
+    for pair in ([.43, .39], [.40, .45]):
+        seq.after_observe(o, empty, empty, legs, torch.tensor(pair).expand_as(legs), physics)
+    assert (seq.values["apex_clearance"][high] == .39).all()
+    assert (seq.values["max_wheel_clearance"][high] == .40).all()
+    seq.record_outcomes(o, high, empty)
+    assert seq.metrics()["JumpSequence/jump/high_40cm_fraction"] == 0.
+    grid = scenario_grid("jump_retention", tasks=s.tasks, high_apex=.705)
+    assert sum(cell.get("apex") == .705 for cell in grid) == 5
+    assert specification(REAL2SIM_V33_PROFILE, 12500)["high_jump"]["ramp"] == [7500,10500]
