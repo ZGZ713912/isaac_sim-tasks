@@ -283,6 +283,11 @@ def _load_v25(spec, root):
         fric.get("scale_range"), "leg_friction.scale_range", fric.get("nominal_scale", 1.))
 
     params = spec["leg_feedback"]["real_parameters"]
+    if "velocity_relative_delay_ms" in params:
+        row = params["velocity_relative_delay_ms"]
+        lo, hi = row["range"]
+        if not 0. <= lo <= row["nominal"] <= hi <= spec["physics_dt_s"] * 1000:
+            raise ValueError("Velocity-only delay must fit one physics step")
     for name in ("velocity_filter_tau_ms", "feedback_age_ms", "actuation_delay_ms"):
         row = params[name]
         low, high = row["range"]
@@ -851,6 +856,8 @@ class LegFeedbackTiming:
                 self.torque_decay = decay
         self.motor = DelayedMotor(self.actuation_ticks, self.torque_tc_ms, physics_dt) if segmented else None
         self.filtered = torch.zeros(count, 4, device=device)
+        self.relative_ms = draw(p["velocity_relative_delay_ms"]) if "velocity_relative_delay_ms" in p else None
+        self.relative_ticks = None if self.relative_ms is None else self.relative_ms * (.001 / physics_dt)
         self.history_q = torch.zeros(3, count, 4, device=device)  # index 0 newest
         self.history_v = torch.zeros_like(self.history_q)
         self.history_torque = torch.zeros(int(MAX_ACTUATION_TICKS) + 1, count, 4, device=device)
@@ -909,15 +916,20 @@ class LegFeedbackTiming:
         """True leg state -> (q_meas, dq_meas) used by the PD."""
         q = self.quantize_position(q)
         self._seed(q, dq)
-        self.filtered += self.alpha*(dq-self.filtered)
+        previous = self.filtered
+        self.filtered = previous + self.alpha*(dq-previous)
+        measured = self.filtered if self.relative_ticks is None else torch.lerp(
+            self.filtered, previous, self.relative_ticks)
         self.history_q = torch.cat((q[None], self.history_q[:-1]))
-        self.history_v = torch.cat((self.filtered[None], self.history_v[:-1]))
+        self.history_v = torch.cat((measured[None], self.history_v[:-1]))
         return (self.interpolate(self.history_q, self.feedback_ticks),
                 self.quantize(self.interpolate(self.history_v, self.feedback_ticks)))
 
     def observe(self, dq):
         """Policy-boundary DM velocity from the current true state, uncommitted."""
         peek = self.filtered+self.alpha*(dq-self.filtered)
+        if self.relative_ticks is not None:
+            peek = torch.lerp(peek, self.filtered, self.relative_ticks)
         w = self.observation_ticks
         value = self.quantize((1.-w)*peek+w*self.history_v[0])
         return torch.where(self.pending[:, None], self.quantize(dq), value)
@@ -943,6 +955,8 @@ class LegFeedbackTiming:
         result = dict(velocity_filter_tau_ms=stats(self.tau_ms), feedback_age_ms=stats(self.age_ms),
                       actuation_delay_ms=stats(self.act_ms), feedback_delay_ticks=stats(self.feedback_ticks),
                       actuation_delay_ticks=stats(self.actuation_ticks), velocity_quantum_rad_s=self.quantum)
+        if self.relative_ms is not None:
+            result["velocity_relative_delay_ms"] = stats(self.relative_ms)
         if self.per_side_delay:
             result["per_side_delay"] = True
         if isinstance(self.torque_tc_ms, torch.Tensor):
