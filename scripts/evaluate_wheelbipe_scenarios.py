@@ -58,7 +58,7 @@ def main():
     no_platform_profiles = ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", *FLAT_MOTION_PROFILES)
     step_up_profiles = ("foundation-jump-v15", "foundation-jump-v20")
     if a.suite == "jump_retention" and a.training_profile not in ("foundation-jump-v28", "foundation-jump-v29", "foundation-jump-v30", "foundation-jump-v31", "foundation-jump-v32", "foundation-jump-v33"):
-        p.error("jump_retention requires the V28, V29, V30 or V31 ten-task profile")
+        p.error("jump_retention requires a V28 through V33 profile")
     if a.suite == "step_up" and a.training_profile not in step_up_profiles:
         p.error("The chassis-first step-up suite requires foundation-jump-v15 or foundation-jump-v20")
     if a.suite == "balls" and a.training_profile in RIGID_PROFILES:
@@ -109,6 +109,7 @@ def evaluate_suite(a):
     if "step_up" in spec.get("platform", {}) and a.suite != "step_up":
         tasks = [task for task in tasks if task != "platform"]
     grid = scenario_grid(a.suite,update=a.course_update,tasks=tasks,
+        high_apex=spec["high_jump"]["apex_m"][1] if "high_jump" in spec and not a.reference_summary else None,
         step_down_cfg=spec.get("step_down") if "step_down" in spec and a.training_profile in FLAT_MOTION_PROFILES else None)
     if not grid:
         raise ValueError(f"{a.training_profile} has no tasks in the {a.suite} scenario suite")

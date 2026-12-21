@@ -15,7 +15,7 @@ def wilson_lower(successes, count):
     return (p+z*z/(2*count)-z*math.sqrt(p*(1-p)/count+z*z/(4*count*count)))/(1+z*z/count)
 
 
-def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None):
+def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None, high_apex=None):
     cells = []
     def add(kind,task,**kw):
         cells.append(dict(kind=kind,task=task,**kw))
@@ -59,7 +59,8 @@ def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None):
             add("spin_hold", "spin", command=[0., 0., sign*100*math.pi/30], height=.305)
         add("step_down", "step_down", rise=.20, speed=1., yaw_deg=0, height=.305)
         add("airborne", "airborne", command=[0., 0., 0.], height=.305, drop_m=.12)
-        for speed, apex in itertools.product((0., -.5, .5, -2., 2.), (.49, .55, .62)):
+        heights = (.49, .55, .62) if high_apex is None else (.49, .55, .62, high_apex)
+        for speed, apex in itertools.product((0., -.5, .5, -2., 2.), heights):
             add("jump", "jump", command=[speed, 0., 0.], height=.305, apex=apex)
     elif suite == "flat_jump":
         for speed, apex in itertools.product((0., -.5, .5), (.43, .48)):
@@ -282,6 +283,8 @@ class ScenarioRecorder:
                     if c["cell"]["kind"] == "jump" and "launch_quality" in seq:
                         for key in ("strict_ready", "height_reached", "rebounded"):
                             row[key] = bool(seq[key][i])
+                        if "apex_clearance" in seq:
+                            row["apex_clearance"] = float(seq["apex_clearance"][i])
                         row["high_jump_success"] = row["jump_success"] and row["height_reached"]
                         for key in ("release_momentum", "release_pitch", "release_rate", "flight_pitch",
                                     "touch_pitch", "launch_quality"):
@@ -402,6 +405,11 @@ class ScenarioRecorder:
             metrics.update(confirmed_flight_episodes=sum(r["confirmed_flight"] for r in rows),
                            wheel_landing_episodes=sum(r["wheel_landing"] for r in rows))
             flight = [r for r in rows if r["confirmed_flight"]]
+            if rows and "apex_clearance" in rows[0]:
+                metrics["apex_clearance_mean_m"] = sum(r["apex_clearance"] for r in rows)/len(rows)
+                metrics["clear_40cm_fraction"] = sum(r["apex_clearance"] >= .40 for r in rows)/len(rows)
+                metrics["clear_40cm_stable_fraction"] = sum(
+                    r["apex_clearance"] >= .40 and r["jump_success"] for r in rows)/len(rows)
             if rows and "launch_quality" in rows[0]:
                 for key in ("strict_ready", "height_reached", "rebounded", "high_jump_success"):
                     metrics[key+"_episodes"] = sum(r[key] for r in rows)

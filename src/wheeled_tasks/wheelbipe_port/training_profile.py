@@ -257,6 +257,8 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
     if len(set(starts)) != len(starts) or max(starts) >= course_updates:
         raise ValueError("Course budget is too short to retain every phase")
     spec["special_mode_starts"] = {key:scale(value) for key,value in spec["special_mode_starts"].items()}
+    if "high_jump" in spec:
+        spec["high_jump"]["ramp"] = list(map(scale, spec["high_jump"]["ramp"]))
     if "gimbal_scan" in spec:
         spec["gimbal_scan"]["ramp"] = list(map(scale, spec["gimbal_scan"]["ramp"]))
     if "spin_curriculum" in spec:
