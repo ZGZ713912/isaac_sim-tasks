@@ -1,0 +1,31 @@
+{
+  "schema": "wheelbipe-coupled-real2sim-v34",
+  "base_profile": "foundation-jump-v33",
+  "jump_overrides": {
+    "moving_jump": {
+      "maximum_vx_m_s": 2.7
+    }
+  },
+  "fast_forward_jump": {
+    "ramp": [
+      12000,
+      19000
+    ],
+    "fraction": 0.35,
+    "speed_start_m_s": 2.0,
+    "speed_final_m_s": 2.7,
+    "focus_speed_m_s": 2.5,
+    "focus_fraction": 0.5,
+    "ceiling_fraction": 0.25,
+    "runup_s": [
+      1.8,
+      2.2
+    ],
+    "release_tolerance_m_s": 0.25,
+    "touch_tolerance_m_s": 0.35,
+    "tracking_width_m_s": 0.4
+  },
+  "terrain_reward_weights_overrides": {
+    "fast_jump_speed_error": -1.25
+  }
+}
