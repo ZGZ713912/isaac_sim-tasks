@@ -127,6 +127,8 @@ class TerrainSchedule:
             widths = torch.tensor(self.spec["bump"]["strip_widths_m"], device=z.device)
             rank = self.rank["bump"].clamp_min(0)
             self.strip_widths = widths[(rank[:, None]+torch.arange(4, device=z.device)) % len(widths)]
+            side = 1.-2.*((rank[:, None]+torch.arange(4, device=z.device)) % 2)
+            self.strip_offsets = side*self.spec["bump"].get("side_offset_m", 0.)
             self.strip_starts = torch.full_like(self.strip_widths, self.spec["bump"]["first_strip_x_m"])
             self.strip_starts[:, 1:] += (self.strip_widths[:, :-1]+self.spec["bump"]["gap_m"]).cumsum(-1)
 
@@ -140,7 +142,8 @@ class TerrainSchedule:
         u = self.s.update if update is None else update
         if "slope" not in self.ids:
             return dict(slope=0., step_down=unlocked_limit(u, self.spec["step_down"], "height_m"),
-                        bump=0., spin_rpm=0., jump_probability=0., jump_angle=0., coverage=0.)
+                        bump=unlocked_limit(u, self.spec["bump"], "height_m") if "bump" in self.ids else 0.,
+                        spin_rpm=0., jump_probability=0., jump_angle=0., coverage=0.)
         p = self.spec["slope"]
         j = p["jump"]
         coverage = 0.
@@ -286,6 +289,8 @@ class TerrainSchedule:
         c = self.spec["step_down"]
         inside = (xy[..., 0] >= 0) & (xy[..., 0] <= c["box_length_m"]) & (xy[..., 1].abs() <= c["box_width_m"]/2)
         lane = (self.s.mask("step_down") & self.active).reshape(shape)
+        if self.spec.get("bump", {}).get("side_offset_m"):
+            height += self.bump_strip_height(xy.reshape(len(xy), -1, 2)).reshape_as(height)
         return torch.where(lane & inside, self.terrain_height.reshape(shape), height)
 
     def bump_windows(self, xy, margin=0.):
@@ -294,7 +299,7 @@ class TerrainSchedule:
         cross = (xy*torch.stack((-normal[:, 1], normal[:, 0]), -1)[:, None]).sum(-1)
         inside = ((along[..., None] >= self.strip_starts[:, None]-margin)
             & (along[..., None] <= (self.strip_starts+self.strip_widths)[:, None]+margin)
-            & (cross[..., None].abs() <= self.spec["bump"]["strip_length_m"]/2))
+            & ((cross[..., None]-self.strip_offsets[:, None]).abs() <= self.spec["bump"]["strip_length_m"]/2))
         return inside & (self.s.mask("bump") & self.active)[:, None, None]
 
     def bump_strip_height(self, xy):

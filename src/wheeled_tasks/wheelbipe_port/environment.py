@@ -32,7 +32,8 @@ class MappedArticulation(Articulation):
     """Expose semantic names without changing a CAD frame, axis, or USD joint."""
     @property
     def joint_names(self):
-        return [JOINT_ALIASES[n] for n in super().joint_names]
+        aliases = JOINT_ALIASES | {"M_joint1": "gimbal_yaw_joint", "M_joint2": "gimbal_pitch_joint"}
+        return [aliases[n] for n in super().joint_names]
 
     @property
     def body_names(self):
@@ -55,6 +56,12 @@ class WheelbipePortEnv(WheelbipeV14Env):
     def __init__(self, cfg, *args, **kwargs):
         from wheeled_tasks.chassis.identified_wheel_response import IdentifiedWheelResponse
 
+        if (getattr(cfg, "port_mixed_spec", None) or {}).get("gimbal_scan"):
+            from isaaclab.actuators import IdealPDActuatorCfg
+            cfg.robot_cfg.spawn.usd_path = str(BUNDLE/"robot_gimbal_free.usda")
+            cfg.robot_cfg.actuators["scan"] = IdealPDActuatorCfg(
+                joint_names_expr=["gimbal_.*_joint"], stiffness=0., damping=0.,
+                effort_limit=10., effort_limit_sim=10., velocity_limit_sim=100.)
         self._port_ready = False
         self._port_reset_q = None
         self.leg_transmission = None

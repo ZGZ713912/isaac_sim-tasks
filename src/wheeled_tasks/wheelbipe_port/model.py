@@ -82,6 +82,10 @@ class ResetLookup:
             raise ValueError("Reset lookup belongs to a different CAD model")
         self.torch = torch
         self.names = table["joint_names"]
+        if "M_joint1" in joint_names:
+            self.names.extend(["M_joint1", "M_joint2"])
+            for row in table["positions"]:
+                row.extend([0., 0.])
         self.native_order = [self.names.index(n) for n in joint_names]
         self.rows = torch.tensor(table["positions"], device=device, dtype=torch.float32)
         self.sides = table["sides"]

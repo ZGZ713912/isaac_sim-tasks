@@ -46,10 +46,11 @@ class TerrainEnvironmentMixin:
                     c,h,yaw = s.spec[task],float(t.terrain_height[i]),float(t.bump_yaw[i])
                     for k in range(4):
                         width = float(t.strip_widths[i,k]); along = float(t.strip_starts[i,k])+width/2
+                        side = float(t.strip_offsets[i,k])
                         cfg = sim_utils.CuboidCfg(size=(width,c["strip_length_m"],h),
                             collision_props=sim_utils.CollisionPropertiesCfg(),physics_material=material)
                         cfg.func(path+f"/Bump_{k}",cfg,
-                            translation=tuple((offset+offset.new_tensor([along*math.cos(yaw),along*math.sin(yaw),h/2])).tolist()),
+                            translation=tuple((offset+offset.new_tensor([along*math.cos(yaw)-side*math.sin(yaw),along*math.sin(yaw)+side*math.cos(yaw),h/2])).tolist()),
                             orientation=(math.cos(yaw/2),0.,0.,math.sin(yaw/2)))
         if "balls" in t.ids:
             from .ball_field import BallField
@@ -125,15 +126,22 @@ class TerrainEnvironmentMixin:
             slip = (rolling_speed-(center_velocity[...,:2]*heading[:,None]).sum(-1)).abs().mean(-1)
         _,com_vz = self._com_state()
         root_xy = data.root_pos_w[:,:2]-self.terrain.env_origins[:,:2]
+        power = None
+        if self.cfg.port_mixed_spec.get("bump", {}).get("side_offset_m"):
+            legs = (0, 1, 3, 4)
+            dq = data.joint_vel[:, [self.motor_ids[i] for i in legs]]
+            power = (self.motor_effort[:, legs]*dq).reshape(-1, 2, 2).sum(-1)
         self.terrain_objectives.observe(age,root_xy,xy,bottom,support,force_z,height,
             data.root_lin_vel_w[:,2],data.projected_gravity_b,speed,self.command[:,0],nonwheel,
-            com_vz,slip,self.jump_observer,leg_reach=leg_reach)
+            com_vz,slip,self.jump_observer,leg_reach=leg_reach,leg_power=power)
 
     def _log_v9_terrain(self, logs):
         from .terrain_curriculum import STAND,SPIN,DRIVE,JUMP
         s,t,o = self.task_schedule,self.task_schedule.terrain,self.terrain_objectives
         from .diagnostics import level_statistics
         difficulty = torch.where(s.mask("jump"),s.apex,0.)
+        if s.spin_course is not None:
+            difficulty = torch.where(s.mask("spin"), self.command[:, 2].abs()*(30./math.pi), difficulty)
         if s.has_platform:
             difficulty = torch.where(s.mask("platform"),s.rise,difficulty)
         difficulty = torch.where(s.mask("slope"),torch.rad2deg(t.slope_angle)*t.active,difficulty)
@@ -184,6 +192,12 @@ class TerrainEnvironmentMixin:
         if o.bump is not None:
             bump,mask = o.bump,s.mask("bump")
             logs["Mixed/bump/height_limit_m"] = scalar(limits["bump"])
+            if bump.unilateral:
+                for side, side_mask in (("left", t.strip_offsets > 0), ("right", t.strip_offsets < 0)):
+                    logs[f"Bump/{side}_passed"] = (bump.passed_now & side_mask).sum().float()
+                    logs[f"Bump/{side}_attempts"] = (bump.done_now & side_mask).sum().float()
+                    logs[f"Bump/{side}_tuck_m_sum"] = (bump.peak_tuck*bump.done_now*side_mask).sum()
+                    logs[f"Bump/{side}_work_J_sum"] = (bump.work*bump.done_now*side_mask).sum()
             logs["Mixed/bump/strip_success_count_per_step"] = bump.success_count.sum()
             logs["Mixed/bump/strip_failure_count_per_step"] = bump.failure_count.sum()
             logs["Mixed/bump/window_tilt_max_deg_mean"] = bump.max_tilt[mask].amax(-1).mean()
