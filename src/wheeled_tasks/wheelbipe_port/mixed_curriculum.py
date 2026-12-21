@@ -141,6 +141,20 @@ def validate(spec):
     if "roll_damping" in spec:
         from .roll_damping import validate_roll_damping
         validate_roll_damping(spec["roll_damping"], 1. / spec["feedback_pd_hz"])
+    if "fast_forward_jump" in spec:
+        fast = spec["fast_forward_jump"]
+        low, high = fast["speed_start_m_s"], fast["speed_final_m_s"]
+        start, end = fast["ramp"]
+        if not (0 <= start < end <= spec["total_updates"]
+                and 0. < fast["fraction"] < 1.
+                and 0. < low <= fast["focus_speed_m_s"] <= high
+                and high <= spec["jump"]["moving_jump"]["maximum_vx_m_s"]
+                and high <= max(row["vx_max_m_s"] for row in spec["phases"])
+                and 0. < fast["focus_fraction"] + fast["ceiling_fraction"] <= 1.
+                and 0. <= fast["focus_fraction"] <= 1. and 0. <= fast["ceiling_fraction"] <= 1.
+                and 0. < fast["runup_s"][0] <= fast["runup_s"][1] < spec["jump"]["outcome_seconds"]-1.5
+                and all(0. < fast[key] for key in ("release_tolerance_m_s", "touch_tolerance_m_s", "tracking_width_m_s"))):
+            raise ValueError("Invalid fast forward jump curriculum")
     if "high_jump" in spec:
         high = spec["high_jump"]
         if not (0 <= high["ramp"][0] < high["ramp"][1] <= spec["total_updates"]
@@ -289,6 +303,8 @@ class TaskSchedule:
             self.spin_course = SpinCourse(self)
         self.delay = torch.zeros_like(self.height)
         self.apex = torch.zeros_like(self.height)
+        if "fast_forward_jump" in spec:
+            self.fast_jump_vx = torch.zeros_like(self.height)
         if "high_jump" in spec:
             self.high_jump = torch.zeros_like(self.apex, dtype=torch.bool)
             self.high_progress = torch.zeros_like(self.apex)
@@ -428,6 +444,8 @@ class TaskSchedule:
                 self.post_jump_commands[jump_ids, 0] = vx_lo + (vx_hi - vx_lo) * self.random(len(jump_ids))
                 self.post_jump_commands[jump_ids, 2] = wz_lo + (wz_hi - wz_lo) * self.random(len(jump_ids))
                 self.post_jump_height[jump_ids] = h_lo + (h_hi - h_lo) * self.random(len(jump_ids))
+        if "fast_forward_jump" in self.spec:
+            self._reset_fast_jump(ids, update)
         if (mhw := self.spec.get("moving_height_wave")) is not None:
             motion_mask = torch.zeros(len(ids), device=self.device, dtype=torch.bool)
             for tname in mhw["motion_tasks"]:
@@ -461,6 +479,37 @@ class TaskSchedule:
                     a,b = self.spec["slope"]["jump"]["request_delay_s"]
                     self.delay[selected] = a+(b-a)*self.random(len(selected))
                     self.terrain.speed[selected] = cell["speed"]
+
+    def _reset_fast_jump(self, ids, update):
+        cfg = self.spec["fast_forward_jump"]
+        self.fast_jump_vx[ids] = 0.
+        lanes = ids[self.mask("jump")[ids]]
+        if not len(lanes):
+            return
+        evaluation = self.spec.get("evaluation")
+        if evaluation:
+            command = evaluation["cell"].get("command")
+            if evaluation["target"] != "jump" or command is None or not evaluation["cell"].get("fast_forward"):
+                return
+            self.fast_jump_vx[lanes] = command[0]
+        else:
+            start, end = cfg["ramp"]
+            if update < start:
+                return
+            progress = min(1., (update-start)/(end-start))
+            low, high = cfg["speed_start_m_s"], cfg["speed_final_m_s"]
+            ceiling = low+(high-low)*progress
+            lanes = lanes[self.random(len(lanes)) < cfg["fraction"]]
+            draw = self.random(len(lanes))
+            speed = low+(ceiling-low)*self.random(len(lanes))
+            speed = torch.where(draw < cfg["focus_fraction"],
+                                min(ceiling, cfg["focus_speed_m_s"]), speed)
+            speed = torch.where(draw >= 1.-cfg["ceiling_fraction"], ceiling, speed)
+            self.fast_jump_vx[lanes] = speed
+        lo, hi = cfg["runup_s"]
+        self.delay[lanes] = lo+(hi-lo)*self.random(len(lanes))
+        # Keep the speed command throughout the jump and recovery interval.
+        self.handover_active[lanes] = False
 
     def _reset_platform(self, ids, update):
         """Episode mode, speed, reference, run-up and start pose; terrain never drives the request."""
@@ -685,6 +734,10 @@ class TaskSchedule:
                 self.commands[ids, 0] = torch.where(plat, platform_speed, self.commands[ids, 0])
                 self.height[ids[plat]] = self.spec["jump"]["standing_height_m"]
                 hold = torch.where(plat, 1e3, hold)
+            if "fast_forward_jump" in self.spec:
+                fast = self.fast_jump_vx[ids] > 0.
+                self.commands[ids, 0] = torch.where(fast, self.fast_jump_vx[ids], self.commands[ids, 0])
+                hold = torch.where(fast, 1e3, hold)
             self.next_sample[ids] = age[ids]+hold
             if self.spin_course is not None:
                 self.spin_course.sample(ids[spin], age, spinmax, phase["height_range_m"])
@@ -1045,6 +1098,13 @@ class JumpObserver:
             if self.sequence.course is not None:
                 from .launch import launch_valid
                 tuck_ok &= ~jump_lane | launch_valid(self.sequence.values, self.sequence.course.cfg["launch"])
+        if "fast_forward_jump" in s.spec:
+            measured = self.sequence.values
+            fast = s.fast_jump_vx > 0.
+            cfg = s.spec["fast_forward_jump"]
+            speed_ok = ((measured["fast_release_vx"]-s.fast_jump_vx).abs() <= cfg["release_tolerance_m_s"])
+            speed_ok &= ((measured["fast_touch_vx"]-s.fast_jump_vx).abs() <= cfg["touch_tolerance_m_s"])
+            tuck_ok &= ~fast | speed_ok
         success = (eligible & ~self.succeeded & ~self.failed & apex_ok
                     & (self.stable_time >= j["landing_hold_seconds"]-1e-7) & tuck_ok)
         self.success_event |= success
