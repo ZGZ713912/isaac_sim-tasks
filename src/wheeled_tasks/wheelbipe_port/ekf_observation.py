@@ -4,8 +4,8 @@ Models the actual chassis IMU signal chain in RMCS (commit 52261536,
 ``wheel_leg.cpp:118-131``, ``bmi088_ekf.hpp``, ``imu_ekf.hpp``, ``imu_lever_arm.hpp``):
 - 16-bit BMI088 quantization & clipping (+/-2000 deg/s, +/-6 g), gyro scale-factor
   error, zero-mean episode-reset gyro bias walk, and accel zero-g bias.
-- Two-stage cascaded backward-Euler gyro low-pass filter (``gyro_filter_tau_ms``),
-  introducing exact ~2*tau phase lag and high-frequency attenuation on policy gyro.
+- Configurable backward-Euler gyro filter (``gyro_filter_tau_ms``),
+  bypassed at zero tau for the V32 chassis and policy gyro.
 - Sensor lever-arm specific force at ``z = -0.124 m`` plus per-env XY/Z offset
   mismatch, compensated by RMCS's 25 ms filtered angular-acceleration estimate
   (leaving realistic transient pitch-oscillation and spin centripetal residuals).
@@ -96,6 +96,18 @@ class EkfImuObservation:
         alpha_tau_s = self.alpha_tau_ms * 1e-3
         self.alpha_lpf_alpha = self.dt / (alpha_tau_s + self.dt)
 
+        # RMCS differentiates successive gyro samples, then applies backward Euler.
+        # Under linear interpolation the derivative is constant over the substeps.
+        self.lever_substeps = 1
+        if "lever_arm_sample_hz" in cfg:
+            steps = self.dt * cfg["lever_arm_sample_hz"]
+            if steps < 1 or not float(steps).is_integer():
+                raise ValueError("Lever-arm sample rate must divide the physics interval")
+            self.lever_substeps = int(steps)
+            h = self.dt / self.lever_substeps
+            self.alpha_lpf_alpha = 1. - (alpha_tau_s / (alpha_tau_s + h)) ** self.lever_substeps
+        self.first_derivative = torch.ones(count, dtype=torch.bool, device=device)
+
         self.obs_delay_ms = draw(cfg["observation_delay_ms"])
         self.obs_delay_ticks = (self.obs_delay_ms * 1e-3 / self.dt).clamp(0., float(MAX_IMU_DELAY_TICKS))
 
@@ -141,6 +153,7 @@ class EkfImuObservation:
         self._env_ids = torch.arange(count, device=device, dtype=torch.long)
 
         # Live diagnostics for TensorBoard logging.
+        self.last_lever_residual = torch.zeros(count, 3, device=device)
         self.last_gate_accept = torch.ones(count, dtype=torch.bool, device=device)
         self.last_gravity_error_deg = torch.zeros(count, device=device)
 
@@ -148,6 +161,7 @@ class EkfImuObservation:
         self.pending[env_ids] = True
         self.bias_drift[env_ids] = 0.
         self.alpha_filt[env_ids] = 0.
+        self.last_lever_residual[env_ids] = 0.
         self.p[env_ids] = self.p_ss[env_ids]
 
     def _seed_indices(self, ids, root_lin_vel_w, omega_true, omega_meas, grav_true_m):
@@ -155,6 +169,7 @@ class EkfImuObservation:
         self.prev_omega_true[ids] = omega_true[ids]
         self.gyro_stages_buf[:, ids] = omega_meas[ids]
         self.prev_gyro_filt[ids] = omega_meas[ids]
+        self.first_derivative[ids] = True
         self.alpha_filt[ids] = 0.
         self.bias_drift[ids] = 0.
         z0 = F.normalize(-grav_true_m[ids] + self.accel_bias_g[ids], dim=-1)
@@ -227,7 +242,7 @@ class EkfImuObservation:
             accel_raw_g.clamp(-self.accel_full_scale_g, self.accel_full_scale_g) / self.accel_quantum_g
         ) * self.accel_quantum_g
 
-        # RMCS 2-stage cascaded backward-Euler gyro LPF.
+        # RMCS configurable backward-Euler gyro LPF.
         stage_in = omega_meas
         for idx in range(self.gyro_stages):
             updated = self.gyro_stages_buf[idx] + self.gyro_lpf_alpha * (stage_in - self.gyro_stages_buf[idx])
@@ -239,11 +254,18 @@ class EkfImuObservation:
         d_omega_filt = (gyro_filt - self.prev_gyro_filt) / self.dt
         self.prev_gyro_filt.copy_(gyro_filt)
         alpha_next = self.alpha_filt + self.alpha_lpf_alpha * (d_omega_filt - self.alpha_filt)
+        if self.lever_substeps > 1:
+            alpha_next = torch.where(self.first_derivative[:, None], d_omega_filt, alpha_next)
+            self.first_derivative = (self.first_derivative & ~running) | saturated
         alpha_next = torch.where(saturated[:, None], torch.zeros_like(alpha_next), alpha_next)
         self.alpha_filt = torch.where(running[:, None], alpha_next, self.alpha_filt)
         f_corr = (accel_meas_g * GRAVITY_MPS2
                   - torch.cross(self.alpha_filt, self.r_nom, dim=-1)
                   - torch.cross(gyro_filt, torch.cross(gyro_filt, self.r_nom, dim=-1), dim=-1))
+        if self.lever_substeps > 1:
+            # Exclude accelerometer noise/bias from the modeled lever-arm error.
+            residual = (f_sensor - f_origin_m) + (f_corr - accel_meas_g * GRAVITY_MPS2)
+            self.last_lever_residual = torch.where(running[:, None], residual, 0.)
         a_corr_g = f_corr / GRAVITY_MPS2
 
         # RMCS ImuEkf: gyro predict (unfiltered omega_meas) + chi-square gated accel update.
@@ -297,6 +319,7 @@ class EkfImuObservation:
         return {
             "model": self.cfg["model"],
             "gyro_filter_stages": self.gyro_stages,
+            "lever_substeps": self.lever_substeps,
             "gyro_filter_tau_ms": stats(self.gyro_tau_ms),
             "observation_delay_ms": stats(self.obs_delay_ms),
             "angular_acceleration_filter_tau_ms": stats(self.alpha_tau_ms),

@@ -1,6 +1,7 @@
 {
   "schema": "wheelbipe-coupled-real2sim-v32",
   "base_profile": "foundation-jump-v31",
+  "real2sim": "contracts/wheelbipe_real2sim_v32.json",
   "jump_overrides": {
     "sequence_objective": {
       "push_payment": "Peak of new upward speed under sustained bilateral support, bounded by net impulse and positive motor work",
