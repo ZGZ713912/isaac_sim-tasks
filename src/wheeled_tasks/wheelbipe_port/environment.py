@@ -799,6 +799,9 @@ class WheelbipePortEnv(WheelbipeV14Env):
             if getattr(self, "jump_pd_scheduler", None) is not None:
                 logs["Port/pd_jump_blend_mean"] = self.jump_pd_scheduler.blend.mean()
             if getattr(self, "ekf_imu", None) is not None:
+                if self.ekf_imu.lever_substeps > 1:
+                    logs["Port/imu_ekf/lever_residual_rms_m_s2"] = (
+                        self.ekf_imu.last_lever_residual.square().sum(dim=1).mean().sqrt())
                 logs["Port/imu_ekf/gravity_error_deg_mean"] = self.ekf_imu.last_gravity_error_deg.mean()
                 logs["Port/imu_ekf/accel_gate_accept_fraction"] = self.ekf_imu.last_gate_accept.float().mean()
         return observations

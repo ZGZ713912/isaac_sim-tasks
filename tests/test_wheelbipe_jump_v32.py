@@ -14,7 +14,7 @@ from test_wheelbipe_jump_v8 import tick
 def test_profile_and_lane_isolation():
     old, new = (specification(name) for name in (REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE))
     validate(new)
-    for key in old.keys() - {"schema", "status", "base_profile", "changes", "jump"}:
+    for key in old.keys() - {"schema", "status", "base_profile", "changes", "jump", "real2sim"}:
         assert old[key] == new[key], key
     cfg = fake_cfg()
     configure_profile(cfg, REAL2SIM_V32_PROFILE)
