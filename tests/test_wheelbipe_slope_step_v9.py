@@ -450,3 +450,12 @@ def test_grouped_logging_respects_explicit_deterministic_cuda_mode():
         assert torch.are_deterministic_algorithms_enabled()
     finally:
         torch.use_deterministic_algorithms(previous,warn_only=warn_only)
+
+
+def test_masked_mean_retains_selected_values_without_empty_compaction():
+    from wheeled_tasks.wheelbipe_port.diagnostics import masked_mean
+
+    values = torch.tensor([[2., 4.], [float("nan"), float("inf")], [6., 8.]])
+    mask = torch.tensor([True, False, True])
+    torch.testing.assert_close(masked_mean(values, mask), values[mask].mean())
+    assert torch.isnan(masked_mean(values, torch.zeros_like(mask)))

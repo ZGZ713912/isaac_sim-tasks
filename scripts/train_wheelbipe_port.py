@@ -64,6 +64,8 @@ def main():
     parser.add_argument("--headless",action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--steps",type=int,default=500)
+    parser.add_argument("--profile-sampling", action="store_true",
+        help="Preflight only: record four steady policy steps after four warmup steps")
     parser.add_argument("--randomization-profile",default="requested")
     parser.add_argument("--randomization-strength",type=float,default=1.)
     parser.add_argument("--training-profile",choices=("legacy", *PROFILE_PATHS),default="legacy")
@@ -188,6 +190,8 @@ def main():
         parser.error("--resume requires a pinned managed session; legacy model-only checkpoints cannot cold-resume")
     if args.managed_control_dir is not None and args.mode!="train":
         parser.error("Only PPO training can use a managed control binding")
+    if args.profile_sampling and (args.mode != "preflight" or args.steps < 8):
+        parser.error("--profile-sampling requires a preflight with at least eight steps")
     if args.preflight_course_update is not None and (args.mode != "preflight"
             or not 0 <= args.preflight_course_update <= profile.get("total_updates", -1)):
         parser.error("--preflight-course-update requires a mixed preflight and valid completed-update count")
@@ -204,6 +208,12 @@ def main():
     if args.init_actor_from is not None and (args.training_profile != "foundation-jump-v15"
             or args.mode != "train" or args.managed_control_dir is None or args.continue_from is not None):
         parser.error("--init-actor-from requires a managed V15 training session")
+    args.sampling_backend = args.sampling_backend or (
+        "gpu-compiled" if (args.training_profile == REAL2SIM_V34_PROFILE
+            and args.device.startswith("cuda") and args.mode != "evaluate") else "eager")
+    if args.sampling_backend == "gpu-compiled":
+        # Bound cold-compile workers on shared training hosts; explicit user setting wins.
+        os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")
     args.output = args.output.resolve()
     managed = None
     endpoint_phase = None
@@ -321,10 +331,7 @@ def main():
         if rigid_course and (env.leg_transmission is not None or env.ball_field is not None or caps is not None):
             raise ValueError("The rigid profiles require native legs, a ball-free scene and native PPO")
         from wheeled_tasks.wheelbipe_port.gpu_pipeline import install as install_gpu_pipeline
-        sampling_backend = args.sampling_backend or (
-            "gpu-compiled" if (args.training_profile == REAL2SIM_V34_PROFILE
-                and args.device.startswith("cuda") and args.mode != "evaluate") else "eager")
-        receipt["sampling_pipeline"] = install_gpu_pipeline(env, sampling_backend)
+        receipt["sampling_pipeline"] = install_gpu_pipeline(env, args.sampling_backend)
         wrapped = RslRlVecEnvWrapper(env)
         observations = wrapped.get_observations()
         dimensions = {name:list(value.shape) for name,value in observations.items()}
@@ -457,36 +464,45 @@ def main():
             if str(env.device).startswith("cuda"):
                 torch.cuda.synchronize(env.device)
             sample_started = time.perf_counter()
-            for step in range(args.steps):
-                actions = torch.empty(args.num_envs,6,device=env.device).uniform_(-.2,.2)
-                ascent_lanes = ascent.lanes() if ascent is not None else None
-                observations,reward,done,extras = wrapped.step(actions)
-                parts = (env.robot.data.joint_pos,env.robot.data.joint_vel,env.robot.data.root_state_w,
-                         env.motor_effort,env.spring_force,env.applied_physical_effort)
-                if transmission is not None:
-                    parts += (transmission.position, transmission.velocity)
-                state = torch.cat(parts, -1)
-                if not torch.isfinite(state).all() or not torch.isfinite(reward).all():
-                    raise ValueError(f"Nonfinite native state/reward at policy step {step}")
-                if not all(torch.isfinite(v).all() for v in observations.values()):
-                    raise ValueError("Nonfinite source observations")
-                if env._obs_raw_policy_has_nonfinite.any() or env._obs_raw_critic_has_nonfinite.any():
-                    raise ValueError("Source observation sanitization hid a nonfinite raw input")
-                peak_gap = max(peak_gap,float(env.port_constraint_gap_peak))
-                minimum_spring = min(minimum_spring,float(env.spring_force.min()))
-                maximum_spring = max(maximum_spring,float(env.spring_force.max()))
-                terminated += int(done.sum())
-                if ascent is not None:
-                    passive = ~extras["policy_learning_mask"]
-                    passive_frames += int(passive.sum())
-                    passive_effort_peak = max(passive_effort_peak, float(
-                        env.motor_effort.masked_fill(~passive[:, None], 0.).abs().amax()))
-                    released += int(ascent.events["practice_handoff"].sum())
-                    supported_releases += int(ascent.events["practice_supported_handoff"].sum())
-                    if (env.reset_terminated & ascent_lanes).any():
-                        raise ValueError("Step-up preflight had an immediate numerical reset")
-                if env.motor_effort[:,(0,1,3,4)].abs().max()>40.00001 or env.motor_effort[:,(2,5)].abs().max()>4.50001:
-                    raise ValueError("Electrical torque exceeded its delivered cap")
+            from contextlib import nullcontext
+            if args.profile_sampling:
+                from wheeled_tasks.wheelbipe_port.gpu_pipeline import sampling_profiler
+                profiler = sampling_profiler(env, args.output)
+            else:
+                profiler = nullcontext()
+            with profiler:
+                for step in range(args.steps):
+                    actions = torch.empty(args.num_envs,6,device=env.device).uniform_(-.2,.2)
+                    ascent_lanes = ascent.lanes() if ascent is not None else None
+                    observations,reward,done,extras = wrapped.step(actions)
+                    parts = (env.robot.data.joint_pos,env.robot.data.joint_vel,env.robot.data.root_state_w,
+                             env.motor_effort,env.spring_force,env.applied_physical_effort)
+                    if transmission is not None:
+                        parts += (transmission.position, transmission.velocity)
+                    state = torch.cat(parts, -1)
+                    if not torch.isfinite(state).all() or not torch.isfinite(reward).all():
+                        raise ValueError(f"Nonfinite native state/reward at policy step {step}")
+                    if not all(torch.isfinite(v).all() for v in observations.values()):
+                        raise ValueError("Nonfinite source observations")
+                    if env._obs_raw_policy_has_nonfinite.any() or env._obs_raw_critic_has_nonfinite.any():
+                        raise ValueError("Source observation sanitization hid a nonfinite raw input")
+                    peak_gap = max(peak_gap,float(env.port_constraint_gap_peak))
+                    minimum_spring = min(minimum_spring,float(env.spring_force.min()))
+                    maximum_spring = max(maximum_spring,float(env.spring_force.max()))
+                    terminated += int(done.sum())
+                    if ascent is not None:
+                        passive = ~extras["policy_learning_mask"]
+                        passive_frames += int(passive.sum())
+                        passive_effort_peak = max(passive_effort_peak, float(
+                            env.motor_effort.masked_fill(~passive[:, None], 0.).abs().amax()))
+                        released += int(ascent.events["practice_handoff"].sum())
+                        supported_releases += int(ascent.events["practice_supported_handoff"].sum())
+                        if (env.reset_terminated & ascent_lanes).any():
+                            raise ValueError("Step-up preflight had an immediate numerical reset")
+                    if env.motor_effort[:,(0,1,3,4)].abs().max()>40.00001 or env.motor_effort[:,(2,5)].abs().max()>4.50001:
+                        raise ValueError("Electrical torque exceeded its delivered cap")
+                    if args.profile_sampling:
+                        profiler.step()
             if str(env.device).startswith("cuda"):
                 torch.cuda.synchronize(env.device)
             sample_elapsed = time.perf_counter()-sample_started

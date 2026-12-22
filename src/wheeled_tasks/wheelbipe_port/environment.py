@@ -117,6 +117,17 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self.spring_ids = [self.robot.cad_joint_names.index(n) for n in self.asset.manifest["spring_joint_names"]]
         self.leg_target_order = [self._legs_act_idx.index(self.motor_ids[i]) for i in (0,1,3,4)]
         self.wheel_target_order = [self._wheel_idx.index(self.motor_ids[i]) for i in (2,5)]
+        device_index = lambda ids: torch.tensor(ids, device=self.device, dtype=torch.long)
+        self._motor_index = device_index(self.motor_ids)
+        self._spring_index = device_index(self.spring_ids)
+        self._leg_output_index = device_index([0, 1, 3, 4])
+        self._native_leg_index = device_index([self.motor_ids[i] for i in (0, 1, 3, 4)])
+        self._native_wheel_index = device_index([self.motor_ids[i] for i in (2, 5)])
+        self._leg_target_index = device_index(self.leg_target_order)
+        self._wheel_target_index = device_index(self.wheel_target_order)
+        self._leg_pos_obs_index = device_index([6+i for i in self.leg_target_order])
+        self._leg_vel_obs_index = device_index([12+i for i in self.leg_target_order])
+        self._wheel_vel_obs_index = device_index([12+len(self.leg_target_order)+i for i in self.wheel_target_order])
         self.motor_effort = torch.zeros(self.num_envs,6,device=self.device)
         self.spring_damping_torque = torch.zeros(self.num_envs,4,device=self.device)
         self.control.gas_compensation_effort = torch.zeros(self.num_envs,4,device=self.device)
@@ -139,11 +150,14 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self._constraint_points1 = torch.tensor([c["local_pos1_m"] for c in self.asset.spec["constraints"]],device=self.device)
         self._constraint_body0 = [self.robot.cad_body_names.index(c["body0"]) for c in self.asset.spec["constraints"]]
         self._constraint_body1 = [self.robot.cad_body_names.index(c["body1"]) for c in self.asset.spec["constraints"]]
+        self._constraint_index0 = device_index(self._constraint_body0)
+        self._constraint_index1 = device_index(self._constraint_body1)
         self.port_constraint_gap_peak = torch.zeros((),device=self.device)
         self.port_joint_speed_peak = torch.zeros((),device=self.device)
         self.port_rotary_speed_peak = torch.zeros((),device=self.device)
         self.port_slider_speed_peak = torch.zeros((),device=self.device)
         self._port_rotary_ids = [i for i in range(self.robot.num_joints) if i not in self.spring_ids]
+        self._port_rotary_index = device_index(self._port_rotary_ids)
         self.port_body_angular_speed_peak = torch.zeros((),device=self.device)
         knee_names = ("L_joint2","R_jonit2")
         self._port_knee_ids = [self.robot.cad_joint_names.index(n) for n in knee_names]
@@ -516,22 +530,20 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if self.leg_timing is not None:
             # Same DM-filtered, quantized stream as the PD with age-only delay,
             # placed before the 0/1 policy-frame age selection.
-            legs = [self.motor_ids[i] for i in (0,1,3,4)]
+            legs = self._native_leg_index
             q, dq = self.robot.data.joint_pos[:,legs], self.robot.data.joint_vel[:,legs]
             if self.leg_transmission is not None:
                 q, dq = self.leg_transmission.feedback(q, dq)
-            current[:,[12+i for i in self.leg_target_order]] = self.leg_timing.observe(
+            current[:, self._leg_vel_obs_index] = self.leg_timing.observe(
                 dq)
             if self.leg_timing.position_quantum is not None:
                 absolute_q = self.leg_timing.observe_position(q)
-                current[:, [6+i for i in self.leg_target_order]] = absolute_q-self.default_joint_pos[:, legs]
+                current[:, self._leg_pos_obs_index] = absolute_q-self.default_joint_pos[:, legs]
         if self.wheel_speed_quantum is not None:
-            wheels = [self.motor_ids[i] for i in (2,5)]
-            wheel_obs = [12+len(self.leg_target_order)+i for i in self.wheel_target_order]
-            speed = self.robot.data.joint_vel[:, wheels]
+            speed = self.robot.data.joint_vel[:, self._native_wheel_index]
             if self.wheel_ground_dynamics is not None:
                 speed = self.wheel_ground_dynamics.feedback(speed, commit=False)
-            current[:, wheel_obs] = quantize_uniform(speed, self.wheel_speed_quantum)
+            current[:, self._wheel_vel_obs_index] = quantize_uniform(speed, self.wheel_speed_quantum)
         if self._policy_previous is None:
             self._policy_previous = current.clone()
         observed = torch.where(self.policy_age.bool(),self._policy_previous,current)
@@ -567,8 +579,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if control_tick:
             self._step_imu_ekf()
         self.port_physics_calls += 1
-        q = self.robot.data.joint_pos[:,self.motor_ids]
-        dq = self.robot.data.joint_vel[:,self.motor_ids]
+        q = self.robot.data.joint_pos[:, self._motor_index]
+        dq = self.robot.data.joint_vel[:, self._motor_index]
         if control_tick:
             self.port_control_calls += 1
             self._apply_motor_control(q, dq)
@@ -580,25 +592,25 @@ class WheelbipePortEnv(WheelbipeV14Env):
         feedback = q.clone()
         pd_velocity = dq.clone() if self.leg_timing is not None or self.wheel_speed_quantum is not None else dq
         if self.leg_timing is not None:
-            q_encoder, dq_encoder = q[:,(0,1,3,4)], dq[:,(0,1,3,4)]
+            q_encoder, dq_encoder = q[:, self._leg_output_index], dq[:, self._leg_output_index]
             if self.leg_transmission is not None:
                 q_encoder, dq_encoder = self.leg_transmission.feedback(q_encoder, dq_encoder)
             measured_q, measured_dq = self.leg_timing.update(q_encoder, dq_encoder)
-            feedback[:,(0,1,3,4)] = measured_q
-            pd_velocity[:,(0,1,3,4)] = measured_dq
+            feedback[:, self._leg_output_index] = measured_q
+            pd_velocity[:, self._leg_output_index] = measured_dq
         if self.wheel_speed_quantum is not None:
-            speed = dq[:, (2,5)]
+            speed = dq[:, 2::3]
             if self.wheel_ground_dynamics is not None:
                 speed = self.wheel_ground_dynamics.feedback(speed, commit=True)
-            pd_velocity[:, (2,5)] = quantize_uniform(speed, self.wheel_speed_quantum)
-        feedback[:,(0,1,3,4)] += self.pd_encoder_bias
+            pd_velocity[:, 2::3] = quantize_uniform(speed, self.wheel_speed_quantum)
+        feedback[:, self._leg_output_index] += self.pd_encoder_bias
         leg_actions = self.leg_actions
         wheel_actions = self.wheel_actions
         if getattr(self, "policy_action_delay", None) is not None:
             leg_actions, wheel_actions = self.policy_action_delay.apply(leg_actions, wheel_actions)
-        legs = self.paired_targets(leg_actions[:,self.leg_target_order],feedback[:,(0,1,3,4)],
+        legs = self.paired_targets(leg_actions[:, self._leg_target_index],feedback[:, self._leg_output_index],
             extended_mask=self._leg_target_overtravel_mask(physics=True))
-        wheels = wheel_actions[:,self.wheel_target_order].clamp(-90.,90.)
+        wheels = wheel_actions[:, self._wheel_target_index].clamp(-90.,90.)
         leg_kp = leg_kd = None
         if getattr(self, "jump_pd_scheduler", None) is not None:
             leg_kp, leg_kd = self.jump_pd_scheduler.step(self._jump_pd_active())
@@ -609,61 +621,61 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self.tuck_compensation_gate.zero_()
         if self.tuck_compensation["mode"] != "off":
             from .control import tuck_spring_effort
-            holding, _ = self.control.gas_compensation.evaluate(feedback[:,(0,1,3,4)])
-            extra, gate = tuck_spring_effort(feedback[:,(0,1,3,4)],legs,
-                self.control.requested_motor_effort[:,(0,1,3,4)],
+            holding, _ = self.control.gas_compensation.evaluate(feedback[:, self._leg_output_index])
+            extra, gate = tuck_spring_effort(feedback[:, self._leg_output_index],legs,
+                self.control.requested_motor_effort[:, self._leg_output_index],
                 self._tuck_compensation_eligible(),holding,self.tuck_compensation)
             self.tuck_compensation_effort.copy_(extra)
             self.tuck_compensation_gate.copy_(gate)
             self.control.gas_compensation_effort.copy_(extra)
-            requested = self.control.requested_motor_effort[:,(0,1,3,4)]+extra
-            self.control.requested_motor_effort[:,(0,1,3,4)] = requested
+            requested = self.control.requested_motor_effort[:, self._leg_output_index]+extra
+            self.control.requested_motor_effort[:, self._leg_output_index] = requested
             # Add to the uncapped request; clipping a capped PD request first
             # would change cancellation when the two terms oppose each other.
-            motor[:,(0,1,3,4)] = requested.clamp(-40.,40.)
+            motor[:, self._leg_output_index] = requested.clamp(-40.,40.)
         motor = motor*self.motor_strength
         motor[:,:2].clamp_(-40.,40.)
         motor[:,3:5].clamp_(-40.,40.)
-        motor[:,(2,5)] = motor[:,(2,5)].clamp(-4.5,4.5)
+        motor[:, 2::3] = motor[:, 2::3].clamp(-4.5,4.5)
         limits = self.control.gas_compensation.cfg["relative_soft_limits"]
         coefficients = self._relative_torque_coefficients
-        relative = (q[:,(0,1,3,4)].reshape(-1,2,2)*coefficients).sum(-1)
-        effort = motor[:,(0,1,3,4)].reshape(-1,2,2)
+        relative = (q[:, self._leg_output_index].reshape(-1,2,2)*coefficients).sum(-1)
+        effort = motor[:, self._leg_output_index].reshape(-1,2,2)
         outward = (effort*coefficients).sum(-1)
         blocked = ((relative>=limits["maximum"]-limits["margin"])&(outward>0.))|((relative<=limits["minimum"]+limits["margin"])&(outward<0.))
-        motor[:,(0,1,3,4)] = (effort-coefficients*torch.where(blocked,outward/2.,0.).unsqueeze(-1)).flatten(-2)
+        motor[:, self._leg_output_index] = (effort-coefficients*torch.where(blocked,outward/2.,0.).unsqueeze(-1)).flatten(-2)
         enabled = self.finish_init & (self.episode_length_buf*self.step_dt >= self.predefined_reset_ground_zero_torque_until_time)
         self._observe_motor_request(dq, wheels, enabled)
         motor.masked_fill_(~enabled[:, None], 0.)
         if getattr(self, "wheel_ground_dynamics", None) is not None:
-            motor[:, (2, 5)] = self.wheel_ground_dynamics.apply(motor[:, (2, 5)])
+            motor[:, 2::3] = self.wheel_ground_dynamics.apply(motor[:, 2::3])
             motor.masked_fill_(~enabled[:, None], 0.)
         motor = self.wheel_response.apply_torque(motor,dq)
         motor.masked_fill_(~enabled[:, None], 0.)
         if self.leg_timing is not None:
-            motor[:,(0,1,3,4)] = self.leg_timing.actuate(motor[:,(0,1,3,4)])
+            motor[:, self._leg_output_index] = self.leg_timing.actuate(motor[:, self._leg_output_index])
             motor.masked_fill_(~enabled[:, None], 0.)
         if getattr(self, "leg_high_speed_envelope", None) is not None:
-            motor[:,(0,1,3,4)] = self.leg_high_speed_envelope.apply(motor[:,(0,1,3,4)], dq[:,(0,1,3,4)])
+            motor[:, self._leg_output_index] = self.leg_high_speed_envelope.apply(motor[:, self._leg_output_index], dq[:, self._leg_output_index])
             motor.masked_fill_(~enabled[:, None], 0.)
         self.motor_effort.copy_(motor)
 
     def _apply_plant_efforts(self, q, dq):
         physical = self.motor_effort.clone()
         if self.leg_transmission is not None:
-            physical[:,(0,1,3,4)] = self.leg_transmission.step(
-                q[:,(0,1,3,4)], dq[:,(0,1,3,4)], self.motor_effort[:,(0,1,3,4)])
+            physical[:, self._leg_output_index] = self.leg_transmission.step(
+                q[:, self._leg_output_index], dq[:, self._leg_output_index], self.motor_effort[:, self._leg_output_index])
         if self.leg_friction.enabled:
-            physical[:,(0,1,3,4)] += self.leg_friction.effort(dq[:,(0,1,3,4)])
+            physical[:, self._leg_output_index] += self.leg_friction.effort(dq[:, self._leg_output_index])
         if self.plant_spring_slider_damping is not None:
-            jacobian = self.plant_gas.slider_jacobian(q[:,(0,1,3,4)])
-            slider_vel = (jacobian * dq[:,(0,1,3,4)].unflatten(-1, (2, 2))).sum(-1, keepdim=True)
+            jacobian = self.plant_gas.slider_jacobian(q[:, self._leg_output_index])
+            slider_vel = (jacobian * dq[:, self._leg_output_index].unflatten(-1, (2, 2))).sum(-1, keepdim=True)
             damping_torque = (-self.plant_spring_slider_damping.unsqueeze(-1) * jacobian * slider_vel).flatten(-2)
             self.spring_damping_torque.copy_(damping_torque)
-            physical[:,(0,1,3,4)] += damping_torque
-        physical[:,(2,5)] += self.wheel_response.passive_effort
+            physical[:, self._leg_output_index] += damping_torque
+        physical[:, 2::3] += self.wheel_response.passive_effort
         self.applied_physical_effort.copy_(physical)
-        self.robot.set_joint_effort_target(physical,joint_ids=self.motor_ids)
+        self.robot.set_joint_effort_target(physical,joint_ids=self._motor_index)
         self._apply_spring()
 
     def _observe_motor_request(self, velocity, wheel_target, enabled):
@@ -696,18 +708,18 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self.port_training_phase = phase["start_update"]
 
     def _apply_spring(self):
-        compression = self.control.s0-self.robot.data.joint_pos[:,self.spring_ids]
+        compression = self.control.s0-self.robot.data.joint_pos[:, self._spring_index]
         if getattr(self, "joint_fit_force", None) is None:
             self.spring_force = self.plant_gas.physical_force(compression) * self.plant_spring_force_scale + self.plant_spring_force_offset
         else:
             self.spring_force = self.joint_fit_force(
                 self.plant_gas, compression, self.plant_spring_force_scale, self.plant_spring_force_offset)
-        self.robot.set_joint_effort_target(self.spring_force,joint_ids=self.spring_ids)
+        self.robot.set_joint_effort_target(self.spring_force,joint_ids=self._spring_index)
 
     def _leg_target_projection_cost(self):
         if not self._port_ready or self.leg_actions is None:
             return torch.zeros(self.num_envs,device=self.device)
-        return self.paired_targets.projection_cost(self.leg_actions[:,self.leg_target_order],
+        return self.paired_targets.projection_cost(self.leg_actions[:, self._leg_target_index],
             extended_mask=self._leg_target_overtravel_mask())
 
     def _postprocess_reward_terms(self,reward_terms):
@@ -719,7 +731,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
             # Reward electrical effort, as the source native PD actuator does.
             from .training_profile import electrical_reward_terms
             reward_terms.update(electrical_reward_terms(self.motor_effort,
-                self.robot.data.joint_vel[:,self.motor_ids],
+                self.robot.data.joint_vel[:, self._motor_index],
                 self._reward_previous_electrical,self._reward_before_previous_electrical))
             self._reward_before_previous_electrical.copy_(self._reward_previous_electrical)
             self._reward_previous_electrical.copy_(self.motor_effort)
@@ -727,8 +739,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
 
     def constraint_gaps(self):
         p,q = self.robot.data.body_pos_w,self.robot.data.body_quat_w
-        a = p[:,self._constraint_body0]+quat_apply(q[:,self._constraint_body0],self._constraint_points0[None].expand(self.num_envs,-1,-1))
-        b = p[:,self._constraint_body1]+quat_apply(q[:,self._constraint_body1],self._constraint_points1[None].expand(self.num_envs,-1,-1))
+        a = p[:, self._constraint_index0]+quat_apply(q[:, self._constraint_index0],self._constraint_points0[None].expand(self.num_envs,-1,-1))
+        b = p[:, self._constraint_index1]+quat_apply(q[:, self._constraint_index1],self._constraint_points1[None].expand(self.num_envs,-1,-1))
         return (a-b).norm(dim=-1)
 
     def _measure_constraint_peak(self):
@@ -737,9 +749,9 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self.port_joint_speed_peak = torch.maximum(self.port_joint_speed_peak,
             self.robot.data.joint_vel.abs().max())
         self.port_rotary_speed_peak = torch.maximum(self.port_rotary_speed_peak,
-            self.robot.data.joint_vel[:,self._port_rotary_ids].abs().max())
+            self.robot.data.joint_vel[:, self._port_rotary_index].abs().max())
         self.port_slider_speed_peak = torch.maximum(self.port_slider_speed_peak,
-            self.robot.data.joint_vel[:,self.spring_ids].abs().max())
+            self.robot.data.joint_vel[:, self._spring_index].abs().max())
         self.port_body_angular_speed_peak = torch.maximum(self.port_body_angular_speed_peak,
             self.robot.data.root_ang_vel_w.norm(dim=-1).max())
         if getattr(self.cfg, "port_record_peaks", False):
@@ -778,7 +790,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
             constraint_peak = self._measure_constraint_peak()
             logs = self.extras.setdefault("log",{})
             if self.leg_transmission is not None:
-                leg_ids = [self.motor_ids[i] for i in (0,1,3,4)]
+                leg_ids = self._native_leg_index
                 q, dq = self.robot.data.joint_pos[:, leg_ids], self.robot.data.joint_vel[:, leg_ids]
                 rotor_q, rotor_dq = self.leg_transmission.feedback(q, dq)
                 limit = self.cfg.port_real2sim["leg_friction"]["native_effort_limit_nm"]
@@ -786,7 +798,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                     "Port/leg_transmission/twist_abs_mean_rad": (rotor_q-q).abs().mean(),
                     "Port/leg_transmission/rotor_speed_abs_max_rad_s": rotor_dq.abs().max(),
                     "Port/leg_transmission/native_effort_request_over_limit_fraction":
-                        (self.applied_physical_effort[:, (0,1,3,4)].abs() > limit).float().mean(),
+                        (self.applied_physical_effort[:, self._leg_output_index].abs() > limit).float().mean(),
                 })
             projection = self._leg_target_projection_cost()
             observed_height = self._get_observed_height()
@@ -808,11 +820,11 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 "Port/joint_speed_policy_sample_running_max_mixed_units":self.port_joint_speed_peak.clone(),
                 "Port/rotary_speed_policy_sample_running_max_rad_s":self.port_rotary_speed_peak.clone(),
                 "Port/spring_slider_speed_policy_sample_running_max_m_s":self.port_slider_speed_peak.clone(),
-                "Port/driven_leg_speed_policy_sample_max_rad_s":self.robot.data.joint_vel[:,[self.motor_ids[i] for i in (0,1,3,4)]].abs().max(),
-                "Port/wheel_speed_policy_sample_max_rad_s":self.robot.data.joint_vel[:,[self.motor_ids[i] for i in (2,5)]].abs().max(),
+                "Port/driven_leg_speed_policy_sample_max_rad_s":self.robot.data.joint_vel[:, self._native_leg_index].abs().max(),
+                "Port/wheel_speed_policy_sample_max_rad_s":self.robot.data.joint_vel[:, self._native_wheel_index].abs().max(),
                 "Port/body_angular_speed_policy_sample_running_max_rad_s":self.port_body_angular_speed_peak.clone(),
-                "Port/motor_leg_abs_mean_Nm":self.motor_effort[:,(0,1,3,4)].abs().mean(),
-                "Port/motor_wheel_abs_mean_Nm":self.motor_effort[:,(2,5)].abs().mean(),
+                "Port/motor_leg_abs_mean_Nm":self.motor_effort[:, self._leg_output_index].abs().mean(),
+                "Port/motor_wheel_abs_mean_Nm":self.motor_effort[:, 2::3].abs().mean(),
                 "Port/spring_force_mean_N":self.spring_force.mean(),
                 "Port/base_height_mean_m":self.robot.data.root_pos_w[:,2].mean(),
                 "Port/height_command_mean_m":height_target.mean(),
@@ -869,7 +881,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 for motor_pair in (self.motor_ids[:2], self.motor_ids[3:5]):
                     stiffness[:, motor_pair] = stiffness.new_tensor(self.cfg.port_leg_kp)
                     damping[:, motor_pair] = damping.new_tensor(self.cfg.port_leg_kd)
-            damping[:,[self.motor_ids[i] for i in (2,5)]] = .5
+            damping[:, self._native_wheel_index] = .5
             ids = self._privileged_extra_actuate_idx
             value[:,:count] = self._clip_scale_critic_component("joint_stiffness",stiffness[:,ids])
             value[:,count:2*count] = self._clip_scale_critic_component("joint_damping",damping[:,ids])

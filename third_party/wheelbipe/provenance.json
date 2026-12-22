@@ -202,8 +202,8 @@
   "local_modifications": {
     "src/agent_tasks/direct/wheelbipe/wheelbipe25_v3/env.py": {
       "original_sha256": "9959c7fae6eff8591d655a18c29986f2c184c13f4905361b6c722efefbad12bc",
-      "sha256": "b60ed8d4a4c7038ae36ecf5fe7e14bb84f1e9bef794c2cf8a954b0637fc1a902",
-      "description": "Batch reward sanitization and numerical reset masking on the GPU; preserve reward terms and reductions."
+      "sha256": "0d5d6a128a07a476bf88f71e54267f33b44f409eec51c45206df1a1a787207f8",
+      "description": "Batch reward sanitization and numerical reset masking; cache static tensor indices on the simulation device."
     }
   }
 }

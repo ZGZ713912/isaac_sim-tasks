@@ -172,20 +172,20 @@ class IdentifiedWheelResponse:
         with torch.no_grad():
             result = effort.clone()
             limit = self.model["software_torque_cap_nm"]
-            self.history[self.head] = effort[:, WHEEL_IDS].clamp(-limit, limit)
+            self.history[self.head] = effort[:, 2::3].clamp(-limit, limit)
             delayed = torch.empty_like(self.passive_effort)
             for k in range(2):
                 a = self.history[(self.head - self.whole_delay[k]) % len(self.history), :, k]
                 b = self.history[(self.head - self.whole_delay[k] - 1) % len(self.history), :, k]
                 delayed[:, k] = a * (1. - self.fractional_delay[k]) + b * self.fractional_delay[k]
             self.head = (self.head + 1) % len(self.history)
-            w = actual_velocity[:, WHEEL_IDS]
+            w = actual_velocity[:, 2::3]
             direction = (w < 0).long()
             capacity = (self.slope.gather(1, direction.T).T * (
                 self.zero_speed.gather(1, direction.T).T - w.abs())).clamp(0., limit)
             # At high speed, a braking command retains its separate current cap.
             self.drive_bound.copy_(torch.where(w * delayed > 0, capacity, limit))
-            result[:, WHEEL_IDS] = delayed.clamp(min=-self.drive_bound, max=self.drive_bound)
+            result[:, 2::3] = delayed.clamp(min=-self.drive_bound, max=self.drive_bound)
             magnitude = torch.empty_like(w)
             for k in range(2):
                 x, y = self.knots[k], self.losses[k]

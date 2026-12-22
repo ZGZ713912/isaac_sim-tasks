@@ -62,6 +62,12 @@ def install(env, backend):
         fabric=settings.get_as_bool("/physics/fabricEnabled"),
         joint_state_device=str(env.robot.data.joint_pos.device))
     captured, compiled = [], []
+    compiler_version = None
+    if backend == "gpu-compiled":
+        import triton
+        compiler_version = triton.__version__
+        if torch.__version__.split("+")[0] == "2.7.0" and compiler_version != "3.3.0":
+            raise ValueError(f"PyTorch 2.7.0 requires Triton 3.3.0 for Inductor; found {compiler_version}")
     if backend != "eager":
         if (torch.device(env.device).type != "cuda" or physics["device"] != str(env.device)
                 or not physics["gpu_dynamics"] or physics["broadphase"] != "GPU"
@@ -72,8 +78,9 @@ def install(env, backend):
             if env.ekf_imu is not None:
                 env.ekf_imu.enable_cuda_graph()
                 captured.append("imu_ekf_200hz")
-            q = env.robot.data.joint_pos[:, env.motor_ids]
-            legs = q[:, (0, 1, 3, 4)]
+            env.control.async_finite_check = True
+            q = env.robot.data.joint_pos[:, env._motor_index]
+            legs = q[:, env._leg_output_index]
             timing = env.leg_timing
             if timing is not None:
                 timing.update_replay = StatefulCudaGraph(timing._update,
@@ -94,7 +101,7 @@ def install(env, backend):
                 gas.tensor_replay = TensorCudaGraph(gas._evaluate, legs)
                 captured.append("gas_spring_feedforward")
             plant = env.plant_gas
-            compression = env.control.s0-env.robot.data.joint_pos[:, env.spring_ids]
+            compression = env.control.s0-env.robot.data.joint_pos[:, env._spring_index]
             plant.force_tensor_replay = TensorCudaGraph(plant._evaluate_force, compression)
             plant.async_finite_check = True
             captured.append("gas_spring_force")
@@ -108,5 +115,40 @@ def install(env, backend):
                 observer.observe = torch.compile(observer.observe, fullgraph=True, dynamic=False)
                 compiled.append(name)
     env.port_sampling_backend = backend
-    return dict(backend=backend, captured=captured, compiled=compiled, physics=physics,
+    return dict(backend=backend, captured=captured, compiled=compiled, triton_version=compiler_version, physics=physics,
                 policy_step_remains_native=True, diagnostics="device peak snapshot")
+
+
+def sampling_profiler(env, output):
+    """Record a bounded post-warmup native sampling trace for a preflight."""
+    from functools import wraps
+
+    def label(owner, method, name):
+        function = getattr(owner, method)
+
+        @wraps(function)
+        def measured(*args, **kwargs):
+            with torch.profiler.record_function(name):
+                return function(*args, **kwargs)
+
+        setattr(owner, method, measured)
+
+    for method in ("_step_imu_ekf", "_apply_motor_control", "_apply_plant_efforts", "_observe_jump",
+                   "_get_rewards", "_get_dones", "_get_observations", "_reset_idx"):
+        if hasattr(env, method):
+            label(env, method, "Wheelbipe/"+method)
+    label(env.sim, "step", "PhysX/step")
+    label(env.scene, "write_data_to_sim", "PhysX/write_data")
+    label(env.scene, "update", "PhysX/update_scene")
+
+    def save_trace(profiler):
+        profiler.export_chrome_trace(str(output/"sampling_trace.json"))
+        summary = profiler.key_averages().table(sort_by="self_cpu_time_total", row_limit=60)
+        (output/"sampling_profile.txt").write_text(summary+"\n")
+
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    if torch.device(env.device).type == "cuda":
+        activities.append(torch.profiler.ProfilerActivity.CUDA)
+    return torch.profiler.profile(activities=activities,
+        schedule=torch.profiler.schedule(wait=2, warmup=2, active=4, repeat=1),
+        on_trace_ready=save_trace)
