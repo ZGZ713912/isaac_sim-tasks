@@ -81,7 +81,7 @@ class PositionHold:
         request = empty if request is None else request
         jump_return = empty if jump_return is None else jump_return
         capture = request & ~self.jump_captured
-        self.jump_anchor[capture] = xy[capture]
+        self.jump_anchor.copy_(torch.where(capture[:, None], xy, self.jump_anchor))
         self.jump_captured |= request
         zero = (command[:, :2].abs().amax(-1) < 1e-6) & (self.scale > 0.) & ~blocked
         new = zero & ~self.prev_zero
@@ -91,8 +91,8 @@ class PositionHold:
         # A settled in-place jump is measured against its request location,
         # rather than silently accepting the new landing location as zero drift.
         ready |= zero & jump_return & self.jump_captured & ~self.valid
-        self.anchor[ready] = torch.where((jump_return & self.jump_captured)[ready, None],
-                                       self.jump_anchor[ready], xy[ready])
+        target = torch.where((jump_return & self.jump_captured)[:, None], self.jump_anchor, xy)
+        self.anchor.copy_(torch.where(ready[:, None], target, self.anchor))
         self.valid |= ready
         self.prev_zero = zero
         self.radius = torch.where(self.valid, (xy-self.anchor).norm(dim=-1), 0.)
@@ -397,7 +397,7 @@ class BallsObserver:
     def observe(self, xy, roll, pitch, slip, *, hold_radius=None):
         lane = self.s.mask("balls") & self.s.terrain.active
         first = lane & ~self.anchor_valid
-        self.anchor[first] = xy[first]
+        self.anchor.copy_(torch.where(first[:, None], xy, self.anchor))
         self.anchor_valid |= lane
         self.max_tilt = torch.maximum(self.max_tilt, torch.maximum(roll.abs(), pitch.abs())*lane)
         radius = (xy-self.anchor).norm(dim=-1) if hold_radius is None else hold_radius
@@ -508,7 +508,7 @@ class TerrainObjectives:
         spin = s.mask("slope") & t.active & (t.mode == SPIN)
         in_segment = spin & (age >= spin_cfg["pre_hold_s"]) & (age < spin_cfg["pre_hold_s"]+spin_cfg["spin_s"])
         start = in_segment & ~self.spin_started
-        self.spin_anchor[start] = root_xy[start]
+        self.spin_anchor.copy_(torch.where(start[:, None], root_xy, self.spin_anchor))
         self.spin_started |= in_segment
         radius = (root_xy-self.spin_anchor).norm(dim=-1)
         self.slope_spin_radius = torch.maximum(self.slope_spin_radius,radius*in_segment)

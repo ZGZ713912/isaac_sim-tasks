@@ -131,6 +131,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self.port_physics_calls = 0
         self.port_control_calls = 0
         self._imu_synced_physics_call = -1
+        self._imu_needs_seed = True
         self.static_priv_obs = self._get_static_priv_obs()
         self._last_policy_tick = None
         self._policy_previous = None
@@ -147,6 +148,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         knee_names = ("L_joint2","R_jonit2")
         self._port_knee_ids = [self.robot.cad_joint_names.index(n) for n in knee_names]
         self._port_knee_signs = self.motor_effort.new_tensor([1.,-1.])
+        self._relative_torque_coefficients = self.motor_effort.new_tensor([[-1., 1.], [1., -1.]])
         endpoints = self.reset_lookup.rows[[0,-1]][:,[self.reset_lookup.names.index(n) for n in knee_names]]*self._port_knee_signs
         self._port_knee_limits = (endpoints.min(0).values,endpoints.max(0).values)
         self._update_training_profile()
@@ -226,6 +228,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 self.wheel_ground_dynamics.reset(env_ids)
             if getattr(self, "ekf_imu", None) is not None:
                 self.ekf_imu.reset(env_ids)
+                self._imu_needs_seed = True
             if getattr(self, "jump_pd_scheduler", None) is not None:
                 self.jump_pd_scheduler.reset(env_ids)
             if self.leg_transmission is not None:
@@ -486,15 +489,17 @@ class WheelbipePortEnv(WheelbipeV14Env):
             return
         data = self.robot.data
         if self._imu_synced_physics_call == self.port_physics_calls:
-            if bool(self.ekf_imu.pending.any()):
+            if self._imu_needs_seed:
                 self.ekf_imu.seed_pending(
                     data.root_quat_w, data.root_lin_vel_w, data.root_ang_vel_b,
                     data.projected_gravity_b, self.imu_mount_quat, self.gyro_bias)
+                self._imu_needs_seed = False
             return
         self._imu_synced_physics_call = self.port_physics_calls
         self.ekf_imu.update(
             data.root_quat_w, data.root_lin_vel_w, data.root_ang_vel_b,
             data.projected_gravity_b, self.imu_mount_quat, self.gyro_bias)
+        self._imu_needs_seed = False
 
     def _update_obs(self, is_obs=False):
         super()._update_obs(is_obs)
@@ -621,7 +626,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         motor[:,3:5].clamp_(-40.,40.)
         motor[:,(2,5)] = motor[:,(2,5)].clamp(-4.5,4.5)
         limits = self.control.gas_compensation.cfg["relative_soft_limits"]
-        coefficients = q.new_tensor([[-1.,1.],[1.,-1.]])
+        coefficients = self._relative_torque_coefficients
         relative = (q[:,(0,1,3,4)].reshape(-1,2,2)*coefficients).sum(-1)
         effort = motor[:,(0,1,3,4)].reshape(-1,2,2)
         outward = (effort*coefficients).sum(-1)
@@ -629,18 +634,18 @@ class WheelbipePortEnv(WheelbipeV14Env):
         motor[:,(0,1,3,4)] = (effort-coefficients*torch.where(blocked,outward/2.,0.).unsqueeze(-1)).flatten(-2)
         enabled = self.finish_init & (self.episode_length_buf*self.step_dt >= self.predefined_reset_ground_zero_torque_until_time)
         self._observe_motor_request(dq, wheels, enabled)
-        motor[~enabled] = 0.
+        motor.masked_fill_(~enabled[:, None], 0.)
         if getattr(self, "wheel_ground_dynamics", None) is not None:
             motor[:, (2, 5)] = self.wheel_ground_dynamics.apply(motor[:, (2, 5)])
-            motor[~enabled] = 0.
+            motor.masked_fill_(~enabled[:, None], 0.)
         motor = self.wheel_response.apply_torque(motor,dq)
-        motor[~enabled] = 0.
+        motor.masked_fill_(~enabled[:, None], 0.)
         if self.leg_timing is not None:
             motor[:,(0,1,3,4)] = self.leg_timing.actuate(motor[:,(0,1,3,4)])
-            motor[~enabled] = 0.
+            motor.masked_fill_(~enabled[:, None], 0.)
         if getattr(self, "leg_high_speed_envelope", None) is not None:
             motor[:,(0,1,3,4)] = self.leg_high_speed_envelope.apply(motor[:,(0,1,3,4)], dq[:,(0,1,3,4)])
-            motor[~enabled] = 0.
+            motor.masked_fill_(~enabled[:, None], 0.)
         self.motor_effort.copy_(motor)
 
     def _apply_plant_efforts(self, q, dq):
@@ -737,22 +742,40 @@ class WheelbipePortEnv(WheelbipeV14Env):
             self.robot.data.joint_vel[:,self.spring_ids].abs().max())
         self.port_body_angular_speed_peak = torch.maximum(self.port_body_angular_speed_peak,
             self.robot.data.root_ang_vel_w.norm(dim=-1).max())
-        if getattr(self.cfg,"port_record_peaks",False) and peak>self.port_constraint_gap_peak:
-            lane,pin = divmod(int(gaps.argmax()),6)
-            self.port_peak_diagnostic = dict(lane=lane,pin=pin,physical_call=self.port_physics_calls,
-                sample_scope="policy_observation_boundary",
-                episode_time_s=float(self.episode_length_buf[lane])*self.step_dt,
-                initialized=bool(self.finish_init[lane]),gaps_m=gaps[lane].cpu().tolist(),
-                root_state=self.robot.data.root_state_w[lane].cpu().tolist(),
-                joint_pos=self.robot.data.joint_pos[lane].cpu().tolist(),
-                joint_vel=self.robot.data.joint_vel[lane].cpu().tolist(),
-                previous_motor_effort_Nm=self.motor_effort[lane].cpu().tolist())
+        if getattr(self.cfg, "port_record_peaks", False):
+            index = gaps.argmax().reshape(1)
+            lane = index.div(gaps.shape[1], rounding_mode="floor")
+            pin = index.remainder(gaps.shape[1])
+            select = lambda value: value.index_select(0, lane).squeeze(0)
+            snapshot = {
+                "lane": lane.squeeze(0), "pin": pin.squeeze(0),
+                "physical_call": lane.new_full((), self.port_physics_calls),
+                "episode_time_s": select(self.episode_length_buf)*self.step_dt,
+                "initialized": select(self.finish_init), "gaps_m": select(gaps),
+                "root_state": select(self.robot.data.root_state_w),
+                "joint_pos": select(self.robot.data.joint_pos),
+                "joint_vel": select(self.robot.data.joint_vel),
+                "previous_motor_effort_Nm": select(self.motor_effort),
+            }
+            from .diagnostics import update_peak_snapshot
+            self._constraint_peak_snapshot = update_peak_snapshot(
+                getattr(self, "_constraint_peak_snapshot", None), snapshot,
+                peak > self.port_constraint_gap_peak)
         self.port_constraint_gap_peak = torch.maximum(self.port_constraint_gap_peak,peak)
+        return peak
+
+    @property
+    def port_peak_diagnostic(self):
+        # Receipt/collector boundary only: no per-policy-step host read.
+        if not hasattr(self, "_constraint_peak_snapshot") or not bool(self.port_constraint_gap_peak > 0.):
+            return None
+        return dict(sample_scope="policy_observation_boundary", **{
+            key: value.detach().cpu().tolist() for key, value in self._constraint_peak_snapshot.items()})
 
     def _get_observations(self):
         observations = super()._get_observations()
         if self._port_ready:
-            self._measure_constraint_peak()
+            constraint_peak = self._measure_constraint_peak()
             logs = self.extras.setdefault("log",{})
             if self.leg_transmission is not None:
                 leg_ids = [self.motor_ids[i] for i in (0,1,3,4)]
@@ -780,7 +803,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 "Port/leg_target_projected_fraction":(projection>1.e-10).float().mean(),
                 "Port/leg_target_projection_reward_per_policy_step":
                     -self.cfg.port_leg_target_projection_penalty*self.step_dt*projection.mean(),
-                "Port/constraint_gap_policy_sample_max_m":self.constraint_gaps().max(),
+                "Port/constraint_gap_policy_sample_max_m":constraint_peak,
                 "Port/constraint_gap_policy_sample_running_max_m":self.port_constraint_gap_peak.clone(),
                 "Port/joint_speed_policy_sample_running_max_mixed_units":self.port_joint_speed_peak.clone(),
                 "Port/rotary_speed_policy_sample_running_max_rad_s":self.port_rotary_speed_peak.clone(),

@@ -164,36 +164,62 @@ class EkfImuObservation:
         self.last_lever_residual[env_ids] = 0.
         self.p[env_ids] = self.p_ss[env_ids]
 
-    def _seed_indices(self, ids, root_lin_vel_w, omega_true, omega_meas, grav_true_m):
-        self.prev_lin_vel_w[ids] = root_lin_vel_w[ids]
-        self.prev_omega_true[ids] = omega_true[ids]
-        self.gyro_stages_buf[:, ids] = omega_meas[ids]
-        self.prev_gyro_filt[ids] = omega_meas[ids]
-        self.first_derivative[ids] = True
-        self.alpha_filt[ids] = 0.
-        self.bias_drift[ids] = 0.
-        z0 = F.normalize(-grav_true_m[ids] + self.accel_bias_g[ids], dim=-1)
-        self.z_hat[ids] = z0
-        self.p[ids] = self.p_ss[ids]
-        self.history_gyro[:, ids] = omega_meas[ids]
-        self.history_gravity[:, ids] = -z0
-        self.pending[ids] = False
+    def _seed_mask(self, mask, root_lin_vel_w, omega_true, omega_meas, grav_true_m):
+        """Seed reset lanes with fixed shapes and keep running lane state intact."""
+        rows = mask[:, None]
+        self.prev_lin_vel_w.copy_(torch.where(rows, root_lin_vel_w, self.prev_lin_vel_w))
+        self.prev_omega_true.copy_(torch.where(rows, omega_true, self.prev_omega_true))
+        self.gyro_stages_buf.copy_(torch.where(rows[None], omega_meas[None], self.gyro_stages_buf))
+        self.prev_gyro_filt.copy_(torch.where(rows, omega_meas, self.prev_gyro_filt))
+        self.first_derivative.logical_or_(mask)
+        self.alpha_filt.masked_fill_(rows, 0.)
+        self.bias_drift.masked_fill_(rows, 0.)
+        z0 = F.normalize(-grav_true_m + self.accel_bias_g, dim=-1)
+        self.z_hat.copy_(torch.where(rows, z0, self.z_hat))
+        self.p.copy_(torch.where(mask, self.p_ss, self.p))
+        self.history_gyro.copy_(torch.where(rows[None], omega_meas[None], self.history_gyro))
+        self.history_gravity.copy_(torch.where(rows[None], -z0[None], self.history_gravity))
+        self.pending.masked_fill_(mask, False)
 
     def seed_pending(self, root_quat_w, root_lin_vel_w, root_ang_vel_b, projected_gravity_b,
                      imu_mount_quat, gyro_bias):
-        """Seed only freshly reset environments without advancing running ones."""
-        ids = self.pending.nonzero().flatten()
-        if not len(ids):
-            return
+        """Seed freshly reset environments without advancing running ones."""
         omega_true = _quat_rotate_inverse(imu_mount_quat, root_ang_vel_b)
         grav_true_m = _quat_rotate_inverse(imu_mount_quat, projected_gravity_b)
         omega_raw = omega_true * self.gyro_scale + gyro_bias
         omega_meas = torch.round(
             omega_raw.clamp(-self.gyro_full_scale, self.gyro_full_scale) / self.gyro_quantum
         ) * self.gyro_quantum
-        self._seed_indices(ids, root_lin_vel_w, omega_true, omega_meas, grav_true_m)
+        self._seed_mask(self.pending.clone(), root_lin_vel_w, omega_true, omega_meas, grav_true_m)
 
+    def enable_cuda_graph(self):
+        """Capture the fixed-shape IMU step lazily on the first real sample."""
+        if torch.device(self.device).type != "cuda":
+            raise ValueError("The IMU CUDA graph requires a CUDA simulation device")
+        self._cuda_graph_enabled = True
+
+    def _capture_update(self, inputs):
+        # Every dynamic sensor buffer is mutated in place. Restore the state and
+        # RNG after warm-up so capture consumes no simulated sensor ticks.
+        names = ("pending", "prev_lin_vel_w", "prev_omega_true", "gyro_stages_buf",
+                 "prev_gyro_filt", "first_derivative", "alpha_filt", "bias_drift",
+                 "z_hat", "p", "history_gyro", "history_gravity", "last_lever_residual",
+                 "last_gate_accept", "last_gravity_error_deg")
+        from .gpu_pipeline import StatefulCudaGraph
+        self._cuda_graph = StatefulCudaGraph(self._update,
+            tuple(getattr(self, name) for name in names), *inputs, random=True)
+
+    @torch.inference_mode()
     def update(self, root_quat_w, root_lin_vel_w, root_ang_vel_b, projected_gravity_b,
+               imu_mount_quat, gyro_bias):
+        inputs = (root_quat_w, root_lin_vel_w, root_ang_vel_b, projected_gravity_b, imu_mount_quat, gyro_bias)
+        if not getattr(self, "_cuda_graph_enabled", False):
+            return self._update(*inputs)
+        if not hasattr(self, "_cuda_graph"):
+            self._capture_update(inputs)
+        self._cuda_graph(*inputs)
+
+    def _update(self, root_quat_w, root_lin_vel_w, root_ang_vel_b, projected_gravity_b,
                imu_mount_quat, gyro_bias):
         """Advance the 200 Hz IMU sensor, 2-stage gyro LPF, lever arm, and EKF by one tick."""
         omega_true = _quat_rotate_inverse(imu_mount_quat, root_ang_vel_b)
@@ -212,16 +238,8 @@ class EkfImuObservation:
         ) * self.gyro_quantum
 
         pend_mask = self.pending.clone()
-        pend_ids = pend_mask.nonzero().flatten()
-        if len(pend_ids):
-            self._seed_indices(pend_ids, root_lin_vel_w, omega_true, omega_meas, grav_true_m)
-
+        self._seed_mask(pend_mask, root_lin_vel_w, omega_true, omega_meas, grav_true_m)
         running = ~pend_mask
-        if not bool(running.any()):
-            self.last_gate_accept.fill_(True)
-            cos_err = (self.z_hat * (-grav_true_m)).sum(dim=-1).clamp(-1., 1.)
-            self.last_gravity_error_deg = torch.rad2deg(torch.acos(cos_err))
-            return
 
         # True body linear & angular acceleration at 200 Hz.
         a_lin_w = (root_lin_vel_w - self.prev_lin_vel_w) / self.dt
@@ -256,16 +274,16 @@ class EkfImuObservation:
         alpha_next = self.alpha_filt + self.alpha_lpf_alpha * (d_omega_filt - self.alpha_filt)
         if self.lever_substeps > 1:
             alpha_next = torch.where(self.first_derivative[:, None], d_omega_filt, alpha_next)
-            self.first_derivative = (self.first_derivative & ~running) | saturated
+            self.first_derivative.copy_(torch.where(running, saturated, self.first_derivative))
         alpha_next = torch.where(saturated[:, None], torch.zeros_like(alpha_next), alpha_next)
-        self.alpha_filt = torch.where(running[:, None], alpha_next, self.alpha_filt)
+        self.alpha_filt.copy_(torch.where(running[:, None], alpha_next, self.alpha_filt))
         f_corr = (accel_meas_g * GRAVITY_MPS2
                   - torch.cross(self.alpha_filt, self.r_nom, dim=-1)
                   - torch.cross(gyro_filt, torch.cross(gyro_filt, self.r_nom, dim=-1), dim=-1))
         if self.lever_substeps > 1:
             # Exclude accelerometer noise/bias from the modeled lever-arm error.
             residual = (f_sensor - f_origin_m) + (f_corr - accel_meas_g * GRAVITY_MPS2)
-            self.last_lever_residual = torch.where(running[:, None], residual, 0.)
+            self.last_lever_residual.copy_(torch.where(running[:, None], residual, self.last_lever_residual))
         a_corr_g = f_corr / GRAVITY_MPS2
 
         # RMCS ImuEkf: gyro predict (unfiltered omega_meas) + chi-square gated accel update.
@@ -288,18 +306,18 @@ class EkfImuObservation:
 
         z_next = torch.where(accept.unsqueeze(-1), z_corr, z_pred)
         p_next = torch.where(accept, p_corr, p_pred)
-        self.z_hat = torch.where(running[:, None], z_next, self.z_hat)
-        self.p = torch.where(running, p_next, self.p)
+        self.z_hat.copy_(torch.where(running[:, None], z_next, self.z_hat))
+        self.p.copy_(torch.where(running, p_next, self.p))
 
         # Shift 200 Hz observation delay ring buffers for running envs (pending envs already seeded).
         new_gyro = torch.cat((gyro_filt[None], self.history_gyro[:-1]))
         new_grav = torch.cat(((-self.z_hat)[None], self.history_gravity[:-1]))
-        self.history_gyro = torch.where(running[None, :, None], new_gyro, self.history_gyro)
-        self.history_gravity = torch.where(running[None, :, None], new_grav, self.history_gravity)
+        self.history_gyro.copy_(torch.where(running[None, :, None], new_gyro, self.history_gyro))
+        self.history_gravity.copy_(torch.where(running[None, :, None], new_grav, self.history_gravity))
 
-        self.last_gate_accept = torch.where(running, accept, torch.ones_like(accept))
+        self.last_gate_accept.copy_(torch.where(running, accept, torch.ones_like(accept)))
         cos_err = (self.z_hat * (-grav_true_m)).sum(dim=-1).clamp(-1., 1.)
-        self.last_gravity_error_deg = torch.rad2deg(torch.acos(cos_err))
+        self.last_gravity_error_deg.copy_(torch.rad2deg(torch.acos(cos_err)))
 
     def observe(self):
         """Return delayed (filtered_gyro_b, ekf_projected_gravity_b) at the policy boundary."""

@@ -48,7 +48,15 @@ def authenticate_source():
     locations = manifest.get("documentation_locations", {})
     if not set(locations).issubset(manifest["files_sha256"]):
         raise ValueError("Relocated documentation is absent from the original source manifest")
+    modifications = manifest.get("local_modifications", {})
+    if not set(modifications).issubset(manifest["files_sha256"]):
+        raise ValueError("Local source modification is absent from the original source manifest")
     for relative, expected in manifest["files_sha256"].items():
+        if relative in modifications:
+            modification = modifications[relative]
+            if modification["original_sha256"] != expected:
+                raise ValueError("Local source modification has a mismatched upstream hash: " + relative)
+            expected = modification["sha256"]
         if relative in locations:
             path = (ROOT / locations[relative]).resolve()
             within = (Path(relative).suffix == ".md"

@@ -109,3 +109,34 @@ def test_v29_wheel_does_not_stack_aggregate_delay_or_reload_feedback():
     dr = WheelGroundDynamics(spec, 512, "cpu", .005, 1.)
     for values, low, high in ((dr.age_ms, 1., 3.5), (dr.delay_ms, .5, 2.5), (dr.tau_ms, 1., 3.)):
         assert low <= values.min() < values.max() <= high
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph requires a GPU")
+def test_cuda_graph_feedback_and_command_history_match_eager():
+    from wheeled_tasks.wheelbipe_port.gpu_pipeline import StatefulCudaGraph
+
+    spec = load(V29_CONTRACT)
+    eager = LegFeedbackTiming(spec, 8, "cuda:0", .005, 0.)
+    replay = LegFeedbackTiming(spec, 8, "cuda:0", .005, 0.)
+    eager_action = PolicyActionDelay(spec, 8, "cuda:0", .005, 0.)
+    replay_action = PolicyActionDelay(spec, 8, "cuda:0", .005, 0.)
+    zero = torch.zeros(8, 4, device="cuda:0")
+    wheel = zero[:, :2]
+    replay.update_replay = StatefulCudaGraph(replay._update,
+        (replay.pending, replay.filtered, replay.history_q, replay.history_v,
+         replay.history_torque, replay.filtered_torque), zero, zero)
+    replay.actuate_replay = StatefulCudaGraph(replay._actuate,
+        (replay.history_torque, replay.filtered_torque, replay.motor.state), zero)
+    replay_action.apply_replay = StatefulCudaGraph(replay_action._apply,
+        (replay_action.pending, replay_action.history_leg, replay_action.history_wheel), zero, wheel)
+    for tick in range(20):
+        if tick == 7:
+            ids = torch.tensor([1, 5], device="cuda:0")
+            for component in (eager, replay, eager_action, replay_action):
+                component.reset(ids)
+        q = torch.full_like(zero, .01*tick)
+        dq = torch.full_like(zero, .1*tick)
+        torch.testing.assert_close(replay_action.apply(q, dq[:, :2]), eager_action.apply(q, dq[:, :2]))
+        torch.testing.assert_close(replay.update(q, dq), eager.update(q, dq))
+        torch.testing.assert_close(replay.actuate(dq), eager.actuate(dq))
+        torch.testing.assert_close(replay.observe(dq), eager.observe(dq))

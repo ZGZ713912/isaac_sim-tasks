@@ -790,9 +790,8 @@ class TaskSchedule:
         cmds = self.commands
         heights = torch.where(self.mask("height") | self.wave_active, wave, self.height)
         handed_over = self.handover_active & ((age - self.delay) >= self.handover_duration)
-        if handed_over.any():
-            cmds = torch.where(handed_over[:, None], self.post_jump_commands, cmds)
-            heights = torch.where(handed_over, self.post_jump_height, heights)
+        cmds = torch.where(handed_over[:, None], self.post_jump_commands, cmds)
+        heights = torch.where(handed_over, self.post_jump_height, heights)
         return cmds, heights
 
     def reference(self, age):
