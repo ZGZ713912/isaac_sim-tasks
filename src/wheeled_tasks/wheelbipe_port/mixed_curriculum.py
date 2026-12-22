@@ -863,15 +863,16 @@ class TaskSchedule:
         jump = self.requesters() & (age >= self.delay) & ~handed_over
         air = self.mask("airborne")
         selected = jump | air
-        result[selected] = 0.
-        result[selected, 4] = 1.
-        result[jump, 5] = self.apex[jump]
-        result[selected, 6] = torch.where(jump, age-self.delay, age)[selected].clamp(0., 6.)
+        result.masked_fill_(selected[:, None], 0.)
+        result[:, 4] = torch.where(selected, 1., result[:, 4])
+        result[:, 5] = torch.where(jump, self.apex, result[:, 5])
+        elapsed = torch.where(jump, age-self.delay, age).clamp(0., 6.)
+        result[:, 6] = torch.where(selected, elapsed, result[:, 6])
         if self.has_platform and not self.step_up:
             # Step-jump request: the operator-declared rise rides in the
             # reserved "stair" slot; flat requests keep it at zero.
             step = jump & self.mask("platform") & (self.mode == OVER)
-            result[step, 1] = self.rise[step]
+            result[:, 1] = torch.where(step, self.rise, result[:, 1])
         return result
 
 

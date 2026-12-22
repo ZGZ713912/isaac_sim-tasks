@@ -49,3 +49,9 @@ def update_peak_snapshot(previous, current, improved):
     if previous is None:
         previous = {name: torch.zeros_like(value) for name, value in current.items()}
     return {name: torch.where(improved, value, previous[name]) for name, value in current.items()}
+
+
+def masked_mean(values, mask):
+    """Mean over selected lanes without allocating a variable-size tensor."""
+    rows = values.reshape(len(mask), -1)
+    return rows.masked_fill(~mask[:, None], 0.).sum()/(mask.sum()*rows.shape[1])
