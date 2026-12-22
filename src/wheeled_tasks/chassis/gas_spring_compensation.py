@@ -83,6 +83,11 @@ class GasSpringCompensation:
         for knots in (self.compression, *(row["delta_rad"] for row in self.sides)):
             if not bool(torch.isfinite(knots).all() and (knots[1:] > knots[:-1]).all()):
                 raise ValueError("Gas-spring interpolation needs finite increasing knots")
+        extension = self.model["force_extension"]
+        if extension.get("low_compression_kind") == "linear_c1_endpoint_trend_v1":
+            self.low_anchor_force = self.interpolate(self.compression, self.force_n,
+                self.compression.new_tensor([extension["low_compression_anchor_m"]]))[0]
+
 
     @staticmethod
     def interpolate(knots, values, x):
@@ -94,7 +99,10 @@ class GasSpringCompensation:
         return torch.lerp(values[index - 1], values[index], u)
 
     def physical_force(self, compression):
-        if not bool(torch.isfinite(compression).all()):
+        finite = torch.isfinite(compression).all()
+        if getattr(self, "async_finite_check", False):
+            torch._assert_async(finite, "Nonfinite spring compression")
+        elif not bool(finite):
             raise ValueError("Nonfinite spring compression")
         replay = getattr(self, "force_tensor_replay", None)
         force, outside = self._evaluate_force(compression) if replay is None else replay(compression)
@@ -110,9 +118,7 @@ class GasSpringCompensation:
         high = self.force_n[-1] + extension["high_compression_slope_n_per_m"] * (s-self.compression[-1])
         if extension.get("low_compression_kind") == "linear_c1_endpoint_trend_v1":
             anchor = extension["low_compression_anchor_m"]
-            anchor_force = self.interpolate(self.compression, self.force_n,
-                self.compression.new_tensor([anchor]))[0]
-            low = anchor_force + extension["low_compression_slope_n_per_m"] * (s-anchor)
+            low = self.low_anchor_force + extension["low_compression_slope_n_per_m"] * (s-anchor)
             force = torch.where(s < anchor, low, measured)
         else:
             low = self.force_n[0] * torch.exp(extension["low_compression_rate_per_m"] * (s-self.compression[0]))

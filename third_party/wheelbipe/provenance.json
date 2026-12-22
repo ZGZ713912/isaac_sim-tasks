@@ -4,7 +4,7 @@
   "source_path": "/home/noir/Documents/workspace/example/wheeled-legged_RL",
   "source_commit": "0b62556b34977cc629fb5767e1cda9daa0d4bf36",
   "upstream_head_verified": true,
-  "upstream_files_modified": false,
+  "upstream_files_modified": true,
   "files_sha256": {
     "LICENSE": "bb5af8473935da5534a3e0056c5f16060992d0a39c5d2325a9dd4ac111d992dd",
     "scripts/utils/deformable_checkpoint.py": "09c925ca9a343ff5797aead8ae819523c0226011b72f41f8b864496301a707ab",
@@ -198,5 +198,12 @@
     "src/agent_tasks/direct/wheelbipe/ENV_LAYERS.md": "docs/third_party/wheelbipe/ENV_LAYERS.md",
     "src/agent_tasks/direct/wheelbipe/README.md": "docs/third_party/wheelbipe/README.md",
     "src/agent_tasks/direct/wheelbipe/TASK_TEMPLATE.md": "docs/third_party/wheelbipe/TASK_TEMPLATE.md"
+  },
+  "local_modifications": {
+    "src/agent_tasks/direct/wheelbipe/wheelbipe25_v3/env.py": {
+      "original_sha256": "9959c7fae6eff8591d655a18c29986f2c184c13f4905361b6c722efefbad12bc",
+      "sha256": "b60ed8d4a4c7038ae36ecf5fe7e14bb84f1e9bef794c2cf8a954b0637fc1a902",
+      "description": "Batch reward sanitization and numerical reset masking on the GPU; preserve reward terms and reductions."
+    }
   }
 }

@@ -4007,15 +4007,14 @@ class Wheelbipe25V3Env(DirectRLEnv):
         # 数值保护：
         # 1. 将每个 reward term 内部产生的 NaN/Inf 直接归零，防止污染 rollout。
         # 2. 对本 step 已判定物理爆炸的 env，整条 reward 置零，避免坏状态参与 PPO 更新。
-        bad_reward_envs = self._numerical_safety_reset_buf
-        if bad_reward_envs.any():
-            bad_reward_envs_f = bad_reward_envs.float()
-            keep_reward_envs_f = (~bad_reward_envs).float()
-        for key, value in rewards.items():
-            sanitized_value = torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
-            if bad_reward_envs.any():
-                sanitized_value = sanitized_value * keep_reward_envs_f
-            rewards[key] = sanitized_value
+        # RMCS GPU sampling: sanitize and mask the entire reward matrix on
+        # device. A Python truth test of a CUDA mask for every term stalls all
+        # queued simulation work, even when no environment needs a safety reset.
+        reward_names = tuple(rewards)
+        rewards_tensor = torch.stack(tuple(rewards.values()), dim=-1)
+        rewards_tensor = torch.nan_to_num(rewards_tensor, nan=0.0, posinf=0.0, neginf=0.0)
+        rewards_tensor.masked_fill_(self._numerical_safety_reset_buf[:, None], 0.)
+        rewards = dict(zip(reward_names, rewards_tensor.unbind(-1)))
         self._last_reward_terms = {key: value.detach() for key, value in rewards.items()}
 
         if bool(getattr(self.cfg, "reward_groups_enabled", False)):
@@ -4055,7 +4054,6 @@ class Wheelbipe25V3Env(DirectRLEnv):
             if key not in self._episode_sums:
                 self._episode_sums[key] = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
             self._episode_sums[key] += value
-        rewards_tensor = torch.stack([rewards[k] for k in self.cfg.rewards.keys()], dim=-1)
         total_reward = torch.sum(rewards_tensor, dim=-1)
         total_reward = torch.nan_to_num(total_reward, nan=0.0, posinf=0.0, neginf=0.0)
         self._last_total_reward = total_reward.detach()

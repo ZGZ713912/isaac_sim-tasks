@@ -42,3 +42,10 @@ def level_statistics(roles,counts,roll,pitch,radius,radius_max,flight,age,diffic
         radius_mean_m=means[:,4],radius_max_m=grouped_max(roles,radius_max,len(counts)),
         ordinary_tilt_over_3deg_fraction=normal[:,0],ordinary_tilt_over_6deg_fraction=normal[:,1],
         flight_landing_tilt_over_6deg_fraction=flying,difficulty_mean=means[:,10])
+
+
+def update_peak_snapshot(previous, current, improved):
+    """Retain the precise peak sample on device without a host scalar branch."""
+    if previous is None:
+        previous = {name: torch.zeros_like(value) for name, value in current.items()}
+    return {name: torch.where(improved, value, previous[name]) for name, value in current.items()}

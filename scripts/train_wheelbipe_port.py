@@ -59,6 +59,8 @@ def main():
     parser.add_argument("--save-interval",type=int,default=500)
     parser.add_argument("--seed",type=int,default=107)
     parser.add_argument("--device",default="cuda:0")
+    parser.add_argument("--sampling-backend", choices=("eager", "cuda-graph"),
+        help="GPU sampling execution backend; CUDA graph is the default for GPU train/benchmark/preflight")
     parser.add_argument("--headless",action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--steps",type=int,default=500)
@@ -318,6 +320,10 @@ def main():
             env = WheelbipePortEnv(cfg)
         if rigid_course and (env.leg_transmission is not None or env.ball_field is not None or caps is not None):
             raise ValueError("The rigid profiles require native legs, a ball-free scene and native PPO")
+        from wheeled_tasks.wheelbipe_port.gpu_pipeline import install as install_gpu_pipeline
+        sampling_backend = args.sampling_backend or (
+            "cuda-graph" if args.device.startswith("cuda") and args.mode != "evaluate" else "eager")
+        receipt["sampling_pipeline"] = install_gpu_pipeline(env, sampling_backend)
         wrapped = RslRlVecEnvWrapper(env)
         observations = wrapped.get_observations()
         dimensions = {name:list(value.shape) for name,value in observations.items()}
@@ -446,6 +452,10 @@ def main():
             ascent = getattr(env, "step_up_observer", None)
             passive_frames = released = supported_releases = 0
             passive_effort_peak = 0.
+            # Report synchronized native sampling wall time separately from setup.
+            if str(env.device).startswith("cuda"):
+                torch.cuda.synchronize(env.device)
+            sample_started = time.perf_counter()
             for step in range(args.steps):
                 actions = torch.empty(args.num_envs,6,device=env.device).uniform_(-.2,.2)
                 ascent_lanes = ascent.lanes() if ascent is not None else None
@@ -476,7 +486,12 @@ def main():
                         raise ValueError("Step-up preflight had an immediate numerical reset")
                 if env.motor_effort[:,(0,1,3,4)].abs().max()>40.00001 or env.motor_effort[:,(2,5)].abs().max()>4.50001:
                     raise ValueError("Electrical torque exceeded its delivered cap")
+            if str(env.device).startswith("cuda"):
+                torch.cuda.synchronize(env.device)
+            sample_elapsed = time.perf_counter()-sample_started
             receipt.update(status="preflight_complete",native_steps=args.steps,
+                preflight_sample_wall_s=sample_elapsed,
+                preflight_policy_steps_per_s=args.steps*args.num_envs/sample_elapsed,
                 physical_steps=args.steps*cfg.decimation,max_constraint_gap_m=peak_gap,
                 spring_force_range_N=[minimum_spring,maximum_spring],resets=terminated,
                 all_state_reward_observation_finite=True)

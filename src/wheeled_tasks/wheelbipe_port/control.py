@@ -40,8 +40,8 @@ def tuck_spring_effort(position, target, pd_effort, eligible, holding_effort, se
             or position.shape != holding_effort.shape or position.shape[-1] != 4
             or eligible.shape != position.shape[:-1]):
         raise ValueError("Tuck compensation requires aligned four-axis inputs and eligibility")
-    coefficients = position.new_tensor([[-1.,1.],[1.,-1.]])
-    relative = lambda value: (value.unflatten(-1,(2,2))*coefficients).sum(-1)
+    def relative(value):
+        return torch.stack((value[..., 1]-value[..., 0], value[..., 2]-value[..., 3]), dim=-1)
     error = relative(position)-relative(target)
     intent = smooth_ramp((error-settings["error_on_rad"])/
                          (settings["error_full_rad"]-settings["error_on_rad"]))
@@ -54,7 +54,8 @@ def tuck_spring_effort(position, target, pd_effort, eligible, holding_effort, se
     # mechanical branch. It is never evaluated at the virtual target.
     inward = (-.5*relative(holding_effort)).clamp_min(0.)
     magnitude = (inward*settings["gain"]).clamp_max(settings["cap_nm"])*gate
-    effort = (-coefficients*magnitude[...,None]).flatten(-2)
+    left, right = magnitude.unbind(-1)
+    effort = torch.stack((left, -left, -right, right), dim=-1)
     return effort, gate
 
 

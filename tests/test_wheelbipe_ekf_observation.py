@@ -159,3 +159,34 @@ def test_ekf_randomized_lanes_span_bounds_and_keep_unit_gravity():
     assert g.shape == (256, 3) and gr.shape == (256, 3)
     assert torch.isfinite(g).all() and torch.isfinite(gr).all()
     torch.testing.assert_close(gr.norm(dim=-1), torch.ones(256), atol=1e-5, rtol=0.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph requires a GPU")
+def test_cuda_graph_matches_eager_through_partial_and_full_resets():
+    spec = _zero_noise_nominal_spec()
+    eager = EkfImuObservation(spec, 8, "cuda:0", .005, 0.)
+    replay = EkfImuObservation(spec, 8, "cuda:0", .005, 0.)
+    replay.enable_cuda_graph()
+    quat = torch.zeros(8, 4, device="cuda:0")
+    quat[:, 0] = 1.
+    gravity = torch.zeros(8, 3, device="cuda:0")
+    gravity[:, 2] = -1.
+    bias = torch.zeros(8, 3, device="cuda:0")
+    fields = ("pending", "p", "z_hat", "history_gyro", "history_gravity", "first_derivative",
+              "alpha_filt", "last_gate_accept", "last_gravity_error_deg")
+    for tick in range(24):
+        if tick in (7, 13):
+            ids = torch.tensor([1, 4], device="cuda:0") if tick == 7 else torch.arange(8, device="cuda:0")
+            eager.reset(ids)
+            replay.reset(ids)
+        velocity = torch.full((8, 3), tick*.001, device="cuda:0")
+        omega = torch.full((8, 3), tick*.01, device="cuda:0")
+        inputs = (quat, velocity, omega, gravity, quat, bias)
+        if tick == 7:
+            eager.seed_pending(*inputs)
+            replay.seed_pending(*inputs)
+        eager.update(*inputs)
+        replay.update(*inputs)
+        for name in fields:
+            torch.testing.assert_close(getattr(replay, name), getattr(eager, name))
+        torch.testing.assert_close(replay.observe(), eager.observe())
