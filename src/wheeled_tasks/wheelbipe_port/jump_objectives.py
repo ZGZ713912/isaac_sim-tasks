@@ -93,6 +93,10 @@ class JumpSequence:
         self.values = {key: torch.zeros_like(z) for key in names}
         for key in ("capture_valid", "tuck_held", "extended", "buffered", "apex_sampled", "recorded"):
             self.values[key] = torch.zeros_like(z, dtype=torch.bool)
+        # These two fixed-shape history buffers exist before the first sample
+        # so GPU compilation does not need to specialize on a changing dict.
+        for key in ("minimum_leg_lengths", "touch_leg_lengths"):
+            self.values[key] = z.new_zeros(len(z), 2)
         for key in ("push_axis_effort_integral", "push_axis_peak_effort", "push_axis_saturation_time"):
             self.values[key] = torch.zeros(len(z), 4, device=z.device)
         self.course = None
@@ -293,8 +297,6 @@ class JumpSequence:
         v["tuck_delay"] = torch.where(first, age-v["air_start_age"], v["tuck_delay"])
         v["tuck_held"] |= reached
         # The extension check is bilateral; the less extended leg decides.
-        if "minimum_leg_lengths" not in v:
-            v["minimum_leg_lengths"] = torch.zeros_like(leg_lengths)
         minimum = v["minimum_leg_lengths"]
         new = in_flight & (minimum.amin(-1) <= 0.)
         minimum = torch.where(new[:, None], leg_lengths, minimum)
@@ -345,8 +347,6 @@ class JumpSequence:
             v["apex_clearance"] = torch.where(apex & ~observer.landed, clear, v["apex_clearance"])
         v["apex_sampled"] |= apex
         if leg_lengths is not None:
-            if "touch_leg_lengths" not in v:
-                v["touch_leg_lengths"] = torch.zeros_like(leg_lengths)
             v["touch_leg_lengths"] = torch.where(landing[:, None], leg_lengths, v["touch_leg_lengths"])
             compression = (v["touch_leg_lengths"]-leg_lengths).amin(-1).clamp_min(0.)
             v["buffer_compression"] = torch.maximum(v["buffer_compression"], compression*observer.landed)

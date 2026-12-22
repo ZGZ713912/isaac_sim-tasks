@@ -80,3 +80,62 @@ def test_fast_jump_capture_and_evaluation():
     assert logs[prefix+"over_2_5_requested_episodes_total"] == 12
     assert logs[prefix+"over_2_5_speed_launch_fraction"] == 0.
     assert logs[prefix+"over_2_5_release_vx_mean_m_s"] == pytest.approx(1.7)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU fusion requires CUDA")
+def test_compiled_jump_and_terrain_observers_match_eager_across_resets():
+    from wheeled_tasks.wheelbipe_port.terrain_objectives import TerrainObjectives
+
+    count, device = 64, "cuda:0"
+    spec = specification(REAL2SIM_V34_PROFILE)
+    schedules = [TaskSchedule(count, device, 107, spec) for _ in range(2)]
+    ids = torch.arange(count, device=device)
+    mass = torch.full((count,), 23., device=device)
+    for schedule in schedules:
+        schedule.reset(ids, 20000)
+    eager, fused = [JumpObserver(schedule, .005, mass) for schedule in schedules]
+    terrain_eager, terrain_fused = [TerrainObjectives(schedule, .005, mass, max_leg_reach=[.4, .4])
+                                    for schedule in schedules]
+    fused.observe = torch.compile(fused.observe, fullgraph=True, dynamic=False)
+    terrain_fused.observe = torch.compile(terrain_fused.observe, fullgraph=True, dynamic=False)
+    zero = torch.zeros_like(mass)
+    xy = torch.zeros(count, 2, device=device)
+    wheel_xy = torch.zeros(count, 2, 2, device=device)
+    gravity = torch.zeros(count, 3, device=device)
+    gravity[:, 2] = -1.
+    velocity = torch.zeros_like(gravity)
+
+    for tick in range(16):
+        if tick == 8:
+            for schedule, observer, terrain in zip(schedules, (eager, fused), (terrain_eager, terrain_fused)):
+                selected = ids[::2]
+                schedule.reset(selected, 24000)
+                observer.reset(selected)
+                terrain.reset(selected)
+        if tick % 4 == 0:
+            eager.begin_interval()
+            fused.begin_interval()
+        grounded = tick % 8 < 4
+        force = torch.full_like(xy, 120. if grounded else 0.)
+        clearance = torch.full_like(xy, 0. if grounded else .20)
+        velocity[:, 2] = .5 if tick % 8 < 6 else -.5
+        height = zero+.3+clearance[:, 0]
+        leg_lengths = torch.full_like(xy, .25 if grounded else .20)
+        physics = JumpPhysics(height, velocity[:, 2], force, torch.full((count, 4), 10., device=device),
+            torch.ones(count, 4, device=device), height-.1, pitch_rate=zero, wheel_body_x=xy,
+            pitch_momentum=zero, forward_speed=zero+2.)
+        age = schedules[0].delay+.4+tick*.005
+        args = (age, height, velocity, gravity, clearance, force, zero, zero, leg_lengths, None, physics)
+        eager.observe(*args)
+        fused.observe(*args)
+        terrain_args = (age, xy, wheel_xy, clearance, xy, force, height, velocity[:, 2],
+                        gravity, zero, zero, zero, velocity[:, 2], None)
+        terrain_eager.observe(*terrain_args, eager, leg_reach=leg_lengths, leg_power=xy)
+        terrain_fused.observe(*terrain_args, fused, leg_reach=leg_lengths, leg_power=xy)
+        for left, right in ((eager, fused), (terrain_eager, terrain_fused),
+                            (terrain_eager.step_down, terrain_fused.step_down), (terrain_eager.bump, terrain_fused.bump)):
+            for key, value in vars(left).items():
+                if isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(getattr(right, key), value, atol=1e-5, rtol=1e-5)
+        for key, value in eager.sequence.values.items():
+            torch.testing.assert_close(fused.sequence.values[key], value, atol=1e-5, rtol=1e-5)

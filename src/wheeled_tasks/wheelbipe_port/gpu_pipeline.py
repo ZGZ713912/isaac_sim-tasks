@@ -49,12 +49,25 @@ class StatefulCudaGraph:
 
 
 def install(env, backend):
-    if backend not in ("eager", "cuda-graph"):
+    if backend not in ("eager", "cuda-graph", "gpu-compiled"):
         raise ValueError("Unknown Wheelbipe sampling backend")
-    captured = []
-    if backend == "cuda-graph":
-        if torch.device(env.device).type != "cuda":
-            raise ValueError("CUDA graph sampling requires GPU physics and tensors")
+    from isaacsim.core.simulation_manager import SimulationManager
+    import carb
+    scene = env.cfg.sim.physics_prim_path
+    settings = carb.settings.get_settings()
+    physics = dict(device=SimulationManager.get_physics_sim_device(),
+        gpu_dynamics=bool(SimulationManager.is_gpu_dynamics_enabled(scene)),
+        broadphase=str(SimulationManager.get_broadphase_type(scene)),
+        suppress_readback=settings.get_as_bool("/physics/suppressReadback"),
+        fabric=settings.get_as_bool("/physics/fabricEnabled"),
+        joint_state_device=str(env.robot.data.joint_pos.device))
+    captured, compiled = [], []
+    if backend != "eager":
+        if (torch.device(env.device).type != "cuda" or physics["device"] != str(env.device)
+                or not physics["gpu_dynamics"] or physics["broadphase"] != "GPU"
+                or not physics["suppress_readback"] or not physics["fabric"]
+                or physics["joint_state_device"] != str(env.device)):
+            raise ValueError(f"GPU sampling requires live GPU dynamics and Fabric: {physics}")
         with torch.inference_mode():
             if env.ekf_imu is not None:
                 env.ekf_imu.enable_cuda_graph()
@@ -85,6 +98,15 @@ def install(env, backend):
             plant.force_tensor_replay = TensorCudaGraph(plant._evaluate_force, compression)
             plant.async_finite_check = True
             captured.append("gas_spring_force")
+    if backend == "gpu-compiled":
+        # Observe methods consume already-read GPU tensors. Inductor can fuse
+        # their physics-rate arithmetic and state transitions as one full graph,
+        # while native PhysX read/write calls remain outside compilation.
+        for name in ("jump_observer", "terrain_objectives"):
+            observer = getattr(env, name, None)
+            if observer is not None:
+                observer.observe = torch.compile(observer.observe, fullgraph=True, dynamic=False)
+                compiled.append(name)
     env.port_sampling_backend = backend
-    return dict(backend=backend, captured=captured, physics_device=str(env.device),
+    return dict(backend=backend, captured=captured, compiled=compiled, physics=physics,
                 policy_step_remains_native=True, diagnostics="device peak snapshot")
