@@ -111,11 +111,13 @@ class TerrainEnvironmentMixin:
         return ((data.body_com_pos_w[...,2]*weights).sum(-1)-self.terrain.env_origins[:,2],
                 (data.body_com_lin_vel_w[...,2]*weights).sum(-1))
 
-    def _observe_v9_terrain(self, age, xy, bottom, support, force_z, height, nonwheel, *, leg_reach):
+    def _observe_v9_terrain(self, age, xy, bottom, support, force_z, height, nonwheel, *, leg_reach,
+                            com_vz=None, heading=None, forward_speed=None):
         data = self.robot.data
-        heading = quat_apply(data.root_quat_w,data.root_quat_w.new_tensor([1.,0.,0.]).expand(self.num_envs,-1))[:,:2]
-        heading = heading/heading.norm(dim=-1,keepdim=True).clamp_min(1e-6)
-        speed = (data.root_lin_vel_w[:,:2]*heading).sum(-1)
+        if heading is None:
+            heading = quat_apply(data.root_quat_w, self._mixed_forward_axis)[:, :2]
+            heading = heading/heading.norm(dim=-1,keepdim=True).clamp_min(1e-6)
+        speed = (data.root_lin_vel_w[:,:2]*heading).sum(-1) if forward_speed is None else forward_speed
         slip = None
         if self.ball_field is not None:
             offset = quat_apply(data.body_quat_w[:,self._mixed_wheel_ids],self._mixed_wheel_offset.expand(self.num_envs,-1,-1))
@@ -124,7 +126,8 @@ class TerrainEnvironmentMixin:
             lateral = torch.stack((-heading[:,1],heading[:,0],torch.zeros_like(heading[:,0])),-1)
             rolling_speed = (omega*lateral[:,None]).sum(-1)*self._mixed_wheel_radius
             slip = (rolling_speed-(center_velocity[...,:2]*heading[:,None]).sum(-1)).abs().mean(-1)
-        _,com_vz = self._com_state()
+        if com_vz is None:
+            _,com_vz = self._com_state()
         root_xy = data.root_pos_w[:,:2]-self.terrain.env_origins[:,:2]
         power = None
         if self.cfg.port_mixed_spec.get("bump", {}).get("side_offset_m"):
