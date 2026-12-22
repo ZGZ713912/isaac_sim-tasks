@@ -677,13 +677,16 @@ class PolicyActionDelay:
         self.history_wheel[:, env_ids] = 0.
 
     def apply(self, leg_actions, wheel_actions):
-        pend = self.pending.nonzero().flatten()
-        if len(pend):
-            self.history_leg[:, pend] = leg_actions[pend]
-            self.history_wheel[:, pend] = wheel_actions[pend]
-            self.pending[pend] = False
-        self.history_leg = torch.cat((leg_actions[None], self.history_leg[:-1]))
-        self.history_wheel = torch.cat((wheel_actions[None], self.history_wheel[:-1]))
+        replay = getattr(self, "apply_replay", None)
+        return self._apply(leg_actions, wheel_actions) if replay is None else replay(leg_actions, wheel_actions)
+
+    def _apply(self, leg_actions, wheel_actions):
+        pending = self.pending[None, :, None]
+        self.history_leg.copy_(torch.where(pending, leg_actions[None], self.history_leg))
+        self.history_wheel.copy_(torch.where(pending, wheel_actions[None], self.history_wheel))
+        self.pending.zero_()
+        self.history_leg.copy_(torch.cat((leg_actions[None], self.history_leg[:-1])))
+        self.history_wheel.copy_(torch.cat((wheel_actions[None], self.history_wheel[:-1])))
         legs = self.history_leg[self.delay_ticks, self._env_ids]
         wheels = self.history_wheel[self.delay_ticks, self._env_ids]
         if self.fraction is not None:
@@ -724,7 +727,7 @@ class DelayedMotor:
         end = newer + self.new_decay * (mid - newer)
         # Integral of y = u - tau * dy/dt.
         result = torch.lerp(newer, older, self.f) + self.tau * (self.state - end)
-        self.state = end
+        self.state.copy_(end)
         return result
 
 
@@ -903,25 +906,28 @@ class LegFeedbackTiming:
         return (1. - weight) * first + weight * second
 
     def _seed(self, q, dq):
-        ids = self.pending.nonzero().flatten()
-        if len(ids):
-            self.filtered[ids] = dq[ids]
-            self.history_q[:, ids] = q[ids]
-            self.history_v[:, ids] = dq[ids]
-            self.history_torque[:, ids] = 0.
-            self.filtered_torque[ids] = 0.
-            self.pending[ids] = False
+        pending = self.pending[:, None]
+        self.filtered.copy_(torch.where(pending, dq, self.filtered))
+        self.history_q.copy_(torch.where(pending[None], q[None], self.history_q))
+        self.history_v.copy_(torch.where(pending[None], dq[None], self.history_v))
+        self.history_torque.masked_fill_(pending[None], 0.)
+        self.filtered_torque.masked_fill_(pending, 0.)
+        self.pending.zero_()
 
     def update(self, q, dq):
         """True leg state -> (q_meas, dq_meas) used by the PD."""
+        replay = getattr(self, "update_replay", None)
+        return self._update(q, dq) if replay is None else replay(q, dq)
+
+    def _update(self, q, dq):
         q = self.quantize_position(q)
         self._seed(q, dq)
-        previous = self.filtered
-        self.filtered = previous + self.alpha*(dq-previous)
-        measured = self.filtered if self.relative_ticks is None else torch.lerp(
-            self.filtered, previous, self.relative_ticks)
-        self.history_q = torch.cat((q[None], self.history_q[:-1]))
-        self.history_v = torch.cat((measured[None], self.history_v[:-1]))
+        updated = self.filtered + self.alpha*(dq-self.filtered)
+        measured = updated if self.relative_ticks is None else torch.lerp(
+            updated, self.filtered, self.relative_ticks)
+        self.filtered.copy_(updated)
+        self.history_q.copy_(torch.cat((q[None], self.history_q[:-1])))
+        self.history_v.copy_(torch.cat((measured[None], self.history_v[:-1])))
         return (self.interpolate(self.history_q, self.feedback_ticks),
                 self.quantize(self.interpolate(self.history_v, self.feedback_ticks)))
 
@@ -941,13 +947,18 @@ class LegFeedbackTiming:
         return torch.where(self.pending[:, None], current, sample)
 
     def actuate(self, torque):
-        self.history_torque = torch.cat((torque[None], self.history_torque[:-1]))
+        replay = getattr(self, "actuate_replay", None)
+        return self._actuate(torque) if replay is None else replay(torque)
+
+    def _actuate(self, torque):
+        self.history_torque.copy_(torch.cat((torque[None], self.history_torque[:-1])))
         if self.motor is not None:
             return self.motor.mean(self.history_torque)
         applied = self.interpolate(self.history_torque, self.actuation_ticks)
         if self.torque_decay is not None:
-            self.filtered_torque = self.torque_decay*self.filtered_torque + (1.-self.torque_decay)*applied
-            return self.filtered_torque
+            updated = self.torque_decay*self.filtered_torque + (1.-self.torque_decay)*applied
+            self.filtered_torque.copy_(updated)
+            return updated
         return applied
 
     def summary(self):

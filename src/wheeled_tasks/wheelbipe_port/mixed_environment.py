@@ -993,11 +993,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             arc = ((s.mask("forward") | s.mask("reverse") | s.mask("dash"))
                    & (self.command[:, 0].abs() > .2) & (self.command[:, 2].abs() > .1))
             logs["Mixed/arc/envs"] = arc.sum().float()
-            if arc.any():
-                velocity = self.robot.data.root_lin_vel_b
-                logs["Mixed/arc/yaw_error_abs_mean_rad_s"] = (
-                    self.robot.data.root_ang_vel_b[arc, 2]-self.command[arc, 2]).abs().mean()
-                logs["Mixed/arc/vx_error_abs_mean_m_s"] = (velocity[arc, 0]-self.command[arc, 0]).abs().mean()
+            velocity = self.robot.data.root_lin_vel_b
+            count = arc.sum().clamp_min(1)
+            yaw_error = (self.robot.data.root_ang_vel_b[:, 2]-self.command[:, 2]).abs()
+            vx_error = (velocity[:, 0]-self.command[:, 0]).abs()
+            logs["Mixed/arc/yaw_error_abs_mean_rad_s"] = yaw_error.masked_fill(~arc, 0.).sum()/count
+            logs["Mixed/arc/vx_error_abs_mean_m_s"] = vx_error.masked_fill(~arc, 0.).sum()/count
         o = self.platform_observer
         if self.step_up_observer is not None:
             step = self.step_up_observer
@@ -1019,5 +1020,4 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         logs["Mixed/platform/requested_envs"] = (over & (s.delay < 999.)).sum().float()
         logs["Mixed/platform/on_top_envs"] = (o.seen_top & lane).sum().float()
         done = over & o.top_landed
-        logs["Mixed/platform/edge_clearance_mean_m"] = (o.min_clearance[done].mean() if done.any()
-            else torch.zeros((), device=self.device))
+        logs["Mixed/platform/edge_clearance_mean_m"] = (o.min_clearance.masked_fill(~done, 0.).sum()/done.sum().clamp_min(1))
