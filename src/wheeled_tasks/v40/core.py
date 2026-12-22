@@ -184,13 +184,18 @@ def decode_targets(actions6, joint_pos6, contract):
     return targets, wheel, clipped
 
 
-def motor_torque_limit(joint_speed, wheel_config):
+def motor_torque_limit(joint_speed, wheel_config, *, async_finite_check=False):
     """Apply an explicitly wheel-side capacity cap, or convert a motor curve once.
 
     No extrapolation of positive torque beyond the supplied speed domain.
     The default curve is explicitly an unverified linear research prior.
     """
-    if not isinstance(joint_speed, torch.Tensor) or not joint_speed.is_floating_point() or not torch.isfinite(joint_speed).all():
+    if not isinstance(joint_speed, torch.Tensor) or not joint_speed.is_floating_point():
+        raise ValueError('joint_speed must be a finite floating tensor')
+    finite = torch.isfinite(joint_speed).all()
+    if async_finite_check and joint_speed.is_cuda:
+        torch._assert_async(finite, 'joint_speed must be a finite floating tensor')
+    elif not bool(finite):
         raise ValueError('joint_speed must be a finite floating tensor')
     ratio = wheel_config['gear_ratio']
     eta = wheel_config['gearbox_efficiency']

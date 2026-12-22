@@ -120,9 +120,9 @@ class TerrainEnvironmentMixin:
         speed = (data.root_lin_vel_w[:,:2]*heading).sum(-1) if forward_speed is None else forward_speed
         slip = None
         if self.ball_field is not None:
-            offset = quat_apply(data.body_quat_w[:,self._mixed_wheel_ids],self._mixed_wheel_offset.expand(self.num_envs,-1,-1))
-            omega = data.body_ang_vel_w[:,self._mixed_wheel_ids]
-            center_velocity = data.body_lin_vel_w[:,self._mixed_wheel_ids]+torch.cross(omega,offset,dim=-1)
+            offset = quat_apply(data.body_quat_w[:, self._mixed_wheel_index],self._mixed_wheel_offset.expand(self.num_envs,-1,-1))
+            omega = data.body_ang_vel_w[:, self._mixed_wheel_index]
+            center_velocity = data.body_lin_vel_w[:, self._mixed_wheel_index]+torch.cross(omega,offset,dim=-1)
             lateral = torch.stack((-heading[:,1],heading[:,0],torch.zeros_like(heading[:,0])),-1)
             rolling_speed = (omega*lateral[:,None]).sum(-1)*self._mixed_wheel_radius
             slip = (rolling_speed-(center_velocity[...,:2]*heading[:,None]).sum(-1)).abs().mean(-1)
@@ -131,9 +131,8 @@ class TerrainEnvironmentMixin:
         root_xy = data.root_pos_w[:,:2]-self.terrain.env_origins[:,:2]
         power = None
         if self.cfg.port_mixed_spec.get("bump", {}).get("side_offset_m"):
-            legs = (0, 1, 3, 4)
-            dq = data.joint_vel[:, [self.motor_ids[i] for i in legs]]
-            power = (self.motor_effort[:, legs]*dq).reshape(-1, 2, 2).sum(-1)
+            dq = data.joint_vel[:, self._native_leg_index]
+            power = (self.motor_effort[:, self._leg_output_index]*dq).reshape(-1, 2, 2).sum(-1)
         self.terrain_objectives.observe(age,root_xy,xy,bottom,support,force_z,height,
             data.root_lin_vel_w[:,2],data.projected_gravity_b,speed,self.command[:,0],nonwheel,
             com_vz,slip,self.jump_observer,leg_reach=leg_reach,leg_power=power)
@@ -141,7 +140,7 @@ class TerrainEnvironmentMixin:
     def _log_v9_terrain(self, logs):
         from .terrain_curriculum import STAND,SPIN,DRIVE,JUMP
         s,t,o = self.task_schedule,self.task_schedule.terrain,self.terrain_objectives
-        from .diagnostics import level_statistics
+        from .diagnostics import level_statistics, masked_mean
         difficulty = torch.where(s.mask("jump"),s.apex,0.)
         if s.spin_course is not None:
             difficulty = torch.where(s.mask("spin"), self.command[:, 2].abs()*(30./math.pi), difficulty)
@@ -161,14 +160,14 @@ class TerrainEnvironmentMixin:
             logs["Hold/"+task+"/radius_max_m"] = stats["radius_max_m"][i]
             logs["Mixed/"+task+"/difficulty_mean"] = stats["difficulty_mean"][i]
         limits = t.limits()
-        scalar = lambda x: s.height.new_tensor(float(x))
+        scalar = lambda x: torch.full((), float(x), device=s.height.device)
         logs["Mixed/slope/angle_limit_deg"] = scalar(limits["slope"])
         logs["Mixed/slope/jump_prob"] = scalar(limits["jump_probability"])
         for mode,name in ((SPIN,"spin"),(STAND,"stand"),(DRIVE,"drive"),(JUMP,"jump")):
             logs["Mixed/slope/"+name+"_envs"] = (s.mask("slope") & t.active & (t.mode == mode)).sum().float()
         logs["Mixed/slope/flat_envs"] = (s.mask("slope") & ~t.active).sum().float()
         spin = s.mask("slope") & (t.mode == SPIN)
-        logs["Mixed/slope/spin_rpm_abs_mean"] = t.spin_rpm[spin].sum()/spin.sum().clamp_min(1)
+        logs["Mixed/slope/spin_rpm_abs_mean"] = t.spin_rpm.masked_fill(~spin, 0.).sum()/spin.sum().clamp_min(1)
         logs["Mixed/slope/spin_rpm_difficulty_mean"] = logs["Mixed/slope/spin_rpm_abs_mean"]
         logs["Mixed/slope/segment_success_count_per_step"] = o.slope_event.sum()
         down = o.step_down
@@ -177,9 +176,9 @@ class TerrainEnvironmentMixin:
         for name in ("success","stumble","timeout"):
             logs["Mixed/step_down/"+name+"_count_per_step"] = getattr(down,name+"_event").sum().float()
         mask = s.mask("step_down")
-        logs["Mixed/step_down/landing_force_peak_bw"] = (down.force_peak[mask]/down.weight[mask]).mean()
-        logs["Mixed/step_down/window_tilt_max_deg_mean"] = down.max_tilt_w[mask].mean()
-        logs["Mixed/step_down/speed_ratio_min_mean"] = down.min_ratio_w[mask].mean()
+        logs["Mixed/step_down/landing_force_peak_bw"] = masked_mean(down.force_peak/down.weight, mask)
+        logs["Mixed/step_down/window_tilt_max_deg_mean"] = masked_mean(down.max_tilt_w, mask)
+        logs["Mixed/step_down/speed_ratio_min_mean"] = masked_mean(down.min_ratio_w, mask)
         if down.support_cfg is not None:
             window = down.window & ~down.timeout
             logs["Mixed/step_down/transfer_envs"] = (window & ~down.landed).sum().float()
@@ -191,7 +190,7 @@ class TerrainEnvironmentMixin:
                 logs[f"Mixed/step_down/{side}_first_support_delay_s"] = (
                     (down.first_support_delay[:, index]*acquired).sum()/acquired.sum().clamp_min(1))
                 logs[f"Mixed/step_down/{side}_support_acquired_envs"] = acquired.sum().float()
-            logs["Mixed/step_down/unsupported_time_s_mean"] = down.support_delay_integral[mask].mean()
+            logs["Mixed/step_down/unsupported_time_s_mean"] = masked_mean(down.support_delay_integral, mask)
         if o.bump is not None:
             bump,mask = o.bump,s.mask("bump")
             logs["Mixed/bump/height_limit_m"] = scalar(limits["bump"])
@@ -203,14 +202,14 @@ class TerrainEnvironmentMixin:
                     logs[f"Bump/{side}_work_J_sum"] = (bump.work*bump.done_now*side_mask).sum()
             logs["Mixed/bump/strip_success_count_per_step"] = bump.success_count.sum()
             logs["Mixed/bump/strip_failure_count_per_step"] = bump.failure_count.sum()
-            logs["Mixed/bump/window_tilt_max_deg_mean"] = bump.max_tilt[mask].amax(-1).mean()
-            logs["Mixed/bump/speed_ratio_min_mean"] = bump.min_ratio[mask].amin(-1).mean()
-            logs["Mixed/bump/height_dev_max_m_mean"] = bump.max_hdev[mask].amax(-1).mean()
+            logs["Mixed/bump/window_tilt_max_deg_mean"] = masked_mean(bump.max_tilt.amax(-1), mask)
+            logs["Mixed/bump/speed_ratio_min_mean"] = masked_mean(bump.min_ratio.amin(-1), mask)
+            logs["Mixed/bump/height_dev_max_m_mean"] = masked_mean(bump.max_hdev.amax(-1), mask)
         if o.balls is not None:
             balls,mask = o.balls,s.mask("balls")
-            logs["Mixed/balls/coverage"] = t.coverage[mask].mean()
-            logs["Mixed/balls/tilt_max_deg_mean"] = balls.max_tilt[mask].mean()
-            logs["Mixed/balls/radius_max_m_mean"] = balls.max_radius[mask].mean()
-            logs["Mixed/balls/wheel_slip_mean_m_s"] = (balls.slip_sum[mask]/balls.samples[mask].clamp_min(1.)).mean()
+            logs["Mixed/balls/coverage"] = masked_mean(t.coverage, mask)
+            logs["Mixed/balls/tilt_max_deg_mean"] = masked_mean(balls.max_tilt, mask)
+            logs["Mixed/balls/radius_max_m_mean"] = masked_mean(balls.max_radius, mask)
+            logs["Mixed/balls/wheel_slip_mean_m_s"] = masked_mean(balls.slip_sum/balls.samples.clamp_min(1.), mask)
         if not getattr(self,"port_sequence_metrics_in_runner",False):
             logs.update(o.metrics())

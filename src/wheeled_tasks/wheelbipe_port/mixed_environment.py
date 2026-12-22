@@ -9,6 +9,7 @@ from .terrain_environment import TerrainEnvironmentMixin
 from .mixed_curriculum import (DRIVE_OFF, FLAT, OVER, JumpObserver, PlatformObserver, TaskSchedule,
     reward_names, tasks_for)
 from .training_profile import apply_phase, phase_for_update
+from .diagnostics import masked_mean
 
 
 class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
@@ -122,6 +123,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             from .spin_course import GimbalScan
             self.scan = GimbalScan(self.robot, self.task_schedule)
         self._mixed_wheel_ids = [self.robot.cad_body_names.index(name) for name in wheel_names]
+        self._mixed_wheel_index = torch.tensor(self._mixed_wheel_ids, device=self.device, dtype=torch.long)
+        self._mixed_sensor_wheel_index = torch.tensor(self._mixed_sensor_wheel_ids, device=self.device, dtype=torch.long)
+        self._mixed_sensor_other_index = torch.tensor(self._mixed_sensor_other_ids, device=self.device, dtype=torch.long)
         self._mixed_wheel_offset = torch.tensor([[row[3] for row in c["origin"][:3]] for c in collisions], device=self.device)
         self._mixed_wheel_axis = torch.tensor([[row[2] for row in c["origin"][:3]] for c in collisions], device=self.device)
         self._mixed_wheel_radius = torch.tensor([c["radius"] for c in collisions], device=self.device)
@@ -202,8 +206,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
 
     def _wheel_geometry(self):
         """Env-local wheel-centre XY and wheel-bottom height above the floor, (N, 2)."""
-        q = self.robot.data.body_quat_w[:, self._mixed_wheel_ids]
-        center = self.robot.data.body_pos_w[:, self._mixed_wheel_ids]+quat_apply(q,
+        q = self.robot.data.body_quat_w[:, self._mixed_wheel_index]
+        center = self.robot.data.body_pos_w[:, self._mixed_wheel_index]+quat_apply(q,
             self._mixed_wheel_offset.expand(self.num_envs, -1, -1))
         axis = quat_apply(q, self._mixed_wheel_axis.expand(self.num_envs, -1, -1))
         extent_z = (self._mixed_wheel_radius*(1-axis[:, :, 2].square()).clamp_min(0.).sqrt()
@@ -239,9 +243,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         legs = (0, 1, 3, 4)
         elapsed = self._mixed_age() - self.task_schedule.delay
         elapsed += ((self.port_physics_calls - 1) % self.cfg.decimation) * self.physics_dt
-        wheel_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
-        self.motor_effort[:, legs] = transfer_effort(
-            self._pitch_transfer, self.motor_effort[:, legs], dq[:, legs], wheel_z,
+        wheel_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_index, 2]
+        self.motor_effort[:, self._leg_output_index] = transfer_effort(
+            self._pitch_transfer, self.motor_effort[:, self._leg_output_index], dq[:, legs], wheel_z,
             self.jump_observer.weight, elapsed, self._pitch_fraction,
             self.motor_strength[:, legs], self._pitch_bound)
 
@@ -480,7 +484,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
 
     def sample_action_smoothness(self, gate):
         data = self.robot.data
-        force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
+        force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_index, 2]
         return gate.sample(self.command, self.height_cmd, data.root_lin_vel_b[:, :2],
             data.root_lin_vel_w[:, 2], data.root_ang_vel_b[:, 2], data.projected_gravity_b[:, 2], force_z)
 
@@ -545,10 +549,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         sensor = self.contact_sensor.data.net_forces_w
         forces = sensor.norm(dim=-1)
         com_vz = heading = forward_speed = None
-        wheel_force = forces[:, self._mixed_sensor_wheel_ids]
-        other_force = forces[:, self._mixed_sensor_other_ids].amax(-1)
-        q = self.robot.data.body_quat_w[:, self._mixed_wheel_ids]
-        center = self.robot.data.body_pos_w[:, self._mixed_wheel_ids]+quat_apply(q,
+        wheel_force = forces[:, self._mixed_sensor_wheel_index]
+        other_force = forces[:, self._mixed_sensor_other_index].amax(-1)
+        q = self.robot.data.body_quat_w[:, self._mixed_wheel_index]
+        center = self.robot.data.body_pos_w[:, self._mixed_wheel_index]+quat_apply(q,
             self._mixed_wheel_offset.expand(self.num_envs, -1, -1))
         axis = quat_apply(q, self._mixed_wheel_axis.expand(self.num_envs, -1, -1))
         extent_z = (self._mixed_wheel_radius*(1-axis[:, :, 2].square()).clamp_min(0.).sqrt()
@@ -560,10 +564,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         # length proxy used by the air reward.  This is diagnostic/reward state
         # only; it never enters the actor observation or advances the request
         # clock.
-        relative = self.robot.data.body_pos_w[:, self._mixed_wheel_ids]-self.robot.data.root_pos_w[:, None, :]
+        relative = self.robot.data.body_pos_w[:, self._mixed_wheel_index]-self.robot.data.root_pos_w[:, None, :]
         root_quat = self.robot.data.root_quat_w
         wheel_body = quat_apply_inverse(root_quat[:, None, :].expand(-1, 2, -1), relative)
-        leg_lengths = wheel_body[:, :, (0, 2)].norm(dim=-1)
+        leg_lengths = wheel_body[..., ::2].norm(dim=-1)
         kwargs = {}
         speed_error = (self.robot.data.root_lin_vel_b[:, :2]-self.command[:, :2]).norm(dim=-1)
         if self.cfg.port_mixed_spec["jump"].get("reward_version", 1) >= 2:
@@ -588,8 +592,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 +data.root_pos_w[:, 2]-self.terrain.env_origins[:, 2])
             # This conservative chassis AABB diagnostic is not a collision or
             # success oracle. Wheel clearance uses the actual cylinders above.
-            legs = (0, 1, 3, 4)
-            leg_ids = [self.motor_ids[i] for i in legs]
+            leg_ids = self._native_leg_index
             leg_velocity = data.joint_vel[:, leg_ids]
             if self.leg_transmission is not None:
                 _, leg_velocity = self.leg_transmission.feedback(data.joint_pos[:, leg_ids], leg_velocity)
@@ -607,14 +610,14 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 heading = heading/heading.norm(dim=-1, keepdim=True).clamp_min(1e-6)
                 forward_speed = (data.root_lin_vel_w[:, :2]*heading).sum(-1)
             kwargs["physics"] = JumpPhysics(com_height, com_vz,
-                sensor[:, self._mixed_sensor_wheel_ids, 2],
-                self.motor_effort[:, legs], leg_velocity, chassis_bottom,
+                sensor[:, self._mixed_sensor_wheel_index, 2],
+                self.motor_effort[:, self._leg_output_index], leg_velocity, chassis_bottom,
                 pitch_rate=data.root_ang_vel_b[:, 1], wheel_body_x=wheel_body[:, :, 0], pitch_momentum=momentum, forward_speed=forward_speed)
         self.jump_observer.observe(age, height,
             self.robot.data.root_lin_vel_w, self.robot.data.projected_gravity_b,
             clearance, wheel_force, other_force, leg_lengths=leg_lengths, **kwargs)
         if self.platform_observer is not None:
-            force_x = sensor[:, self._mixed_sensor_wheel_ids, 0]
+            force_x = sensor[:, self._mixed_sensor_wheel_index, 0]
             self.platform_observer.observe(age, xy, bottom, support,
                 wheel_force, force_x, height, self.robot.data.root_lin_vel_w,
                 self.robot.data.projected_gravity_b, speed_error, other_force)
@@ -633,15 +636,15 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.step_up_observer.observe(age, StepUpPhysics(
                 chassis=root, belly_z=belly_z, wheel_xy=xy, wheel_bottom=bottom,
                 wheel_extent_x=extent_x, wheel_body_x=wheel_body[..., 0],
-                virtual_leg_xz=wheel_body[..., (0, 2)]-self._step_up_hip_xz,
-                wheel_force=sensor[:, self._mixed_sensor_wheel_ids],
+                virtual_leg_xz=wheel_body[..., ::2]-self._step_up_hip_xz,
+                wheel_force=sensor[:, self._mixed_sensor_wheel_index],
                 base_force=sensor[:, self._step_up_base_sensor_id],
                 leg_force=sensor[:, self._step_up_leg_sensor_ids],
                 knee=knee, hip=data.joint_pos[:, self._step_up_hip_ids]*self._step_up_hip_sign,
                 velocity=data.root_lin_vel_w, gravity=data.projected_gravity_b, pitch_rate=data.root_ang_vel_b[:, 1]))
 
         if self.terrain_objectives is not None:
-            force_z = sensor[:,self._mixed_sensor_wheel_ids,2]
+            force_z = sensor[:, self._mixed_sensor_wheel_index,2]
             uses_support_reward = self.terrain_objectives.step_down.support_cfg is not None
             self._observe_v9_terrain(age, xy, bottom, support, force_z,
                 world_height if uses_support_reward else height, other_force, leg_reach=-wheel_body[..., 2],
@@ -671,7 +674,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             transfer = step.edge_left & (~step.landed | (self._mixed_age(physics=True) < step.land_time+hold_s))
             ready = ready & ~transfer
         data = self.robot.data
-        force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
+        force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_index, 2]
         if self.body_ringing is not None:
             gravity = data.projected_gravity_b
             roll = torch.atan2(gravity[:, 1], -gravity[:, 2])
@@ -688,9 +691,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self._ringing_motor_enabled = enabled
         if self.cornering is None and self.oscillation is None:
             return
-        force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2]
+        force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_index, 2]
         if self.oscillation is not None:
-            self.oscillation.observe(velocity[:, (0,1,3,4)], wheel_target,
+            self.oscillation.observe(velocity[:, self._leg_output_index], wheel_target,
                 self.control.requested_motor_effort[:, 2::3], force_z, enabled)
         if self.cornering is not None:
             self.cornering.observe_support(force_z, enabled)
@@ -819,10 +822,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         terms.update(self.jump_observer.reward_terms(age, height,
             self.robot.data.root_lin_vel_w[:, 2], wheel_body, self.step_dt))
         if sequence is not None and sequence.course is not None:
-            leg_ids = [self.motor_ids[i] for i in (0, 1, 3, 4)]
             terms["jump_intent_cost"] = sequence.course.intent_penalty(
-                self.jump_observer, self.leg_actions[:, self.leg_target_order],
-                self.robot.data.joint_pos[:, leg_ids])
+                self.jump_observer, self.leg_actions[:, self._leg_target_index],
+                self.robot.data.joint_pos[:, self._native_leg_index])
         if self.platform_observer is not None:
             terms.update(self.platform_observer.reward_terms(age, xy, bottom, self.step_dt))
         if self.step_up_observer is not None:
@@ -881,10 +883,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             speed,eligible,_ = self._motion_state()
             eligible &= ~self._numerical_safety_reset_buf
             sign = self._wheel_forward_sign
-            wheels = [self.motor_ids[i] for i in (2,5)]
             scale = self.cfg.port_mixed_spec["jump"]["wheel_radius_m"]
-            target = (self.wheel_actions[:,self.wheel_target_order]*sign).mean(-1)*scale
-            measured = (self.robot.data.joint_vel[:,wheels]*sign).mean(-1)*scale
+            target = (self.wheel_actions[:, self._wheel_target_index]*sign).mean(-1)*scale
+            measured = (self.robot.data.joint_vel[:, self._native_wheel_index]*sign).mean(-1)*scale
             self.extras.setdefault("log",{}).update(motion_statistics(self.command[:,0],speed,
                 self.height_cmd,eligible,target,measured))
         if self._mixed_enabled():
@@ -915,8 +916,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                     valid = mask & ~self._numerical_safety_reset_buf
                     logs["Mixed/"+name+"/allocated_envs"] = mask.sum().float()
                     logs["Mixed/"+name+"/finite_physics_samples_per_step"] = valid.sum().float()
-                    logs["Mixed/"+name+"/paid_reward_mean_per_step"] = rewards[mask].mean()
-                    logs["Mixed/"+name+"/paid_reward_rms_per_step"] = rewards[mask].square().mean().sqrt()
+                    logs["Mixed/"+name+"/paid_reward_mean_per_step"] = masked_mean(rewards, mask)
+                    logs["Mixed/"+name+"/paid_reward_rms_per_step"] = masked_mean(rewards.square(), mask).sqrt()
             if "spin_curriculum" in self.cfg.port_mixed_spec:
                 spin = self.task_schedule.mask("spin") & ~self._numerical_safety_reset_buf
                 count = spin.sum().clamp_min(1)
@@ -951,11 +952,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             ref = self.task_schedule.reference(self._mixed_age())
             logs["Mixed/active_jump/requested_envs"] = ref["requested"].sum().float()
             logs["Mixed/active_jump/push_envs"] = ref["push"].sum().float()
-            logs["Mixed/active_jump/height_command_mean_m"] = self.height_cmd[jump].mean()
-            logs["Mixed/active_jump/root_height_mean_m"] = (
-                self.robot.data.root_pos_w[jump, 2]-self.terrain.env_origins[jump, 2]).mean()
-            logs["Mixed/active_jump/upward_velocity_mean_m_s"] = self.robot.data.root_lin_vel_w[jump, 2].mean()
-            logs["Mixed/active_jump/leg_motor_abs_mean_Nm"] = self.motor_effort[jump][:, (0,1,3,4)].abs().mean()
+            logs["Mixed/active_jump/height_command_mean_m"] = masked_mean(self.height_cmd, jump)
+            logs["Mixed/active_jump/root_height_mean_m"] = masked_mean(self.robot.data.root_pos_w[:, 2]-self.terrain.env_origins[:, 2], jump)
+            logs["Mixed/active_jump/upward_velocity_mean_m_s"] = masked_mean(self.robot.data.root_lin_vel_w[:, 2], jump)
+            logs["Mixed/active_jump/leg_motor_abs_mean_Nm"] = masked_mean(self.motor_effort[:, self._leg_output_index].abs(), jump)
             bad_gap = self.constraint_gaps().amax(-1) > .003
             logs["Port/constraint_gap_over_3mm_env_fraction"] = bad_gap.float().mean()
             if self.terrain_objectives is not None:
@@ -965,7 +965,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             else:
                 for task in self.task_schedule.tasks:
                     logs["Mixed/"+task+"/constraint_gap_over_3mm_env_fraction"] = (
-                        bad_gap[self.task_schedule.mask(task)].float().mean())
+                        masked_mean(bad_gap.float(), self.task_schedule.mask(task)))
             self._log_arcs_and_platforms(logs)
             if self.terrain_objectives is not None:
                 self._log_v9_terrain(logs)
@@ -981,12 +981,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 for name in ("jump_push_velocity", "jump_release_energy", "jump_clearance", "jump_impact"):
                     for task in sequence.totals:
                         mask = self.task_schedule.mask(task)
-                        logs["JumpSequence/"+task+"/paid_"+name+"_mean_per_step"] = self._last_reward_terms[name][mask].mean()
+                        logs["JumpSequence/"+task+"/paid_"+name+"_mean_per_step"] = masked_mean(self._last_reward_terms[name], mask)
                 for stage in ("tuck", "extension"):
                     j = self.cfg.port_mixed_spec["jump"]
                     paid = getattr(self.jump_observer, "last_air_"+stage)*j["dense_scale"]*2*j["air_"+stage+"_scale"]*self.step_dt
                     for task in sequence.totals:
-                        logs["JumpSequence/"+task+"/paid_air_"+stage+"_mean_per_step"] = paid[self.task_schedule.mask(task)].mean()
+                        logs["JumpSequence/"+task+"/paid_air_"+stage+"_mean_per_step"] = masked_mean(paid, self.task_schedule.mask(task))
         return rewards
 
     def _log_arcs_and_platforms(self, logs):

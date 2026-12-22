@@ -88,7 +88,10 @@ class V5Control:
             efforts -= coefficients * torch.where(blocked,outward/2.,0.).unsqueeze(-1)
         wheel_speed = dq[:, 2::3]
         wheel = self.wheel_prior["kd"] * (wheels - wheel_speed)
-        bound = motor_torque_limit(wheel_speed, self.wheel_prior)
+        if getattr(self, "async_finite_check", False):
+            bound = motor_torque_limit(wheel_speed, self.wheel_prior, async_finite_check=True)
+        else:
+            bound = motor_torque_limit(wheel_speed, self.wheel_prior)
         tau[:, 2::3] = torch.maximum(torch.minimum(wheel, bound), -bound)
         requested[:, 2::3] = wheel
         self.requested_motor_effort = requested
