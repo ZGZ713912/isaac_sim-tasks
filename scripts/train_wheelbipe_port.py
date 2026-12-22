@@ -33,7 +33,7 @@ def sha(path):
 def main():
     from wheeled_tasks.wheelbipe_port.training_profile import (
         FLAT_MOTION_PROFILES, FULL_CURRICULUM_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS,
-        RIGID_PROFILES, STEP_UP_PROFILE,
+        RIGID_PROFILES, STEP_UP_PROFILE, REAL2SIM_V34_PROFILE,
         apply_simulation_clock, physics_frequency, solver_settings, specification,
     )
 
@@ -59,8 +59,8 @@ def main():
     parser.add_argument("--save-interval",type=int,default=500)
     parser.add_argument("--seed",type=int,default=107)
     parser.add_argument("--device",default="cuda:0")
-    parser.add_argument("--sampling-backend", choices=("eager", "cuda-graph"),
-        help="GPU sampling execution backend; CUDA graph is the default for GPU train/benchmark/preflight")
+    parser.add_argument("--sampling-backend", choices=("eager", "cuda-graph", "gpu-compiled"),
+        help="GPU sampling execution backend; gpu-compiled is the default for CUDA V34 training and probes")
     parser.add_argument("--headless",action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--steps",type=int,default=500)
@@ -322,7 +322,8 @@ def main():
             raise ValueError("The rigid profiles require native legs, a ball-free scene and native PPO")
         from wheeled_tasks.wheelbipe_port.gpu_pipeline import install as install_gpu_pipeline
         sampling_backend = args.sampling_backend or (
-            "cuda-graph" if args.device.startswith("cuda") and args.mode != "evaluate" else "eager")
+            "gpu-compiled" if (args.training_profile == REAL2SIM_V34_PROFILE
+                and args.device.startswith("cuda") and args.mode != "evaluate") else "eager")
         receipt["sampling_pipeline"] = install_gpu_pipeline(env, sampling_backend)
         wrapped = RslRlVecEnvWrapper(env)
         observations = wrapped.get_observations()

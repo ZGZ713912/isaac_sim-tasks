@@ -42,6 +42,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         body_masses = self.robot.root_physx_view.get_masses().to(self.device)
         mass = body_masses.sum(-1)
         self._mixed_mass_fractions = body_masses/mass[:, None]
+        self._mixed_forward_axis = mass.new_tensor([1.,0.,0.]).expand(self.num_envs, -1)
         self.jump_observer = JumpObserver(self.task_schedule, self.physics_dt, mass)
         if self._pitch_transfer is not None:
             self._pitch_fraction *= self.task_schedule.mask("jump")
@@ -463,7 +464,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
 
     def _motion_state(self):
         data = self.robot.data
-        heading = quat_apply(data.root_quat_w,data.root_pos_w.new_tensor([1.,0.,0.]).expand(self.num_envs,-1))[:,:2]
+        heading = quat_apply(data.root_quat_w, self._mixed_forward_axis)[:, :2]
         heading = heading/heading.norm(dim=-1,keepdim=True).clamp_min(1.e-6)
         speed = (data.root_lin_vel_w[:,:2]*heading).sum(-1)
         facing = None
@@ -540,7 +541,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if not self._mixed_enabled() or self._mixed_observed_tick == self.port_physics_calls:
             return
         self._mixed_observed_tick = self.port_physics_calls
-        forces = self.contact_sensor.data.net_forces_w.norm(dim=-1)
+        age = self._mixed_age(physics=True)
+        sensor = self.contact_sensor.data.net_forces_w
+        forces = sensor.norm(dim=-1)
+        com_vz = heading = forward_speed = None
         wheel_force = forces[:, self._mixed_sensor_wheel_ids]
         other_force = forces[:, self._mixed_sensor_other_ids].amax(-1)
         q = self.robot.data.body_quat_w[:, self._mixed_wheel_ids]
@@ -576,7 +580,6 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.jump_observer.sequence is not None:
             from .jump_objectives import JumpPhysics
             data = self.robot.data
-            weights = self._mixed_mass_fractions
             com_height,com_vz = self._com_state()
             lower, upper = self.collision_support.bounds["base_link"]
             vertical = -data.projected_gravity_b
@@ -599,21 +602,20 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                     self._pitch_mass, self._pitch_inertia, data.body_com_pos_w[ids],
                     data.body_com_lin_vel_w[ids], data.body_com_ang_vel_w[ids],
                     matrix_from_quat(data.body_quat_w[ids]), matrix_from_quat(data.root_quat_w[ids])[:, :, 1])
-            forward_speed = None
             if "fast_forward_jump" in self.cfg.port_mixed_spec:
-                heading = quat_apply(root_quat, data.root_pos_w.new_tensor([1., 0., 0.]).expand(self.num_envs, -1))[:, :2]
+                heading = quat_apply(root_quat, self._mixed_forward_axis)[:, :2]
                 heading = heading/heading.norm(dim=-1, keepdim=True).clamp_min(1e-6)
                 forward_speed = (data.root_lin_vel_w[:, :2]*heading).sum(-1)
             kwargs["physics"] = JumpPhysics(com_height, com_vz,
-                self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 2],
+                sensor[:, self._mixed_sensor_wheel_ids, 2],
                 self.motor_effort[:, legs], leg_velocity, chassis_bottom,
                 pitch_rate=data.root_ang_vel_b[:, 1], wheel_body_x=wheel_body[:, :, 0], pitch_momentum=momentum, forward_speed=forward_speed)
-        self.jump_observer.observe(self._mixed_age(physics=True), height,
+        self.jump_observer.observe(age, height,
             self.robot.data.root_lin_vel_w, self.robot.data.projected_gravity_b,
             clearance, wheel_force, other_force, leg_lengths=leg_lengths, **kwargs)
         if self.platform_observer is not None:
-            force_x = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_ids, 0]
-            self.platform_observer.observe(self._mixed_age(physics=True), xy, bottom, support,
+            force_x = sensor[:, self._mixed_sensor_wheel_ids, 0]
+            self.platform_observer.observe(age, xy, bottom, support,
                 wheel_force, force_x, height, self.robot.data.root_lin_vel_w,
                 self.robot.data.projected_gravity_b, speed_error, other_force)
         if self.step_up_observer is not None:
@@ -626,10 +628,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                                             center-data.root_pos_w[:, None])
             extent_x = (self._mixed_wheel_radius*(1.-axis[..., 0].square()).clamp_min(0.).sqrt()
                         +self._mixed_wheel_half_length*axis[..., 0].abs())
-            sensor = self.contact_sensor.data.net_forces_w
             knee = (data.joint_pos[:, self._port_knee_ids]*self._port_knee_signs
                     -self._port_knee_limits[0])
-            self.step_up_observer.observe(self._mixed_age(physics=True), StepUpPhysics(
+            self.step_up_observer.observe(age, StepUpPhysics(
                 chassis=root, belly_z=belly_z, wheel_xy=xy, wheel_bottom=bottom,
                 wheel_extent_x=extent_x, wheel_body_x=wheel_body[..., 0],
                 virtual_leg_xz=wheel_body[..., (0, 2)]-self._step_up_hip_xz,
@@ -640,10 +641,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 velocity=data.root_lin_vel_w, gravity=data.projected_gravity_b, pitch_rate=data.root_ang_vel_b[:, 1]))
 
         if self.terrain_objectives is not None:
-            force_z = self.contact_sensor.data.net_forces_w[:,self._mixed_sensor_wheel_ids,2]
+            force_z = sensor[:,self._mixed_sensor_wheel_ids,2]
             uses_support_reward = self.terrain_objectives.step_down.support_cfg is not None
-            self._observe_v9_terrain(self._mixed_age(physics=True), xy, bottom, support, force_z,
-                world_height if uses_support_reward else height, other_force, leg_reach=-wheel_body[..., 2])
+            self._observe_v9_terrain(age, xy, bottom, support, force_z,
+                world_height if uses_support_reward else height, other_force, leg_reach=-wheel_body[..., 2],
+                com_vz=com_vz, heading=heading, forward_speed=forward_speed)
         if self.cornering is not None and self.port_physics_calls % self.cfg.decimation == 0:
             data = self.robot.data
             center_body = quat_apply_inverse(root_quat[:, None, :].expand(-1, 2, -1),
