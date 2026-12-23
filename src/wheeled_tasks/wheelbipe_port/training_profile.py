@@ -17,10 +17,11 @@ REAL2SIM_V28_PROFILE = "foundation-jump-v28"
 REAL2SIM_V29_PROFILE = "foundation-jump-v29"
 REAL2SIM_V30_PROFILE = "foundation-jump-v30"
 REAL2SIM_V31_PROFILE = "foundation-jump-v31"
+REAL2SIM_V35_PROFILE = "foundation-jump-v35"
 REAL2SIM_V34_PROFILE = "foundation-jump-v34"
 REAL2SIM_V33_PROFILE = "foundation-jump-v33"
 REAL2SIM_V32_PROFILE = "foundation-jump-v32"
-FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE, REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE)
+FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE, REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE)
 RIGID_PROFILES = (FULL_CURRICULUM_PROFILE, *FLAT_MOTION_PROFILES)
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
@@ -45,6 +46,7 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  REAL2SIM_V28_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v28.json"),
                  REAL2SIM_V29_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v29.json"),
                  REAL2SIM_V30_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v30.json"),
+                 REAL2SIM_V35_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v35.json"),
                  REAL2SIM_V34_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v34.json"),
                  REAL2SIM_V33_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v33.json"),
                  REAL2SIM_V32_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v32.json"),
@@ -159,7 +161,7 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             terrain["terrain_reward_weights"].items() if key.startswith("step_down_")})
         spec["tasks"].append("step_down")
         spec.update(overlay, status="zero_hold_unqualified")
-    if name in (REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE):
+    if name in (REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE):
         overlay = deepcopy(spec)
         if name == REAL2SIM_V25_PROFILE:
             expected_base = ZERO_HOLD_PROFILE
@@ -173,6 +175,10 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             expected_base = REAL2SIM_V28_PROFILE
             expected_schema = "wheelbipe-coupled-real2sim-v29"
             status = "real2sim_v29_unqualified"
+        elif name == REAL2SIM_V35_PROFILE:
+            expected_base = REAL2SIM_V34_PROFILE
+            expected_schema = "wheelbipe-coupled-real2sim-v35"
+            status = "real2sim_v35_unqualified"
         elif name == REAL2SIM_V34_PROFILE:
             expected_base = REAL2SIM_V33_PROFILE
             expected_schema = "wheelbipe-coupled-real2sim-v34"
@@ -251,10 +257,12 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             jmp_ov = overlay.pop("jump_overrides")
             if "active_sequence" in jmp_ov and isinstance(spec["jump"].get("active_sequence"), dict):
                 seq_ov = jmp_ov.pop("active_sequence")
-                if "air_course" in seq_ov and isinstance(spec["jump"]["active_sequence"].get("air_course"), dict):
-                    spec["jump"]["active_sequence"]["air_course"].update(seq_ov.pop("air_course"))
+                for sub_key in ("air_course", "crouch_course"):
+                    if sub_key in seq_ov and isinstance(spec["jump"]["active_sequence"].get(sub_key), dict):
+                        spec["jump"]["active_sequence"][sub_key].update(seq_ov.pop(sub_key))
                 spec["jump"]["active_sequence"].update(seq_ov)
-            for nested in ("sequence_objective", "moving_jump", "supported_push_tracking"):
+            for nested in ("sequence_objective", "moving_jump", "supported_push_tracking",
+                           "crouch_profile", "pre_jump_height_sampling"):
                 if nested in jmp_ov and isinstance(spec["jump"].get(nested), dict):
                     spec["jump"][nested].update(jmp_ov.pop(nested))
             spec["jump"].update(jmp_ov)
@@ -296,6 +304,8 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         validate_course(jump)
     if "pre_jump_height_start_update" in jump:
         jump["pre_jump_height_start_update"] = scale(jump["pre_jump_height_start_update"])
+    if "pre_jump_height_full_update" in jump:
+        jump["pre_jump_height_full_update"] = scale(jump["pre_jump_height_full_update"])
     for key in ("start_update","full_update"):
         jump["moving_jump"][key] = scale(jump["moving_jump"][key])
     if "platform" in spec:
@@ -420,7 +430,7 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
     elif name in RIGID_PROFILES:
         from .real2sim import V20_RIGID_SCHEMA, V25_COUPLED_SCHEMA, V28_COUPLED_SCHEMA, V29_COUPLED_SCHEMA
         expected_schema = (
-            V29_COUPLED_SCHEMA if name in (REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE)
+            V29_COUPLED_SCHEMA if name in (REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE)
             else (
                 V28_COUPLED_SCHEMA if name == REAL2SIM_V28_PROFILE
                 else (V25_COUPLED_SCHEMA if name == REAL2SIM_V25_PROFILE else V20_RIGID_SCHEMA)
