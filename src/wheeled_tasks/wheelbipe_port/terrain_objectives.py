@@ -270,12 +270,23 @@ class BumpObserver:
         for name in ("entered_at", "max_tilt", "max_hdev", "entry_along"):
             setattr(self, name, torch.zeros(shape, device=schedule.device))
         self.unilateral = "side_offset_m" in self.cfg
+        self.reflex = self.cfg.get("reflex_reward") if self.unilateral else None
         if self.unilateral:
             for name in ("entry_reach", "prev_reach", "work", "peak_tuck", "quality", "approach"):
                 setattr(self, name, torch.zeros(shape, device=schedule.device))
             for name in ("contacted", "done_now", "passed_now"):
                 setattr(self, name, torch.zeros(shape, device=schedule.device, dtype=torch.bool))
             self.tuck_credit = torch.zeros_like(schedule.height)
+            if self.reflex is not None:
+                for name in ("best_lift", "best_mount", "best_top"):
+                    setattr(self, name, torch.zeros(shape, device=schedule.device))
+                for name in ("impacted", "impacted_now"):
+                    setattr(self, name, torch.zeros(shape, device=schedule.device, dtype=torch.bool))
+                self.best_x = schedule.terrain.start_x.clone()
+                self.progress_credit = torch.zeros_like(schedule.height)
+                self.ever_entered = torch.zeros_like(schedule.role, dtype=torch.bool)
+                self.pre_stalled = torch.zeros_like(schedule.role, dtype=torch.bool)
+                self.pre_stall_count = torch.zeros_like(schedule.height)
         self.min_ratio = torch.ones(shape, device=schedule.device)
         for name in ("in_window", "nonwheel_seen", "settled", "strip_succeeded"):
             setattr(self, name, torch.zeros(shape, device=schedule.device, dtype=torch.bool))
@@ -287,6 +298,8 @@ class BumpObserver:
         for name, value in vars(self).items():
             if isinstance(value, torch.Tensor):
                 value[ids] = 1. if name == "min_ratio" else 0.
+        if self.reflex is not None:
+            self.best_x[ids] = self.s.terrain.start_x[ids]
 
     def begin_interval(self):
         self.success_count.zero_(); self.failure_count.zero_(); self.interval_window.zero_()
@@ -295,9 +308,14 @@ class BumpObserver:
             self.passed_now.zero_()
             self.done_now.zero_()
             self.tuck_credit.zero_()
+            if self.reflex is not None:
+                self.impacted_now.zero_()
+                self.progress_credit.zero_()
+                self.pre_stall_count.zero_()
 
     def observe(self, age, xy, roll, pitch, speed, cmd, height_error, nonwheel,
-                *, leg_reach=None, force_z=None, leg_power=None):
+                *, leg_reach=None, force_z=None, leg_power=None,
+                wheel_bottom=None, wheel_body_x=None, pitch_rate=None, force_along=None):
         c = self.cfg
         if self.unilateral:
             # Score against longitudinal gates even when the robot dodges a strip.
@@ -336,31 +354,112 @@ class BumpObserver:
             reach = leg_reach.gather(1, side)
             other = leg_reach.gather(1, 1-side)
             self.entry_reach = torch.where(entered, reach, self.entry_reach)
-            h = t.terrain_height[:, None].clamp_min(.03)
             over = t.bump_windows(xy).gather(1, side[:, None]).squeeze(1)
             loaded = force_z.gather(1, 1-side) > 10.
-            self.contacted |= active & over & (force_z.gather(1, side) > 5.) & loaded
-            near = t.bump_windows(xy, .09).gather(1, side[:, None]).squeeze(1)
-            shortening = active & near & ~entered & loaded & (reach < self.prev_reach) & (x < start+.15)
-            self.work += self.dt*shortening*leg_power.gather(1, side).clamp_min(0.)
-            self.prev_reach.copy_(reach)
-            tuck = torch.minimum(self.entry_reach-reach, other-reach).clamp_min(0.)
-            self.peak_tuck = torch.maximum(self.peak_tuck, tuck*active)
-            quality = torch.exp(-((tuck/h-.85)/.4).square())*(self.work/.25).clamp_max(1.)
-            # Only pay improvements on the approach, not dwell time or oscillations.
-            approach = quality*near*shortening*(ratio > .25)*(tilt < 8.)*(x > self.entry_along+.02)
-            self.tuck_credit += .25*(approach-self.approach).clamp_min(0.).sum(-1)
-            self.approach = torch.maximum(self.approach, approach)
-            self.quality = torch.maximum(self.quality, quality*over*active*loaded*(ratio > .5))
-            restored = (other-reach).abs() < .025
-            crossed = (self.entry_along < center) & (x > end+c["window_margin_m"])
-            passed &= crossed & self.contacted & restored & (self.quality > .25) & (self.approach > .05) & (self.peak_tuck < 1.6*h)
-            self.done_now |= settle
-            self.passed_now |= passed
-            # One bounded credit per strip. No standing or repeated pumping payout.
-            credit = (self.quality*settle*crossed*self.contacted*~stalled*(self.max_tilt < 8.)
-                      *(self.peak_tuck < 1.6*h)*restored*~self.nonwheel_seen*(self.approach > .05))
-            self.tuck_credit += (.45*credit).sum(-1)
+            if self.reflex is not None:
+                rc = self.reflex
+                h = t.terrain_height[:, None].clamp_min(.02)
+                wheel_x_side = xy[..., 0].gather(1, side)
+                wb = torch.zeros_like(force_z) if wheel_bottom is None else wheel_bottom
+                wbx = torch.zeros_like(force_z) if wheel_body_x is None else wheel_body_x
+                fa = torch.zeros_like(force_z) if force_along is None else force_along
+                wy = torch.zeros_like(pitch) if pitch_rate is None else pitch_rate
+                wheel_bot_side = wb.gather(1, side)
+                wheel_bx_side = wbx.gather(1, side)
+                force_z_side = force_z.gather(1, side)
+                force_along_side = fa.gather(1, side)
+                impact_now = (active & (wheel_x_side >= start-.085) & (wheel_x_side <= start+.05)
+                              & (force_along_side < -rc["impact_force_n"]))
+                self.impacted_now |= impact_now & ~self.impacted
+                self.impacted |= impact_now
+                climb_zone = active & loaded & (self.impacted | over
+                                                | ((wheel_x_side >= start-.075) & (wheel_x_side <= start+.16)))
+                shortening = climb_zone & ~entered & (reach < self.prev_reach)
+                self.work += self.dt*shortening*leg_power.gather(1, side).clamp_min(0.)
+                self.prev_reach.copy_(reach)
+                tuck = torch.minimum(self.entry_reach-reach, other-reach).clamp_min(0.)
+                self.peak_tuck = torch.maximum(self.peak_tuck, tuck*active)
+                work_factor = .25+.75*(self.work/rc["work_norm_j"]).clamp_max(1.)
+                upright_w = torch.exp(-(tilt/12.).square())*(tilt < 20.)
+                fwd_w = (ratio > 0.).float()*(.3+.7*(ratio/.5).clamp(0., 1.))
+                # Stage 1: active unilateral retract & wheel lift after curb contact.
+                tuck_prog = (tuck/(.9*h)).clamp(0., 1.)
+                clear_prog = (wheel_bot_side/(.85*h)).clamp(0., 1.)
+                lift_score = climb_zone*(.55*tuck_prog+.45*clear_prog)*work_factor*upright_w*fwd_w
+                self.tuck_credit += rc["lift_bonus"]*(lift_score-self.best_lift).clamp_min(0.).sum(-1)
+                self.best_lift = torch.maximum(self.best_lift, lift_score)
+                # Stage 2a: swing the lifted wheel rapidly forward to catch nose-down pitch onto the lip.
+                pitch_down = (-pitch).clamp_min(0.)[:, None]
+                wy_down = wy.clamp_min(0.)[:, None]
+                x_target = (.02+.005*pitch_down+.015*wy_down).clamp(.02, .09)
+                swing_prog = ((wheel_bx_side+.06)/(x_target+.06)).clamp(0., 1.)
+                mount_clear = ((wheel_bot_side/(.85*h)).clamp(0., 1.)
+                               *(wheel_x_side >= start-.015)*(wheel_x_side <= start+.12))
+                mount_score = active*mount_clear*(.35+.65*swing_prog)*upright_w*(loaded | (force_z_side > 5.))
+                self.tuck_credit += rc["mount_bonus"]*(mount_score-self.best_mount).clamp_min(0.).sum(-1)
+                self.best_mount = torch.maximum(self.best_mount, mount_score)
+                # Stage 2b: load top of curb while arresting pitch/roll and keeping speed.
+                on_top = active & over & (wheel_bot_side >= .65*h) & (force_z_side > 5.) & loaded
+                self.contacted |= on_top
+                pitch_arrest = (torch.exp(-(pitch[:, None]/6.).square())
+                                *torch.exp(-(roll[:, None]/6.).square())
+                                *torch.exp(-(wy_down/1.).square()))
+                speed_keep = (ratio/.55).clamp(0., 1.)
+                tuck_hold = torch.exp(-((tuck/h-.9)/.55).square())
+                top_score = on_top*pitch_arrest*speed_keep*(.5+.5*tuck_hold)
+                self.tuck_credit += rc["top_bonus"]*(top_score-self.best_top).clamp_min(0.).sum(-1)
+                self.best_top = torch.maximum(self.best_top, top_score)
+                self.approach = self.best_lift
+                self.quality = self.best_top
+                # Stage 3: cross & restore bilateral leg alignment.
+                restored = (other-reach).abs() < .025
+                crossed = (self.entry_along < center) & (x > end+c["window_margin_m"])
+                work_ok = self.work >= rc["min_pass_work_j"]
+                passed &= (crossed & self.contacted & restored & work_ok
+                           & (self.best_lift > .2) & (self.best_top > .25) & (self.peak_tuck < 1.7*h))
+                self.done_now |= settle
+                self.passed_now |= passed
+                credit = (self.best_top*settle*crossed*self.contacted*~stalled*(self.max_tilt < 12.)
+                          *(self.peak_tuck < 1.7*h)*restored*~self.nonwheel_seen*work_ok)
+                self.tuck_credit += (rc["cross_bonus"]*credit).sum(-1)
+                # Anti-stall monotone forward progress & pre-strip stall penalty.
+                bump_lane = self.s.mask("bump") & t.active
+                course_end = end[:, -1]+c["window_margin_m"]
+                along_cur = along[:, 0].clamp_max(course_end)
+                upright_lane = (tilt[:, 0] < 20.) & (nonwheel <= 2.)
+                dx = (along_cur-self.best_x).clamp_min(0.)*bump_lane*upright_lane
+                self.progress_credit += dx
+                self.best_x = torch.where(bump_lane & upright_lane, torch.maximum(self.best_x, along_cur), self.best_x)
+                self.ever_entered |= window.any(-1) & bump_lane
+                pre_dist = (start[:, 0]-c["window_margin_m"]-t.start_x).clamp_min(.1)
+                pre_deadline = pre_dist/cmd.abs().clamp_min(.2)+rc["pre_stall_extra_s"]
+                pre_stall_now = bump_lane & ~self.ever_entered & ~self.pre_stalled & (age > pre_deadline)
+                self.pre_stall_count += pre_stall_now.float()
+                self.pre_stalled |= pre_stall_now
+            else:
+                h = t.terrain_height[:, None].clamp_min(.03)
+                self.contacted |= active & over & (force_z.gather(1, side) > 5.) & loaded
+                near = t.bump_windows(xy, .09).gather(1, side[:, None]).squeeze(1)
+                shortening = active & near & ~entered & loaded & (reach < self.prev_reach) & (x < start+.15)
+                self.work += self.dt*shortening*leg_power.gather(1, side).clamp_min(0.)
+                self.prev_reach.copy_(reach)
+                tuck = torch.minimum(self.entry_reach-reach, other-reach).clamp_min(0.)
+                self.peak_tuck = torch.maximum(self.peak_tuck, tuck*active)
+                quality = torch.exp(-((tuck/h-.85)/.4).square())*(self.work/.25).clamp_max(1.)
+                # Only pay improvements on the approach, not dwell time or oscillations.
+                approach = quality*near*shortening*(ratio > .25)*(tilt < 8.)*(x > self.entry_along+.02)
+                self.tuck_credit += .25*(approach-self.approach).clamp_min(0.).sum(-1)
+                self.approach = torch.maximum(self.approach, approach)
+                self.quality = torch.maximum(self.quality, quality*over*active*loaded*(ratio > .5))
+                restored = (other-reach).abs() < .025
+                crossed = (self.entry_along < center) & (x > end+c["window_margin_m"])
+                passed &= crossed & self.contacted & restored & (self.quality > .25) & (self.approach > .05) & (self.peak_tuck < 1.6*h)
+                self.done_now |= settle
+                self.passed_now |= passed
+                # One bounded credit per strip. No standing or repeated pumping payout.
+                credit = (self.quality*settle*crossed*self.contacted*~stalled*(self.max_tilt < 8.)
+                          *(self.peak_tuck < 1.6*h)*restored*~self.nonwheel_seen*(self.approach > .05))
+                self.tuck_credit += (.45*credit).sum(-1)
         self.success_count += passed.sum(-1)
         self.failure_count += (settle & ~passed).sum(-1)
         self.strip_succeeded |= passed
@@ -370,10 +469,19 @@ class BumpObserver:
 
     def reward_terms(self, roll, pitch, speed, cmd, vz, policy_dt):
         win, b = self.interval_window, self.cfg["event_bonuses"]
-        return dict(**({"bump_tuck": self.tuck_credit/policy_dt} if self.unilateral else {}),
-            bump_level=win*(deadband_square(roll, 1.5, 2., 25.)+deadband_square(pitch, 1.5, 2., 25.)),
+        deadband = self.reflex["level_deadband_deg"] if self.reflex is not None else 1.5
+        scale = self.reflex["level_scale_deg"] if self.reflex is not None else 2.
+        events = b["success"]*self.success_count+b["failure"]*self.failure_count
+        if self.reflex is not None:
+            events = events+b.get("pre_stall", 0.)*self.pre_stall_count
+        terms = dict(bump_level=win*(deadband_square(roll, deadband, scale, 25.)+deadband_square(pitch, deadband, scale, 25.)),
             bump_speed=win*torch.exp(-((speed-cmd)/.2).square()), bump_body_vz=win*vz.square(),
-            bump_events=(b["success"]*self.success_count+b["failure"]*self.failure_count)/policy_dt)
+            bump_events=events/policy_dt)
+        if self.unilateral:
+            terms["bump_tuck"] = self.tuck_credit/policy_dt
+        if self.reflex is not None:
+            terms["bump_progress"] = self.progress_credit/policy_dt
+        return terms
 
 
 class BallsObserver:
@@ -471,7 +579,8 @@ class TerrainObjectives:
         self.slope_requested = request
 
     def observe(self, age, root_xy, wheel_xy, bottom, support, force_z, height, velocity_z,
-                gravity, speed, cmd, nonwheel, com_vz, slip, jump_observer, *, leg_reach=None, leg_power=None):
+                gravity, speed, cmd, nonwheel, com_vz, slip, jump_observer, *, leg_reach=None, leg_power=None,
+                wheel_body_x=None, pitch_rate=None, force_along=None):
         from .terrain_curriculum import SPIN,JUMP
         s,t = self.s,self.s.terrain
         self.roll,self.pitch = roll_pitch_deg(gravity)
@@ -489,7 +598,9 @@ class TerrainObjectives:
         if "slope" not in s.tasks:
             if self.bump is not None:
                 self.bump.observe(age, wheel_xy, self.roll, self.pitch, speed, cmd, height-s.height,
-                                  nonwheel, leg_reach=leg_reach, force_z=force_z, leg_power=leg_power)
+                                  nonwheel, leg_reach=leg_reach, force_z=force_z, leg_power=leg_power,
+                                  wheel_bottom=bottom, wheel_body_x=wheel_body_x, pitch_rate=pitch_rate,
+                                  force_along=force_along)
             self.step_down.observe(age,wheel_xy,bottom,support,force_z,height,velocity_z,
                 self.roll,self.pitch,speed,cmd,nonwheel,leg_reach=leg_reach)
             return

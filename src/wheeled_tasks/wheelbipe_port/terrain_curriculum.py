@@ -49,6 +49,17 @@ def validate_terrain(spec):
                 or not 0 <= u["start_"+unit] <= u["final_"+unit] <= ceiling
                 or cfg["episode_seconds"] <= 0):
             raise ValueError("Invalid V9 "+name+" curriculum")
+        if name == "bump":
+            if (jitter := cfg.get("start_x_jitter_m")) is not None:
+                if (not isinstance(jitter, (list, tuple)) or len(jitter) != 2
+                        or not -2. <= jitter[0] <= jitter[1] < cfg["first_strip_x_m"] - cfg["window_margin_m"] - .1):
+                    raise ValueError("Invalid bump.start_x_jitter_m")
+            if (reflex := cfg.get("reflex_reward")) is not None:
+                pos = ("impact_force_n", "work_norm_j", "min_pass_work_j", "lift_bonus", "mount_bonus",
+                       "top_bonus", "cross_bonus", "level_deadband_deg", "level_scale_deg", "pre_stall_extra_s")
+                if (not isinstance(reflex, dict)
+                        or any(type(reflex.get(k)) not in (int, float) or reflex[k] <= 0. for k in pos)):
+                    raise ValueError("Invalid bump.reflex_reward")
     from .terrain_objectives import STEP_DOWN_SUPPORT_TERMS
     down = spec["step_down"]
     support = down.get("support_recovery")
@@ -235,6 +246,8 @@ class TerrainSchedule:
                 self.yaw[lane] = torch.where(reverse, math.pi, 0.)
                 self.speed[lane] = self.uniform(lane, c["speed_range_m_s"])*torch.where(reverse, -1., 1.)
                 self.yaw_rate[lane] = c["arc_yaw_rad_s"]*self.sign[lane]*(s.random(n) < c["arc_fraction"])
+                if (jitter := c.get("start_x_jitter_m")) is not None:
+                    self.start_x[lane] = self.uniform(lane, jitter)
             else:
                 self.active[lane] = limits["coverage"] > 0.
                 review = self.uniform(lane, [c["coverage_review_min"], max(c["coverage_review_min"], limits["coverage"])])

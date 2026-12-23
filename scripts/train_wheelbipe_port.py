@@ -564,10 +564,13 @@ def main():
                 task_advantage_metrics = attach_task_advantage_normalization(
                     runner.alg, env.task_schedule.role, env.task_schedule.tasks, profile["advantage_normalization"])
             roll_gain_metrics = {}
-            if "roll_gain_regularization" in profile:
+            if "roll_gain_regularization" in profile or "pitch_wheel_gain_regularization" in profile:
                 from wheeled_tasks.wheelbipe_port.roll_gain_regularization import attach_roll_gain_regularization
                 roll_gain_metrics = attach_roll_gain_regularization(
-                    runner.alg, env.task_schedule.role, env.task_schedule.tasks, profile["roll_gain_regularization"])
+                    runner.alg, env.task_schedule.role, env.task_schedule.tasks,
+                    profile.get("roll_gain_regularization"),
+                    pitch_wheel_settings=profile.get("pitch_wheel_gain_regularization"),
+                )
             if runner.alg.optimizer.state and args.resume is None:
                 raise ValueError("A fresh experiment must start with empty Adam")
             if rigid_course:

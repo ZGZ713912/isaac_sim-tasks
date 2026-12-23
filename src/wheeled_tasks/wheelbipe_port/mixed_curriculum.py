@@ -217,6 +217,9 @@ def validate(spec):
     if "roll_gain_regularization" in spec:
         from .roll_gain_regularization import validate_roll_gain_regularization
         validate_roll_gain_regularization(spec["roll_gain_regularization"], valid_tasks=tasks)
+    if "pitch_wheel_gain_regularization" in spec:
+        from .roll_gain_regularization import validate_pitch_wheel_gain_regularization
+        validate_pitch_wheel_gain_regularization(spec["pitch_wheel_gain_regularization"], valid_tasks=tasks)
     return spec
 
 

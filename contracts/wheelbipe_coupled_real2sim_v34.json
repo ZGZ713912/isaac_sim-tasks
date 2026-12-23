@@ -1,9 +1,80 @@
 {
   "schema": "wheelbipe-coupled-real2sim-v34",
   "base_profile": "foundation-jump-v33",
+  "real2sim": "contracts/wheelbipe_real2sim_v34.json",
   "jump_overrides": {
     "moving_jump": {
       "maximum_vx_m_s": 2.7
+    },
+    "active_sequence": {
+      "air_course": {
+        "strict_push_ramp": [
+          8000,
+          14000
+        ],
+        "extension_lead_s": 0.18,
+        "post_apex_s": 0.02
+      }
+    }
+  },
+  "bump_overrides": {
+    "lane_heights_m": [
+      0.02,
+      0.03,
+      0.04,
+      0.05,
+      0.06,
+      0.07
+    ],
+    "unlock": {
+      "start_update": 4000,
+      "full_update": 17000,
+      "start_height_m": 0.02,
+      "final_height_m": 0.07
+    },
+    "speed_range_m_s": [
+      0.55,
+      1.35
+    ],
+    "height_range_m": [
+      0.26,
+      0.38
+    ],
+    "start_x_jitter_m": [
+      -0.3,
+      0.2
+    ],
+    "success": {
+      "max_tilt_deg": 8.0,
+      "min_speed_ratio": 0.45,
+      "max_height_dev_m": 0.05
+    },
+    "event_bonuses": {
+      "success": 1.0,
+      "failure": -0.25,
+      "pre_stall": -0.6
+    },
+    "suppressed_during_window": [
+      "level_roll",
+      "level_pitch",
+      "no_fork",
+      "no_fork_square",
+      "leg_diff_action_rate",
+      "chassis_pitch_ringing",
+      "chassis_roll_ringing",
+      "roll_rate_ringing"
+    ],
+    "reflex_reward": {
+      "impact_force_n": 12.0,
+      "work_norm_j": 0.2,
+      "min_pass_work_j": 0.05,
+      "lift_bonus": 0.4,
+      "mount_bonus": 0.45,
+      "top_bonus": 0.5,
+      "cross_bonus": 0.6,
+      "level_deadband_deg": 3.0,
+      "level_scale_deg": 4.0,
+      "pre_stall_extra_s": 1.5
     }
   },
   "fast_forward_jump": {
@@ -26,6 +97,63 @@
     "tracking_width_m_s": 0.4
   },
   "terrain_reward_weights_overrides": {
-    "fast_jump_speed_error": -1.25
+    "fast_jump_speed_error": -1.25,
+    "bump_level": -0.25,
+    "bump_progress": 0.8
+  },
+  "body_ringing_overrides": {
+    "bands_hz": [
+      [
+        1.0,
+        5.5
+      ],
+      [
+        5.5,
+        18.0
+      ]
+    ],
+    "reward_weights": {
+      "wheel_common_ringing": -0.85
+    }
+  },
+  "pitch_wheel_gain_regularization": {
+    "freq_hz_range": [
+      9.0,
+      18.0
+    ],
+    "gyro_y_amplitude_rad_s_range": [
+      0.15,
+      0.8
+    ],
+    "prev_wheel_amplitude_range": [
+      0.1,
+      0.5
+    ],
+    "leg_vel_amplitude_rad_s_range": [
+      0.5,
+      2.5
+    ],
+    "target_wy_wheel_gain": 1.6,
+    "target_wy_leg_gain": 0.18,
+    "target_prev_wheel_gain": 0.75,
+    "target_hip_vel_wheel_gain": 0.28,
+    "target_knee_vel_wheel_gain": 0.22,
+    "weight": 0.005,
+    "wy_wheel_loss_scale": 1.0,
+    "wy_leg_loss_scale": 0.5,
+    "prev_wheel_loss_scale": 1.5,
+    "hip_vel_wheel_loss_scale": 1.0,
+    "knee_vel_wheel_loss_scale": 1.0,
+    "batch_size": 512,
+    "max_tilt_deg": 20.0,
+    "ordinary_tasks": [
+      "stand",
+      "forward",
+      "reverse",
+      "height",
+      "turn",
+      "dash",
+      "spin"
+    ]
   }
 }

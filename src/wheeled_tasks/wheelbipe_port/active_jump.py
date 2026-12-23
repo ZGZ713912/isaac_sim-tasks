@@ -26,6 +26,10 @@ def validate_course(jump):
                 or any(not 0. < air[k] <= 20. for k in ("apex_deficit_cost", "braking_speed_m_s",
                                                        "placement_tuck_scale", "placement_extension_scale"))):
             raise ValueError("Invalid air course")
+        if (ramp := air.get("strict_push_ramp")) is not None:
+            if (not isinstance(ramp, (list, tuple)) or len(ramp) != 2
+                    or any(type(v) is not int for v in ramp) or not 0 <= ramp[0] <= ramp[1]):
+                raise ValueError("Invalid air_course.strict_push_ramp")
     rise = clearance = 0.
     previous, target = -1, 0.
     for row in rows:
@@ -87,6 +91,7 @@ class ActiveJump:
         self.push_fraction = torch.empty_like(z)
         self.exploration_fraction = torch.empty_like(z)
         self.intent_cost = torch.empty_like(z)
+        self.strict_push = torch.ones_like(z)
         self.reset(torch.arange(len(z), device=z.device))
 
     def reset(self, ids):
@@ -98,7 +103,12 @@ class ActiveJump:
                 low, top = high[key]
                 lesson = low+(top-low)*self.schedule.high_progress[ids]
                 value[ids] = torch.where(self.schedule.high_jump[ids], lesson, value[ids])
-        self.hold_share[ids] = stage.get("hold_share", 0.)
+        if self.air_course and (ramp := self.air_course.get("strict_push_ramp")) is not None:
+            lo, hi = ramp
+            self.strict_push[ids] = min(max((self.schedule.update - lo) / max(hi - lo, 1), 0.), 1.)
+        else:
+            self.strict_push[ids] = 1.
+        self.hold_share[ids] = stage.get("hold_share", 0.) * self.strict_push[ids]
         self.target[ids] = stage["target_m"]
         self.push_fraction[ids] = stage["push_fraction"]
         self.exploration_fraction[ids] = stage.get(
@@ -157,8 +167,9 @@ class ActiveJump:
             v["interval_release_bonus"] += hold_event * v["held_release"]
             deficit = (1. - progress) * at_apex * self.hold_share
             v["interval_milestones"] -= self.air_course["apex_deficit_cost"] * deficit
-            # No new peak bonus for folding only after passing the apex.
-            gain = gain * (~observer.apex_seen | first_apex)
+            # Allow late tuck peak credit during early exploration; tighten to pre-apex only as strict_push reaches 1.
+            pre_apex = ~observer.apex_seen | first_apex
+            gain = gain * (pre_apex.float() + (1. - self.strict_push) * (~pre_apex).float())
         v["hold_ready"] |= hold_event
         # Only alignment retains credit during deployment. Rewarding clearance
         # on descent would encourage delaying the extension.
@@ -284,7 +295,9 @@ class ActiveJump:
         align = alignment * v["air_credit"] * (v["tuck_window"] | v["extension_window"])
         if self.air_course:
             # Keep other lanes and the actor-facing reference unchanged.
-            tuck = progress.amin(-1) * self.air_course["placement_tuck_scale"] / self.j["air_tuck_scale"]
+            unilateral = .15 * (1. - self.strict_push)
+            blended_tuck = (1. - unilateral) * progress.amin(-1) + unilateral * progress.mean(-1)
+            tuck = blended_tuck * self.air_course["placement_tuck_scale"] / self.j["air_tuck_scale"]
             extension = extension * self.air_course["placement_extension_scale"] / self.j["air_extension_scale"]
         return align, tuck * v["tuck_window"], extension * v["extension_window"]
 
