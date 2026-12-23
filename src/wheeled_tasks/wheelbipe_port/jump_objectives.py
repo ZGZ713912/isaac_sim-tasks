@@ -107,7 +107,8 @@ class JumpSequence:
             self.air_course = self.course.air_course
             if self.air_course:
                 for key in ("stroke_speed", "last_earned", "previous_vz", "stroke_work", "earned_speed",
-                            "held_release", "apex_delta", "post_time", "request_work", "request_peak"):
+                            "held_release", "apex_delta", "post_time", "request_work", "request_peak",
+                            "basic_push_streak", "basic_impulse_left", "basic_impulse_right"):
                     self.values[key] = torch.zeros_like(z)
                 self.values["deploy"] = torch.zeros_like(z, dtype=torch.bool)
                 self.values["formal_anchor"] = z.new_zeros(len(z), 2)
@@ -215,8 +216,18 @@ class JumpSequence:
                 v["request_work"] += window * positive_power * self.dt
                 v["request_peak"] = torch.maximum(v["request_peak"], window * force_z / observer.weight)
                 actual = window & bilateral & upright & (nonwheel_force <= 2.) & (speed > 0.)
-                support_valid, earned = earned_push(self, physics, elapsed, actual, positive_power)
-                speed = torch.where(self.course.lane, earned, speed)
+                v["basic_push_streak"] = torch.where(actual, v["basic_push_streak"] + self.dt, 0.)
+                v["basic_impulse_left"] += actual * physics.wheel_force_z[:, 0].clamp_min(0.) * self.dt
+                v["basic_impulse_right"] += actual * physics.wheel_force_z[:, 1].clamp_min(0.) * self.dt
+                basic_valid = (actual
+                               & (v["basic_push_streak"] >= float(guards["min_push_duration_s"]) - 1.e-7)
+                               & (v["basic_impulse_left"] >= float(guards["min_side_impulse_ns"]))
+                               & (v["basic_impulse_right"] >= float(guards["min_side_impulse_ns"])))
+                strict_confirmed, earned = earned_push(self, physics, elapsed, actual, positive_power)
+                strict = self.course.strict_push
+                blended = (1. - strict) * speed.clamp_min(0.) + strict * earned
+                speed = torch.where(self.course.lane, blended, speed)
+                support_valid = torch.where(strict >= .8, strict_confirmed, basic_valid)
             elif guards is not None:
                 v["push_streak"] = torch.where(actual, v["push_streak"] + self.dt, 0.)
                 first_start = actual & (v["push_start_elapsed"] == 0.)
@@ -241,10 +252,13 @@ class JumpSequence:
         progress = self.push*energy_shape(speed,
             self.spec["push_velocity_scale_m_s"]**2/(2.*9.81))
         if self.air_course:
-            # Below the speed needed for an 80 mm ballistic rise, discount
-            # grounded exploration continuously. Full credit above that speed.
+            # Below the speed needed for an 80 mm ballistic rise, ramp in the
+            # grounded exploration discount with strict_push so cold-start
+            # retains V31's O(v^2) bootstrap gradient while late training blocks bounces.
             enough = 2. * 9.81 * self.spec["minimum_flight_com_rise_m"]
-            fraction = (speed.square() / enough).clamp_max(1.)
+            raw_fraction = (speed.square() / enough).clamp_max(1.)
+            strict = self.course.strict_push
+            fraction = (1. - strict) + strict * raw_fraction
             progress = torch.where(self.course.lane, progress * fraction, progress)
         best = torch.maximum(v["best_push_shape"], progress)
         gain = self.spec["push_velocity_scale"]*(best-v["best_push_shape"])
@@ -259,7 +273,8 @@ class JumpSequence:
             bilateral = (physics.wheel_force_z > s.spec["jump"]["force_threshold_n"]).all(-1)
             supported = self.push & ref["push"] & bilateral
             if self.air_course:
-                supported &= ~self.course.lane | support_valid
+                require_valid = self.course.strict_push >= .8
+                supported &= ~self.course.lane | ~require_valid | support_valid
             tracking = push_velocity_gain(speed, ref["velocity"], self.push_tracking["velocity_width_m_s"])
             v["interval_push_tracking"] += self.push_tracking["scale_per_s"]*self.dt*supported*tracking
         # Save the first collision, even when flight and landing both occur
@@ -316,7 +331,9 @@ class JumpSequence:
                                               physics.forward_speed, v["fast_touch_vx"])
         release = v["release_vz"]
         if self.air_course:
-            release = torch.where(self.course.lane, torch.minimum(release, v["last_earned"]), release)
+            strict = self.course.strict_push
+            capped = torch.minimum(release, v["last_earned"])
+            release = torch.where(self.course.lane, (1. - strict) * release + strict * capped, release)
         bonus = (new_flight & self.schedule.requesters()) * self.spec[
             "release_energy_bonus"] * energy_shape(release, self.spec["energy_height_scale_m"])
         if self.air_course:
@@ -469,6 +486,8 @@ class JumpSequence:
                 logs[prefix+"immediate_push_fraction_mean"] = (
                     self.course.push_fraction * self.course.exploration_fraction)[self.course.lane].mean()
                 logs[prefix+"push_fraction_mean"] = self.course.push_fraction[self.course.lane].mean()
+                if self.air_course:
+                    logs[prefix+"strict_push_mean"] = self.course.strict_push[self.course.lane].mean()
             for name in counters:
                 logs[prefix+name+"_episodes_total"] = totals[name].clone().float()
             logs[prefix+"success_fraction"] = totals["succeeded"].float()/totals["completed"].clamp_min(1)

@@ -220,6 +220,11 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             if "reward_weights" in stab_ov:
                 spec["stability_rewards"]["reward_weights"].update(stab_ov.pop("reward_weights"))
             spec["stability_rewards"].update(stab_ov)
+        if "body_ringing_overrides" in overlay:
+            ring_ov = overlay.pop("body_ringing_overrides")
+            if "reward_weights" in ring_ov:
+                spec["body_ringing"]["reward_weights"].update(ring_ov.pop("reward_weights"))
+            spec["body_ringing"].update(ring_ov)
         if "terrain_reward_weights_overrides" in overlay:
             spec["terrain_reward_weights"].update(overlay.pop("terrain_reward_weights_overrides"))
         if "level_overrides" in overlay:
@@ -231,6 +236,12 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             spec["position_hold"].update(hold_ov)
         if "step_down_overrides" in overlay:
             spec["step_down"].update(overlay.pop("step_down_overrides"))
+        if "bump_overrides" in overlay:
+            bump_ov = overlay.pop("bump_overrides")
+            for nested in ("unlock", "success", "event_bonuses", "reflex_reward"):
+                if nested in bump_ov and isinstance(spec["bump"].get(nested), dict):
+                    spec["bump"][nested].update(bump_ov.pop(nested))
+            spec["bump"].update(bump_ov)
         if "motion_overrides" in overlay:
             mot_ov = overlay.pop("motion_overrides")
             if "zero_speed_tracking" in mot_ov and "zero_speed_tracking" in spec["motion"]:
@@ -240,6 +251,8 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             jmp_ov = overlay.pop("jump_overrides")
             if "active_sequence" in jmp_ov and isinstance(spec["jump"].get("active_sequence"), dict):
                 seq_ov = jmp_ov.pop("active_sequence")
+                if "air_course" in seq_ov and isinstance(spec["jump"]["active_sequence"].get("air_course"), dict):
+                    spec["jump"]["active_sequence"]["air_course"].update(seq_ov.pop("air_course"))
                 spec["jump"]["active_sequence"].update(seq_ov)
             for nested in ("sequence_objective", "moving_jump", "supported_push_tracking"):
                 if nested in jmp_ov and isinstance(spec["jump"].get(nested), dict):
@@ -277,6 +290,9 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         from .active_jump import validate_course
         for stage in jump["active_sequence"]["stages"]:
             stage["update"] = scale(stage["update"])
+        air_course = jump["active_sequence"].get("air_course")
+        if air_course and "strict_push_ramp" in air_course:
+            air_course["strict_push_ramp"] = list(map(scale, air_course["strict_push_ramp"]))
         validate_course(jump)
     if "pre_jump_height_start_update" in jump:
         jump["pre_jump_height_start_update"] = scale(jump["pre_jump_height_start_update"])

@@ -361,6 +361,12 @@ def _load_v25(spec, root):
             if (not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (low, nom, high))
                     or not 0. <= low <= nom <= high <= max_hi):
                 raise ValueError(f"Invalid wheel_ground_dynamics.{key} range")
+        if (shared := wheel_ground.get("shared_bus_delay")) is not None and not isinstance(shared, bool):
+            raise ValueError("wheel_ground_dynamics.shared_bus_delay must be boolean")
+        if (jitter := wheel_ground.get("per_wheel_delay_jitter_ms")) is not None:
+            if (isinstance(jitter, bool) or not isinstance(jitter, (int, float))
+                    or not math.isfinite(jitter) or not 0. <= float(jitter) <= 5.):
+                raise ValueError("Invalid wheel_ground_dynamics.per_wheel_delay_jitter_ms")
 
     chassis_cal = spec.get("chassis_calibration")
     if chassis_cal is not None:
@@ -740,7 +746,22 @@ class WheelGroundDynamics:
         cfg = spec["wheel_ground_dynamics"]
         d_row = cfg["extra_actuation_delay_ms"]
         b_row = cfg["torque_deadband_nm"]
-        self.delay_ms = sample((count, 2), d_row["nominal"], *d_row["range"], amplitude, device)
+        self.shared_bus_delay = bool(cfg.get("shared_bus_delay", False))
+        self.per_wheel_delay_jitter_ms = float(cfg.get("per_wheel_delay_jitter_ms", 0.0))
+
+        def draw_wheel_timing(row):
+            if not self.shared_bus_delay:
+                return sample((count, 2), row["nominal"], *row["range"], amplitude, device)
+            bus = sample((count, 1), row["nominal"], *row["range"], amplitude, device)
+            if self.per_wheel_delay_jitter_ms > 0.0:
+                jitter = (
+                    amplitude * self.per_wheel_delay_jitter_ms
+                    * torch.empty((count, 2), device=device).uniform_(-1.0, 1.0)
+                )
+                return (bus + jitter).clamp(float(row["range"][0]), float(row["range"][1]))
+            return bus.expand(count, 2).clone()
+
+        self.delay_ms = draw_wheel_timing(d_row)
         self.deadband_nm = sample((count, 2), b_row["nominal"], *b_row["range"], amplitude, device)
         self.delay_ticks = (self.delay_ms * 1.e-3 / physics_dt).clamp(0., float(MAX_WHEEL_GROUND_DELAY_TICKS))
         self.history = torch.zeros(MAX_WHEEL_GROUND_DELAY_TICKS + 2, count, 2, device=device)
@@ -749,10 +770,9 @@ class WheelGroundDynamics:
 
         self.motor = None
         if spec.get("schema") == V29_COUPLED_SCHEMA:
-            def draw(row):
-                return sample((count, 2), row["nominal"], *row["range"], amplitude, device)
-            self.tau_ms = draw(cfg["torque_time_constant_ms"])
-            self.age_ms = draw(cfg["feedback_age_ms"])
+            self.tau_ms = sample((count, 2), cfg["torque_time_constant_ms"]["nominal"],
+                                 *cfg["torque_time_constant_ms"]["range"], amplitude, device)
+            self.age_ms = draw_wheel_timing(cfg["feedback_age_ms"])
             self.age_ticks = self.age_ms * .001 / physics_dt
             self.motor = DelayedMotor(self.delay_ticks, self.tau_ms, physics_dt)
             self.previous = torch.zeros_like(self.delay_ms)
@@ -788,13 +808,17 @@ class WheelGroundDynamics:
 
     def summary(self):
         stats = lambda x: [float(x.min()), float(x.mean()), float(x.max())]
-        return dict(
+        result = dict(
             extra_actuation_delay_ms=stats(self.delay_ms),
             extra_delay_ticks=stats(self.delay_ticks),
             torque_deadband_nm=stats(self.deadband_nm),
             **(dict(torque_time_constant_ms=stats(self.tau_ms), feedback_age_ms=stats(self.age_ms))
                if self.motor is not None else {}),
         )
+        if self.shared_bus_delay:
+            result["shared_bus_delay"] = True
+            result["per_wheel_delay_jitter_ms"] = self.per_wheel_delay_jitter_ms
+        return result
 
 
 class LegFeedbackTiming:
