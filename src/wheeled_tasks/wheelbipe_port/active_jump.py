@@ -30,6 +30,20 @@ def validate_course(jump):
             if (not isinstance(ramp, (list, tuple)) or len(ramp) != 2
                     or any(type(v) is not int for v in ramp) or not 0 <= ramp[0] <= ramp[1]):
                 raise ValueError("Invalid air_course.strict_push_ramp")
+    if (crouch := cfg.get("crouch_course")) is not None:
+        if not isinstance(crouch, dict) or "air_course" not in cfg:
+            raise ValueError("crouch_course requires air_course")
+        for key in ("target_margin_m", "early_push_s", "max_push_start_after_crouch_s",
+                    "milestone_bonus", "min_side_load_bw", "unload_cost_per_s",
+                    "pitch_scale_deg", "pitch_cost_per_s"):
+            if not math.isfinite(float(crouch[key])) or float(crouch[key]) <= 0.:
+                raise ValueError("Invalid crouch_course." + key)
+        if (not math.isfinite(float(crouch["pitch_deadband_deg"])) or float(crouch["pitch_deadband_deg"]) < 0.
+                or not 0. < float(crouch["min_release_factor"]) <= 1.
+                or not 0. < float(crouch["strict_min_progress"]) <= 1.
+                or float(crouch["early_push_s"]) >= jump["crouch_seconds"]
+                or float(crouch["min_side_load_bw"]) > 0.5):
+            raise ValueError("Invalid crouch_course bounds")
     rise = clearance = 0.
     previous, target = -1, 0.
     for row in rows:
@@ -82,6 +96,7 @@ class ActiveJump:
         self.j = schedule.spec["jump"]
         self.cfg = self.j["active_sequence"]
         self.air_course = self.cfg.get("air_course")
+        self.crouch_course = self.cfg.get("crouch_course")
         self.guards = self.cfg.get("v30_guards")
         z = schedule.height
         self.hold_share = torch.empty_like(z)
@@ -313,6 +328,13 @@ class ActiveJump:
         cost = (shortfall / (1. + shortfall)).mean(-1)
         return -self.intent_cost * v["tuck_window"] * (1. - v["air_credit"]) * cost
 
+    def crouch_scale(self, v):
+        if self.crouch_course is None:
+            return 1.
+        min_f = float(self.crouch_course["min_release_factor"])
+        crouch_q = min_f + (1. - min_f) * v["crouch_progress"]
+        return (1. - self.strict_push) + self.strict_push * crouch_q
+
     def adjust(self, terms, observer, policy_dt):
         v = observer.sequence.values
         for name in ("jump_push_velocity", "jump_release_energy", "jump_push_tracking"):
@@ -331,3 +353,5 @@ class ActiveJump:
         terms["jump_milestones"] = v["interval_milestones"] / policy_dt
         terms["jump_recovery"] = v["interval_recovery"] / policy_dt
         terms["jump_landing_stability"] = v["interval_landing_stability"] / policy_dt
+        if self.crouch_course is not None:
+            terms["jump_crouch_stability"] = v["interval_crouch_stability"] / policy_dt

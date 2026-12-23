@@ -65,6 +65,9 @@ def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None, high_a
     elif suite == "fast_jump":
         for speed, apex in itertools.product((2., 2.25, 2.5, 2.7), (.55, .62, .705)):
             add("jump", "jump", command=[speed, 0., 0.], height=.305, apex=apex, fast_forward=True)
+    elif suite == "height_jump":
+        for height, speed, apex in itertools.product((.23, .25, .305, .36, .39, .42), (0., 1.0), (.55, .62, .705)):
+            add("jump", "jump", command=[speed, 0., 0.], height=height, apex=apex)
     elif suite == "flat_jump":
         for speed, apex in itertools.product((0., -.5, .5), (.43, .48)):
             add("jump", "jump", command=[speed, 0., 0.], height=.305, apex=apex)
@@ -299,6 +302,9 @@ class ScenarioRecorder:
                         for key in ("release_momentum", "release_pitch", "release_rate", "flight_pitch",
                                     "touch_pitch", "launch_quality"):
                             row[key] = float(seq[key][i])
+                        if "crouch_progress" in seq:
+                            for key in ("crouch_min_height", "crouch_progress", "crouch_min_load_bw"):
+                                row[key] = float(seq[key][i])
                     for key in ("tuck_held", "apex_tucked", "extended", "buffered", "settled"):
                         if key in seq and (key not in ("apex_tucked", "settled") or c["cell"]["kind"] == "jump"):
                             row[key] = bool(seq[key][i])
@@ -432,6 +438,10 @@ class ScenarioRecorder:
                             "touch_pitch", "launch_quality"):
                     samples = [abs(r[key]) for r in flight if key != "touch_pitch" or r["wheel_landing"]]
                     metrics[key+"_abs_mean"] = sum(samples)/len(samples) if samples else None
+                if "crouch_progress" in rows[0]:
+                    for key in ("crouch_min_height", "crouch_progress", "crouch_min_load_bw"):
+                        vals = [r[key] for r in rows if key != "crouch_min_load_bw" or r[key] < 9.5]
+                        metrics[key+"_mean"] = sum(vals)/len(vals) if vals else None
             for key in ("tuck_held", "apex_tucked", "extended", "buffered", "settled"):
                 if count and all(key in r for r in rows):
                     metrics[key+"_episodes"] = sum(r[key] for r in rows)

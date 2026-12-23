@@ -37,6 +37,10 @@ def generate(contract: dict, gas_bytes: bytes) -> str:
         'TuckGain': tuck['gain'], 'TuckCap': tuck['cap_nm'], 'ErrorOn': tuck['error_on_rad'],
         'ErrorFull': tuck['error_full_rad'], 'InwardPdFull': tuck['inward_pd_full_nm'],
     }
+    if 'crouch_extra_seconds_per_m' in request:
+        constants['CrouchExtraSecondsPerMeter'] = request['crouch_extra_seconds_per_m']
+        if not math.isfinite(constants['CrouchExtraSecondsPerMeter']) or constants['CrouchExtraSecondsPerMeter'] < 0:
+            raise ValueError('Invalid crouch_extra_seconds_per_m')
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
                for v in constants.values()):
         raise ValueError('All control constants must be finite numbers')

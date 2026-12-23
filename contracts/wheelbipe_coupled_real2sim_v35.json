@@ -1,0 +1,52 @@
+{
+  "schema": "wheelbipe-coupled-real2sim-v35",
+  "base_profile": "foundation-jump-v34",
+  "jump_overrides": {
+    "outcome_seconds": 4.7,
+    "pre_jump_height_range_m": [
+      0.23,
+      0.42
+    ],
+    "pre_jump_height_start_update": 1800,
+    "pre_jump_height_full_update": 7500,
+    "pre_jump_height_sampling": {
+      "high_band_m": [
+        0.35,
+        0.42
+      ],
+      "high_band_fraction": 0.35,
+      "presets_m": [
+        0.23,
+        0.305,
+        0.42
+      ],
+      "preset_fraction": 0.15
+    },
+    "pre_jump_reset_to_height": true,
+    "crouch_profile": {
+      "extra_seconds_per_m": 1.75,
+      "hold_below_crouch": true
+    },
+    "active_sequence": {
+      "crouch_course": {
+        "target_margin_m": 0.015,
+        "early_push_s": 0.08,
+        "max_push_start_after_crouch_s": 0.12,
+        "milestone_bonus": 1.0,
+        "min_side_load_bw": 0.25,
+        "unload_cost_per_s": 3.0,
+        "pitch_deadband_deg": 4.0,
+        "pitch_scale_deg": 5.0,
+        "pitch_cost_per_s": 0.4,
+        "min_release_factor": 0.25,
+        "strict_min_progress": 0.8
+      }
+    }
+  },
+  "changes": [
+    "Widen pre_jump_height_range_m from [0.25, 0.36] to the full ordinary height range [0.23, 0.42] m with progressive ramp u=1800->7500, 35% high-stance focus [0.35, 0.42] m, 15% RMCS preset focus {0.23, 0.305, 0.42} m, and closed-chain IK reset directly to pre_jump_height.",
+    "Add external-command-only height-adaptive smooth crouch timing (crouch_seconds = 0.35 + max(0, h0 - 0.305) * 1.75 s -> 0.551 s at 0.42 m, holding h0 below 0.25 m) so cubic crouch peak acceleration stays <= 0.34 g across [0.23, 0.42] m and shifts push/flight/handover/tuck-compensation clocks consistently without adding privileged actor inputs.",
+    "Enforce crouch-before-push via active_sequence.crouch_course: align air_course push window to [crouch_s - 0.08, crouch_s + 0.12] s instead of t=0, add grounded bilateral crouch progress milestone (+1.0) and wheel-unloading/pitch stability guard during crouch, and progressively gate release energy, deferred push, apex height credit, and curriculum success on crouch completion along strict_push_ramp [8000, 14000] so cold-start gradients remain intact.",
+    "Add height-stratified (low <0.28, mid 0.28-0.36, high >=0.36 m) JumpSequence TensorBoard diagnostics and a dedicated height_jump scenario evaluation suite."
+  ]
+}

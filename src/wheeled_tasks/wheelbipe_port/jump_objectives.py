@@ -101,10 +101,12 @@ class JumpSequence:
             self.values[key] = torch.zeros(len(z), 4, device=z.device)
         self.course = None
         self.air_course = None
+        self.crouch_course = None
         if "active_sequence" in schedule.spec["jump"]:
             from .active_jump import ActiveJump
             self.course = ActiveJump(schedule)
             self.air_course = self.course.air_course
+            self.crouch_course = self.course.crouch_course
             if self.air_course:
                 for key in ("stroke_speed", "last_earned", "previous_vz", "stroke_work", "earned_speed",
                             "held_release", "apex_delta", "post_time", "request_work", "request_peak",
@@ -115,6 +117,12 @@ class JumpSequence:
                 self.values["formal_extension"] = torch.zeros_like(z)
                 self.values["entered_tucked"] = torch.zeros_like(z, dtype=torch.bool)
                 self.values["velocity_known"] = torch.zeros_like(z, dtype=torch.bool)
+            if self.crouch_course:
+                for key in ("crouch_min_height", "crouch_peak", "crouch_progress",
+                            "crouch_min_load_bw", "interval_crouch_stability"):
+                    self.values[key] = torch.zeros_like(z)
+                for key in ("crouch_started", "crouch_guard_seen"):
+                    self.values[key] = torch.zeros_like(z, dtype=torch.bool)
             for key in ("release_momentum", "release_rate", "release_pitch", "launch_quality", "last_support",
                         "push_streak", "push_start_elapsed", "push_impulse_left", "push_impulse_right",
                         "flight_pitch", "touch_pitch", "height_credit", "interval_height", "lesson_peak", "air_credit", "strict_time", "rebound_time", "lesson_time", "lesson_extension", "contact_age",
@@ -147,6 +155,8 @@ class JumpSequence:
             self.values["interval_milestones"].zero_()
             self.values["interval_recovery"].zero_()
             self.values["interval_landing_stability"].zero_()
+            if self.crouch_course is not None:
+                self.values["interval_crouch_stability"].zero_()
         self.values["interval_landing_force"].zero_()
         self.values["interval_release_bonus"].zero_()
         self.values["interval_push_payment"].zero_()
@@ -155,7 +165,7 @@ class JumpSequence:
             self.values["interval_push_tracking"].zero_()
 
     def measure(self, observer, age, air, touching, first_air, lost_candidate,
-                wheel_clearance, nonwheel_force, gravity, physics):
+                wheel_clearance, nonwheel_force, gravity, physics, height=None):
         if physics is None:
             raise ValueError("v8 jump objectives require measured COM, force and electrical effort")
         n = len(self.mass)
@@ -210,9 +220,50 @@ class JumpSequence:
             actual = (active & early & support & bilateral & ~air & ~observer.flown & upright
                       & (nonwheel_force <= 2.) & (physics.com_vz > 0.))
             support_valid = actual
+            if self.crouch_course is not None:
+                cc = self.crouch_course
+                measured_h = physics.com_height if height is None else height
+                start_h = s.pre_jump_height
+                crouch_h, crouch_s = s.crouch_timing()
+                in_crouch_measure = (self.course.lane & ref["requested"] & active & ~observer.flown
+                                     & (elapsed <= crouch_s + 0.05))
+                crouch_loaded = in_crouch_measure & bilateral & upright & (nonwheel_force <= 2.) & ~air
+                first_crouch = in_crouch_measure & ~v["crouch_started"]
+                v["crouch_min_height"] = torch.where(first_crouch, torch.minimum(start_h, measured_h), v["crouch_min_height"])
+                v["crouch_min_load_bw"] = torch.where(first_crouch, torch.full_like(start_h, 10.), v["crouch_min_load_bw"])
+                v["crouch_started"] |= first_crouch
+                v["crouch_min_height"] = torch.where(crouch_loaded, torch.minimum(v["crouch_min_height"], measured_h), v["crouch_min_height"])
+                depth_needed = (start_h - (crouch_h + float(cc["target_margin_m"]))).clamp_min(0.)
+                needs_crouch = depth_needed > 1.e-6
+                raw_prog = ((start_h - v["crouch_min_height"]) / depth_needed.clamp_min(1.e-6)).clamp(0., 1.)
+                prog = torch.where(needs_crouch, raw_prog, torch.ones_like(raw_prog))
+                v["crouch_progress"] = torch.where(v["crouch_started"], prog, v["crouch_progress"])
+                crouch_gain = (v["crouch_progress"] - v["crouch_peak"]).clamp_min(0.) * crouch_loaded * needs_crouch
+                v["crouch_peak"] += crouch_gain
+                v["interval_milestones"] += float(cc["milestone_bonus"]) * crouch_gain
+                crouch_guard = self.course.lane & ref["crouch"] & active & ~observer.flown & (v["push_duration"] <= 0.)
+                min_side_bw = (physics.wheel_force_z.amin(-1) / observer.weight).clamp_min(0.)
+                v["crouch_min_load_bw"] = torch.where(crouch_guard, torch.minimum(v["crouch_min_load_bw"], min_side_bw), v["crouch_min_load_bw"])
+                v["crouch_guard_seen"] |= crouch_guard
+                min_load = float(cc["min_side_load_bw"])
+                unload_err = ((min_load - min_side_bw) / min_load).clamp_min(0.)
+                pitch_abs_deg = torch.rad2deg(torch.atan2(-gravity[:, 0], -gravity[:, 2])).abs()
+                pitch_err = ((pitch_abs_deg - float(cc["pitch_deadband_deg"])).clamp_min(0.)
+                             / float(cc["pitch_scale_deg"])).square().clamp_max(9.)
+                crouch_cost = (float(cc["unload_cost_per_s"]) * unload_err.square()
+                               + float(cc["pitch_cost_per_s"]) * pitch_err) * crouch_guard
+                v["interval_crouch_stability"] -= crouch_cost * self.dt
             if self.air_course:
-                window = (self.course.lane & ref["requested"] & active & ~observer.flown
-                          & ~air & (elapsed <= guards["max_push_start_s"] + self.course.cfg["launch"]["fresh_support_s"]))
+                if self.crouch_course is not None:
+                    cc = self.crouch_course
+                    max_start = crouch_s + float(cc["max_push_start_after_crouch_s"])
+                    push_open = elapsed >= crouch_s - float(cc["early_push_s"])
+                    window = (self.course.lane & ref["requested"] & active & ~observer.flown
+                              & ~air & push_open & (elapsed <= max_start + self.course.cfg["launch"]["fresh_support_s"]))
+                else:
+                    max_start = None
+                    window = (self.course.lane & ref["requested"] & active & ~observer.flown
+                              & ~air & (elapsed <= guards["max_push_start_s"] + self.course.cfg["launch"]["fresh_support_s"]))
                 v["request_work"] += window * positive_power * self.dt
                 v["request_peak"] = torch.maximum(v["request_peak"], window * force_z / observer.weight)
                 actual = window & bilateral & upright & (nonwheel_force <= 2.) & (speed > 0.)
@@ -223,7 +274,8 @@ class JumpSequence:
                                & (v["basic_push_streak"] >= float(guards["min_push_duration_s"]) - 1.e-7)
                                & (v["basic_impulse_left"] >= float(guards["min_side_impulse_ns"]))
                                & (v["basic_impulse_right"] >= float(guards["min_side_impulse_ns"])))
-                strict_confirmed, earned = earned_push(self, physics, elapsed, actual, positive_power)
+                strict_confirmed, earned = earned_push(self, physics, elapsed, actual, positive_power,
+                                                       max_push_start=max_start)
                 strict = self.course.strict_push
                 blended = (1. - strict) * speed.clamp_min(0.) + strict * earned
                 speed = torch.where(self.course.lane, blended, speed)
@@ -336,6 +388,8 @@ class JumpSequence:
             release = torch.where(self.course.lane, (1. - strict) * release + strict * capped, release)
         bonus = (new_flight & self.schedule.requesters()) * self.spec[
             "release_energy_bonus"] * energy_shape(release, self.spec["energy_height_scale_m"])
+        if self.crouch_course is not None:
+            bonus = torch.where(self.course.lane, bonus * self.course.crouch_scale(v), bonus)
         if self.air_course:
             held = self.course.lane * self.course.hold_share * bonus
             v["held_release"] += held
@@ -350,6 +404,8 @@ class JumpSequence:
             if self.air_course:
                 peak = torch.minimum(peak, energy_shape(release, self.spec["push_velocity_scale_m_s"]**2/(2.*9.81)))
             deferred = (new_flight & self.course.lane) * peak * self.spec["push_velocity_scale"]
+            if self.crouch_course is not None:
+                deferred = deferred * self.course.crouch_scale(v)
             v["interval_push_payment"] += deferred * (1.-floor) * v["launch_quality"]
         flying = observer.flown & ~observer.landed
         v["flight_com_rise"] = torch.maximum(v["flight_com_rise"],
@@ -387,6 +443,33 @@ class JumpSequence:
                 for key in ("air_candidate", "sustained_air", "height_reached", "lesson_held", "apex_tucked", "strict_ready", "rebounded", "lesson_extended", "lesson_buffered", "settled"):
                     counts[key] = mask & v[key]
                 counts["curriculum_succeeded"] = counts["succeeded"] & v["height_reached"]
+                if self.crouch_course is not None:
+                    crouch_ok = ((self.course.strict_push < .8)
+                                 | (v["crouch_progress"] >= float(self.crouch_course["strict_min_progress"])))
+                    counts["curriculum_succeeded"] &= crouch_ok
+                    h0 = self.schedule.pre_jump_height
+                    for label, cohort in (("low_stance", h0 < .28),
+                                          ("mid_stance", (h0 >= .28) & (h0 < .36)),
+                                          ("high_stance", h0 >= .36)):
+                        asked = mask & cohort
+                        launched = asked & observer.flown
+                        crouched = asked & v["crouch_started"]
+                        guarded = asked & v["crouch_guard_seen"]
+                        counts[label+"_requested"] = asked
+                        counts[label+"_flown"] = launched
+                        counts[label+"_success"] = asked & counts["succeeded"]
+                        counts[label+"_crouched"] = crouched
+                        counts[label+"_guarded"] = guarded
+                        for key, val, sample in (
+                            ("rise", v["flight_com_rise"], launched),
+                            ("clearance", v["max_wheel_clearance"], launched),
+                            ("release_pitch", v["release_pitch"].abs(), launched),
+                            ("crouch_min_height", v["crouch_min_height"], crouched),
+                            ("crouch_progress", v["crouch_progress"], crouched),
+                            ("crouch_min_load_bw", v["crouch_min_load_bw"], guarded),
+                        ):
+                            name = label+"_"+key+"_sum"
+                            totals[name] = totals.get(name, torch.zeros((), device=mask.device)) + (val * sample).sum()
                 if "fast_forward_jump" in self.schedule.spec:
                     target = self.schedule.fast_jump_vx
                     cfg = self.schedule.spec["fast_forward_jump"]
@@ -478,6 +561,18 @@ class JumpSequence:
                     logs[prefix+"high_apex_clearance_mean_m"] = totals["high_clearance_sum"]/denom
                     logs[prefix+"high_40cm_fraction"] = totals["high_reached"]/denom
                     logs[prefix+"high_40cm_stable_fraction"] = totals["high_landed"]/denom
+                if "high_stance_requested" in totals:
+                    for label in ("low_stance", "mid_stance", "high_stance"):
+                        requested = totals[label+"_requested"].clamp_min(1.)
+                        counters += (label+"_requested",)
+                        logs[prefix+label+"_flown_fraction"] = totals[label+"_flown"]/requested
+                        logs[prefix+label+"_success_fraction"] = totals[label+"_success"]/requested
+                        logs[prefix+label+"_rise_mean_m"] = totals[label+"_rise_sum"]/totals[label+"_flown"].clamp_min(1.)
+                        logs[prefix+label+"_clearance_mean_m"] = totals[label+"_clearance_sum"]/totals[label+"_flown"].clamp_min(1.)
+                        logs[prefix+label+"_release_pitch_abs_mean_deg"] = totals[label+"_release_pitch_sum"]/totals[label+"_flown"].clamp_min(1.)
+                        logs[prefix+label+"_crouch_min_height_mean_m"] = totals[label+"_crouch_min_height_sum"]/totals[label+"_crouched"].clamp_min(1.)
+                        logs[prefix+label+"_crouch_progress_mean"] = totals[label+"_crouch_progress_sum"]/totals[label+"_crouched"].clamp_min(1.)
+                        logs[prefix+label+"_crouch_min_load_bw_mean"] = totals[label+"_crouch_min_load_bw_sum"]/totals[label+"_guarded"].clamp_min(1.)
                 logs[prefix+"basic_success_fraction"] = totals["succeeded"].float()/totals["completed"].clamp_min(1)
                 logs[prefix+"curriculum_success_fraction"] = totals["curriculum_succeeded"].float()/totals["completed"].clamp_min(1)
                 logs[prefix+"lesson_target_mean_m"] = self.course.target[self.course.lane].mean()
