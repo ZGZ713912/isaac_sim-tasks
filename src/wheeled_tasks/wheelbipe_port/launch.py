@@ -85,11 +85,11 @@ def height_payment(course, seq, first_apex, holding, delta, wheel_clearance, phy
     tuck = (delta / course.target).clamp(0., 1.)
     eligible = first_apex & holding & (rise >= seq.spec["minimum_flight_com_rise_m"])
     v["height_credit"] = torch.where(first_apex,
-        eligible * progress * tuck * v["launch_quality"], v["height_credit"])
+        eligible * progress * tuck * v["launch_quality"] * course.crouch_scale(v), v["height_credit"])
     v["height_reached"] |= eligible & (progress >= 1.) & (tuck >= 1.)
 
 
-def earned_push(seq, physics, elapsed, loaded, power):
+def earned_push(seq, physics, elapsed, loaded, power, max_push_start=None):
     """One contiguous upward stroke. Never import speed from outside support."""
     v, dt = seq.values, seq.dt
     guards = seq.course.guards
@@ -110,7 +110,8 @@ def earned_push(seq, physics, elapsed, loaded, power):
     for i, side in enumerate(("push_impulse_left", "push_impulse_right")):
         v[side] = loaded * (v[side] + force[:, i] * dt)
     start = elapsed - v["push_streak"] + dt
-    valid = (loaded & (start <= guards["max_push_start_s"] + 1.e-7)
+    limit_start = guards["max_push_start_s"] if max_push_start is None else max_push_start
+    valid = (loaded & (start <= limit_start + 1.e-7)
              & (v["push_streak"] >= guards["min_push_duration_s"] - 1.e-7)
              & (v["push_impulse_left"] >= guards["min_side_impulse_ns"])
              & (v["push_impulse_right"] >= guards["min_side_impulse_ns"]))

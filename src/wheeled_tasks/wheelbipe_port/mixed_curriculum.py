@@ -38,6 +38,8 @@ def reward_names(spec):
         sequence += ("jump_push_tracking",)
     if "active_sequence" in spec["jump"]:
         sequence += ("jump_high_clearance", "jump_milestones", "jump_recovery", "jump_landing_stability", "jump_intent_cost")
+        if "crouch_course" in spec["jump"]["active_sequence"]:
+            sequence += ("jump_crouch_stability",)
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
     body_ringing = tuple(spec.get("body_ringing", {}).get("reward_weights", {}))
     roll_damping = tuple(spec.get("roll_damping", {}).get("reward_weights", {}))
@@ -190,13 +192,43 @@ def validate(spec):
                 or not 0. < freq[0] <= freq[1] <= 2.):
             raise ValueError("Invalid moving_height_wave bounds")
     if (pre_range := j.get("pre_jump_height_range_m")) is not None:
+        if "crouch_profile" in j:
+            h_min = min(row["height_range_m"][0] for row in spec["phases"])
+            h_max = max(row["height_range_m"][1] for row in spec["phases"])
+            bounds_ok = h_min - 1.e-6 <= pre_range[0] < pre_range[1] <= h_max + 1.e-6
+        else:
+            bounds_ok = j["crouch_height_m"] <= pre_range[0] < pre_range[1] < j["release_height_m"]
         if (not isinstance(pre_range, (list, tuple)) or len(pre_range) != 2
                 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in pre_range)
-                or not j["crouch_height_m"] <= pre_range[0] < pre_range[1] < j["release_height_m"]):
+                or not bounds_ok):
             raise ValueError("Invalid pre_jump_height_range_m bounds")
         start_u = j.get("pre_jump_height_start_update", 0)
         if type(start_u) is not int or start_u < 0:
             raise ValueError("Invalid pre_jump_height_start_update")
+        if (full_u := j.get("pre_jump_height_full_update")) is not None:
+            if type(full_u) is not int or full_u < start_u:
+                raise ValueError("Invalid pre_jump_height_full_update")
+        if (hs := j.get("pre_jump_height_sampling")) is not None:
+            hb = hs.get("high_band_m") if isinstance(hs, dict) else None
+            presets = hs.get("presets_m") if isinstance(hs, dict) else None
+            hf = float(hs.get("high_band_fraction", -1.)) if isinstance(hs, dict) else -1.
+            pf = float(hs.get("preset_fraction", -1.)) if isinstance(hs, dict) else -1.
+            if (not isinstance(hb, (list, tuple)) or len(hb) != 2
+                    or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in hb)
+                    or not pre_range[0] <= hb[0] < hb[1] <= pre_range[1]
+                    or not isinstance(presets, (list, tuple)) or not presets
+                    or not all(isinstance(v, (int, float)) and math.isfinite(v)
+                               and pre_range[0] <= v <= pre_range[1] for v in presets)
+                    or not 0. <= hf <= 1. or not 0. <= pf <= 1. or hf + pf > 1.):
+                raise ValueError("Invalid pre_jump_height_sampling")
+    if (cp := j.get("crouch_profile")) is not None:
+        if (not isinstance(cp, dict)
+                or not math.isfinite(float(cp.get("extra_seconds_per_m", -1.)))
+                or float(cp["extra_seconds_per_m"]) < 0.
+                or not isinstance(cp.get("hold_below_crouch", True), bool)):
+            raise ValueError("Invalid crouch_profile")
+    if "pre_jump_reset_to_height" in j and not isinstance(j["pre_jump_reset_to_height"], bool):
+        raise ValueError("Invalid pre_jump_reset_to_height")
     if (x_off := j.get("air_alignment_x_offset_m")) is not None:
         if not isinstance(x_off, (int, float)) or not math.isfinite(x_off) or abs(float(x_off)) > .15:
             raise ValueError("Invalid air_alignment_x_offset_m")
@@ -389,6 +421,20 @@ class TaskSchedule:
         progress = min(max((update-u["start_update"])/max(u["full_update"]-u["start_update"], 1), 0.), 1.)
         return u["start_height_m"]+progress*(u["final_height_m"]-u["start_height_m"])
 
+    def crouch_timing(self):
+        """External-command-only crouch target height and duration per lane."""
+        j = self.spec["jump"]
+        profile = j.get("crouch_profile")
+        if profile is None:
+            return j["crouch_height_m"], j["crouch_seconds"]
+        start_h = self.pre_jump_height
+        crouch_h = torch.full_like(start_h, j["crouch_height_m"])
+        if profile.get("hold_below_crouch", True):
+            crouch_h = torch.minimum(start_h, crouch_h)
+        extra = (start_h - j["standing_height_m"]).clamp_min(0.) * float(profile["extra_seconds_per_m"])
+        crouch_s = torch.full_like(start_h, j["crouch_seconds"]) + extra
+        return crouch_h, crouch_s
+
     def reset(self, ids, update):
         j = self.spec["jump"]
         self.update = update
@@ -419,11 +465,30 @@ class TaskSchedule:
             self.spin_course.reset(ids)
         self.pre_jump_height[ids] = j["standing_height_m"]
         if (pre_range := j.get("pre_jump_height_range_m")) is not None:
-            if update >= j.get("pre_jump_height_start_update", 0):
+            start_u = j.get("pre_jump_height_start_update", 0)
+            if update >= start_u:
                 jump_ids = ids[self.mask("jump")[ids]]
                 if len(jump_ids):
                     p_lo, p_hi = pre_range
-                    self.pre_jump_height[jump_ids] = p_lo+(p_hi-p_lo)*self.random(len(jump_ids))
+                    if (full_u := j.get("pre_jump_height_full_update")) is not None and full_u > start_u:
+                        frac = min(max((update - start_u) / (full_u - start_u), 0.), 1.)
+                        stand = j["standing_height_m"]
+                        p_lo = stand + (p_lo - stand) * frac
+                        p_hi = stand + (p_hi - stand) * frac
+                    sampled = p_lo + (p_hi - p_lo) * self.random(len(jump_ids))
+                    if (hs := j.get("pre_jump_height_sampling")) is not None and not self.spec.get("evaluation"):
+                        draw = self.random(len(jump_ids))
+                        hb_lo, hb_hi = hs["high_band_m"]
+                        eff_lo, eff_hi = max(p_lo, hb_lo), min(p_hi, hb_hi)
+                        if eff_hi > eff_lo:
+                            high_sample = eff_lo + (eff_hi - eff_lo) * self.random(len(jump_ids))
+                            sampled = torch.where(draw < float(hs["high_band_fraction"]), high_sample, sampled)
+                        presets = torch.tensor(
+                            [min(max(float(v), p_lo), p_hi) for v in hs["presets_m"]],
+                            device=self.device, dtype=sampled.dtype)
+                        pick_idx = (self.random(len(jump_ids)) * len(presets)).long().clamp_max(len(presets) - 1)
+                        sampled = torch.where(draw >= 1. - float(hs["preset_fraction"]), presets[pick_idx], sampled)
+                    self.pre_jump_height[jump_ids] = sampled
         self.wave_active[ids] = False
         self.wave_freq_hz[ids] = float(self.spec["sampling"]["height_wave_hz"])
         self.handover_active[ids] = False
@@ -437,7 +502,12 @@ class TaskSchedule:
                 active_ho = self.random(len(jump_ids)) < float(pjh["fraction"])
                 self.handover_active[jump_ids] = active_ho
                 d_lo, d_hi = pjh["request_duration_range_s"]
-                self.handover_duration[jump_ids] = d_lo + (d_hi - d_lo) * self.random(len(jump_ids))
+                if "crouch_profile" in j:
+                    _, crouch_s = self.crouch_timing()
+                    extra_crouch = (crouch_s[jump_ids] - j["crouch_seconds"]).clamp_min(0.)
+                    self.handover_duration[jump_ids] = d_lo + (d_hi - d_lo) * self.random(len(jump_ids)) + extra_crouch
+                else:
+                    self.handover_duration[jump_ids] = d_lo + (d_hi - d_lo) * self.random(len(jump_ids))
                 vx_lo = max(float(pjh["vx_range_m_s"][0]), -float(phase["vx_max_m_s"]))
                 vx_hi = min(float(pjh["vx_range_m_s"][1]), float(phase["vx_max_m_s"]))
                 wz_lo = max(float(pjh["wz_range_rad_s"][0]), -float(phase["yaw_max_rad_s"]))
@@ -803,22 +873,23 @@ class TaskSchedule:
         j = self.spec["jump"]
         jumper = self.requesters()
         t = age-self.delay
+        crouch_h, crouch_s = self.crouch_timing()
         release_v = (2*9.81*(self.apex-j["release_height_m"])).sqrt()
-        duration = 2*(j["release_height_m"]-j["crouch_height_m"])/release_v
-        push_time = (t-j["crouch_seconds"]).clamp_min(0.)
-        crouch = jumper & (t >= 0) & (t < j["crouch_seconds"])
-        push = jumper & (t >= j["crouch_seconds"]) & (push_time <= duration)
+        duration = 2*(j["release_height_m"]-crouch_h)/release_v
+        push_time = (t-crouch_s).clamp_min(0.)
+        crouch = jumper & (t >= 0) & (t < crouch_s)
+        push = jumper & (t >= crouch_s) & (push_time <= duration)
         v2 = j.get("reward_version", 1) >= 2
         flight_seconds = 2*release_v/9.81 if v2 else 1.
         handed_over = self.handover_active & (t >= self.handover_duration)
         flight = jumper & (push_time > duration) & (push_time < duration+flight_seconds) & ~handed_over
         active = ((jumper & (t >= 0) & ~handed_over) | self.mask("airborne")) & (age < j["outcome_seconds"])
-        p = (t/j["crouch_seconds"]).clamp(0., 1.)
+        p = (t/crouch_s).clamp(0., 1.)
         standing = torch.full_like(age, j["standing_height_m"])
         start_h = self.pre_jump_height
-        h = torch.where(crouch, start_h+(j["crouch_height_m"]-start_h)*(3*p.square()-2*p.pow(3)), standing)
+        h = torch.where(crouch, start_h+(crouch_h-start_h)*(3*p.square()-2*p.pow(3)), standing)
         acceleration = release_v/duration
-        h = torch.where(push, j["crouch_height_m"]+.5*acceleration*push_time.square(), h)
+        h = torch.where(push, crouch_h+.5*acceleration*push_time.square(), h)
         if v2:
             h = torch.where(flight, j["release_height_m"], h)
         v = torch.where(push, acceleration*push_time, 0.)
@@ -948,7 +1019,7 @@ class JumpObserver:
         phase_vz = velocity[:, 2]
         if self.sequence is not None:
             phase_vz = self.sequence.measure(self, age, air, touching, first_air, lost_candidate,
-                wheel_clearance, nonwheel_force, gravity, physics)
+                wheel_clearance, nonwheel_force, gravity, physics, height=height)
         if v4:
             for name in ("release_leg_length", "max_bilateral_tuck_delta"):
                 value = getattr(self,name)

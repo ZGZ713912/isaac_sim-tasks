@@ -130,8 +130,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self._mixed_wheel_axis = torch.tensor([[row[2] for row in c["origin"][:3]] for c in collisions], device=self.device)
         self._mixed_wheel_radius = torch.tensor([c["radius"] for c in collisions], device=self.device)
         self._mixed_wheel_half_length = torch.tensor([c["length"]*.5 for c in collisions], device=self.device)
+        hip_origins = {j["name"]: (j["origin"][0][3], j["origin"][2][3]) for j in self.asset.spec["joints"]}
+        self._mixed_hip_z = mass.new_tensor([hip_origins["L_joint1"][1], hip_origins["R_joint1"][1]]).contiguous()
+        if not hasattr(self, "reset_lookup"):
+            from .model import ResetLookup
+            self.reset_lookup = ResetLookup(self.robot.cad_joint_names, self.device)
         if self.step_up_observer is not None:
-            hip_origins = {j["name"]: (j["origin"][0][3], j["origin"][2][3]) for j in self.asset.spec["joints"]}
             self._step_up_hip_xz = mass.new_tensor([hip_origins["L_joint1"], hip_origins["R_joint1"]])
             self._step_up_hip_z = self._step_up_hip_xz[:, 1].contiguous()
         if "cornering" in spec:
@@ -360,6 +364,13 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             root[:, :3] += self.terrain.env_origins[ids]
             minimum = self.collision_support.minimum_z(q, root[:, 3:7])
             root[:, 2] = self.terrain.env_origins[ids, 2]-minimum+.002
+            if schedule.spec["jump"].get("pre_jump_reset_to_height"):
+                jump_local = schedule.mask("jump")[ids]
+                if jump_local.any():
+                    target_h = schedule.pre_jump_height[ids[jump_local]][:, None]
+                    reach = target_h + self._mixed_hip_z - self._mixed_wheel_radius
+                    q[jump_local] = self.reset_lookup.sample(reach, torch.zeros_like(reach))
+                    root[jump_local, 2] = self.terrain.env_origins[ids[jump_local], 2]+target_h[:, 0]+.002
             root[:, 2] += schedule.drop[ids]*schedule.mask("airborne")[ids]
             root[:, 7:] = 0.
             self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), None, ids)
@@ -605,10 +616,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                     self._pitch_mass, self._pitch_inertia, data.body_com_pos_w[ids],
                     data.body_com_lin_vel_w[ids], data.body_com_ang_vel_w[ids],
                     matrix_from_quat(data.body_quat_w[ids]), matrix_from_quat(data.root_quat_w[ids])[:, :, 1])
-            if "fast_forward_jump" in self.cfg.port_mixed_spec:
+            if "fast_forward_jump" in self.cfg.port_mixed_spec or self.terrain_objectives is not None:
                 heading = quat_apply(root_quat, self._mixed_forward_axis)[:, :2]
                 heading = heading/heading.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-                forward_speed = (data.root_lin_vel_w[:, :2]*heading).sum(-1)
+                if "fast_forward_jump" in self.cfg.port_mixed_spec:
+                    forward_speed = (data.root_lin_vel_w[:, :2]*heading).sum(-1)
             kwargs["physics"] = JumpPhysics(com_height, com_vz,
                 sensor[:, self._mixed_sensor_wheel_index, 2],
                 self.motor_effort[:, self._leg_output_index], leg_velocity, chassis_bottom,
