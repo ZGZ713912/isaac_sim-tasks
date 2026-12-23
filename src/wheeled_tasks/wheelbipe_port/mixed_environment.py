@@ -644,11 +644,15 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 velocity=data.root_lin_vel_w, gravity=data.projected_gravity_b, pitch_rate=data.root_ang_vel_b[:, 1]))
 
         if self.terrain_objectives is not None:
-            force_z = sensor[:, self._mixed_sensor_wheel_index,2]
+            wheel_force = sensor[:, self._mixed_sensor_wheel_index]
+            force_z = wheel_force[:, :, 2]
+            force_along = (wheel_force[:, :, :2]*heading[:, None, :]).sum(-1)
             uses_support_reward = self.terrain_objectives.step_down.support_cfg is not None
             self._observe_v9_terrain(age, xy, bottom, support, force_z,
                 world_height if uses_support_reward else height, other_force, leg_reach=-wheel_body[..., 2],
-                com_vz=com_vz, heading=heading, forward_speed=forward_speed)
+                com_vz=com_vz, heading=heading, forward_speed=forward_speed,
+                wheel_body_x=wheel_body[..., 0], pitch_rate=data.root_ang_vel_b[:, 1],
+                force_along=force_along)
         if self.cornering is not None and self.port_physics_calls % self.cfg.decimation == 0:
             data = self.robot.data
             center_body = quat_apply_inverse(root_quat[:, None, :].expand(-1, 2, -1),
@@ -835,6 +839,12 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 if name in terms:
                     terms[name] = terms[name]*(~win)
             terms.update(self.terrain_objectives.reward_terms(age,self.step_dt))
+            bump_cfg = self.cfg.port_mixed_spec.get("bump")
+            if self.terrain_objectives.bump is not None and bump_cfg and bump_cfg.get("suppressed_during_window"):
+                bump_win = self.terrain_objectives.bump.interval_window
+                for name in bump_cfg["suppressed_during_window"]:
+                    if name in terms:
+                        terms[name] = terms[name]*(~bump_win)
         if (stab_cfg := self.cfg.port_mixed_spec.get("stability_rewards")) is not None:
             from .stability_rewards import stability_reward_terms
             from .terrain_objectives import roll_pitch_deg

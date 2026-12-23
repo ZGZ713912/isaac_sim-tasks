@@ -112,7 +112,8 @@ class TerrainEnvironmentMixin:
                 (data.body_com_lin_vel_w[...,2]*weights).sum(-1))
 
     def _observe_v9_terrain(self, age, xy, bottom, support, force_z, height, nonwheel, *, leg_reach,
-                            com_vz=None, heading=None, forward_speed=None):
+                            com_vz=None, heading=None, forward_speed=None,
+                            wheel_body_x=None, pitch_rate=None, force_along=None):
         data = self.robot.data
         if heading is None:
             heading = quat_apply(data.root_quat_w, self._mixed_forward_axis)[:, :2]
@@ -135,7 +136,8 @@ class TerrainEnvironmentMixin:
             power = (self.motor_effort[:, self._leg_output_index]*dq).reshape(-1, 2, 2).sum(-1)
         self.terrain_objectives.observe(age,root_xy,xy,bottom,support,force_z,height,
             data.root_lin_vel_w[:,2],data.projected_gravity_b,speed,self.command[:,0],nonwheel,
-            com_vz,slip,self.jump_observer,leg_reach=leg_reach,leg_power=power)
+            com_vz,slip,self.jump_observer,leg_reach=leg_reach,leg_power=power,
+            wheel_body_x=wheel_body_x,pitch_rate=pitch_rate,force_along=force_along)
 
     def _log_v9_terrain(self, logs):
         from .terrain_curriculum import STAND,SPIN,DRIVE,JUMP
@@ -200,6 +202,11 @@ class TerrainEnvironmentMixin:
                     logs[f"Bump/{side}_attempts"] = (bump.done_now & side_mask).sum().float()
                     logs[f"Bump/{side}_tuck_m_sum"] = (bump.peak_tuck*bump.done_now*side_mask).sum()
                     logs[f"Bump/{side}_work_J_sum"] = (bump.work*bump.done_now*side_mask).sum()
+                    if bump.reflex is not None:
+                        logs[f"Bump/{side}_mount_sum"] = (bump.best_mount*bump.done_now*side_mask).sum()
+                if bump.reflex is not None:
+                    logs["Bump/impacted_count_per_step"] = bump.impacted_now.sum().float()
+                    logs["Bump/pre_stall_count_per_step"] = bump.pre_stall_count.sum()
             logs["Mixed/bump/strip_success_count_per_step"] = bump.success_count.sum()
             logs["Mixed/bump/strip_failure_count_per_step"] = bump.failure_count.sum()
             logs["Mixed/bump/window_tilt_max_deg_mean"] = masked_mean(bump.max_tilt.amax(-1), mask)
