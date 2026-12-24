@@ -255,3 +255,30 @@ class CollisionSupport:
         if not minima:
             raise ValueError("Collision support body selection is empty")
         return torch.stack(minima,-1).min(-1).values
+
+    def ground_minimum_z(self, positions, root_quaternion_wxyz, wheel_offset, wheel_axis,
+                         wheel_radius, wheel_half_length, *, wheel_names=("L_link3", "R_link3")):
+        """Lowest point along world +z using exact wheel cylinders and conservative AABBs elsewhere."""
+        torch = self.torch
+        rotations, translations = self.body_frames(positions)
+        w, x, y, z = root_quaternion_wxyz.unbind(-1)
+        vertical = torch.stack((2.*(x*z-w*y), 2.*(y*z+w*x), 1.-2.*(x*x+y*y)), -1)
+        minima = []
+        for idx, name in enumerate(wheel_names):
+            offset = wheel_offset[idx]
+            axis = wheel_axis[idx]
+            center = translations[name] + (rotations[name] @ offset[:, None]).squeeze(-1)
+            ax = (rotations[name] @ axis[:, None]).squeeze(-1)
+            ax_z = (ax * vertical).sum(-1)
+            extent_z = (wheel_radius[idx] * (1. - ax_z.square()).clamp_min(0.).sqrt()
+                        + wheel_half_length[idx] * ax_z.abs())
+            minima.append((center * vertical).sum(-1) - extent_z)
+        wheel_set = set(wheel_names)
+        for name, (lower, upper) in self.bounds.items():
+            if name in wheel_set:
+                continue
+            direction = (rotations[name].transpose(-2, -1) @ vertical[:, :, None]).squeeze(-1)
+            center, half = (upper + lower) / 2., (upper - lower) / 2.
+            minima.append((translations[name] * vertical).sum(-1) + (direction * center).sum(-1)
+                          - (direction.abs() * half).sum(-1))
+        return torch.stack(minima, -1).min(-1).values

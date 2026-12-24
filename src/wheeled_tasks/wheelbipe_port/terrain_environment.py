@@ -193,6 +193,9 @@ class TerrainEnvironmentMixin:
                     (down.first_support_delay[:, index]*acquired).sum()/acquired.sum().clamp_min(1))
                 logs[f"Mixed/step_down/{side}_support_acquired_envs"] = acquired.sum().float()
             logs["Mixed/step_down/unsupported_time_s_mean"] = masked_mean(down.support_delay_integral, mask)
+            if down.active_suspension:
+                logs["Mixed/step_down/pre_land_drop_max_m_mean"] = masked_mean(down.pre_land_drop_max, mask)
+                logs["Mixed/step_down/dual_hold_done_fraction"] = masked_mean(down.dual_hold_done.float(), mask)
         if o.bump is not None:
             bump,mask = o.bump,s.mask("bump")
             logs["Mixed/bump/height_limit_m"] = scalar(limits["bump"])
@@ -204,6 +207,10 @@ class TerrainEnvironmentMixin:
                     logs[f"Bump/{side}_work_J_sum"] = (bump.work*bump.done_now*side_mask).sum()
                     if bump.reflex is not None:
                         logs[f"Bump/{side}_mount_sum"] = (bump.best_mount*bump.done_now*side_mask).sum()
+                    if bump.suspension:
+                        logs[f"Bump/{side}_fork_m_sum"] = (bump.peak_fork_x*bump.done_now*side_mask).sum()
+                        logs[f"Bump/{side}_lift_time_s_sum"] = (bump.lift_time*bump.lift_done*bump.done_now*side_mask).sum()
+                        logs[f"Bump/{side}_lift_done_count"] = (bump.lift_done*bump.done_now*side_mask).sum().float()
                 if bump.reflex is not None:
                     logs["Bump/impacted_count_per_step"] = bump.impacted_now.sum().float()
                     logs["Bump/pre_stall_count_per_step"] = bump.pre_stall_count.sum()

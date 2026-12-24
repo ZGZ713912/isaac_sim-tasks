@@ -236,7 +236,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
     def _get_height_reward_target_height(self):
         value = super()._get_height_reward_target_height()
         if self.cornering is not None:
-            value = torch.where(self.cornering.active, self.cornering.height, value)
+            mask = self.cornering.eligible if self.cornering.bank else self.cornering.active
+            value = torch.where(mask, self.cornering.height, value)
         return value
 
     def _apply_motor_control(self, q, dq):
@@ -376,6 +377,30 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), None, ids)
             self.robot.write_root_state_to_sim(root, ids)
             self.predefined_reset_ground_zero_torque_until_time[ids] = 0.
+        if schedule.standup_active is not None:
+            standup_ids = env_ids[schedule.standup_active[env_ids]]
+            if len(standup_ids):
+                lcr = schedule.spec["low_crouch_standup_reset"]
+                length = schedule.standup_leg_length[standup_ids][:, None].expand(-1, 2)
+                angle = schedule.standup_leg_angle[standup_ids][:, None].expand(-1, 2)
+                q = self.reset_lookup.sample(length, angle)
+                root = self.robot.data.default_root_state[standup_ids].clone()
+                root[:, :3] += self.terrain.env_origins[standup_ids]
+                half = 0.5 * schedule.standup_pitch_rad[standup_ids]
+                root[:, 3] = half.cos()
+                root[:, 4] = 0.
+                root[:, 5] = half.sin()
+                root[:, 6] = 0.
+                minimum = self.collision_support.ground_minimum_z(
+                    q, root[:, 3:7], self._mixed_wheel_offset, self._mixed_wheel_axis,
+                    self._mixed_wheel_radius, self._mixed_wheel_half_length)
+                root[:, 2] = self.terrain.env_origins[standup_ids, 2] - minimum + .002
+                root[:, 7:] = 0.
+                dq = (torch.zeros_like(q) if lcr.get("zero_initial_velocity", True)
+                      else self.robot.data.joint_vel[standup_ids])
+                self.robot.write_joint_state_to_sim(q, dq, None, standup_ids)
+                self.robot.write_root_state_to_sim(root, standup_ids)
+                self.predefined_reset_ground_zero_torque_until_time[standup_ids] = 0.
         if schedule.has_platform:
             (self.step_up_observer or self.platform_observer).reset(env_ids)
             ids = env_ids[schedule.mask("platform")[env_ids]]
@@ -538,7 +563,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.terrain_objectives.begin_interval(self._mixed_age(),xy,self.command,self.jump_observer,self.step_dt)
         elif self.flat_position_hold is not None and self._mixed_enabled():
             xy = self.robot.data.root_pos_w[:, :2]-self.terrain.env_origins[:, :2]
-            self.flat_position_hold.update(xy, self.command, self.step_dt)
+            self.flat_position_hold.update(xy, self.command, self.step_dt,
+                                           immediate=self.task_schedule.standup_immediate)
 
     def step(self, action):
         transition = super().step(action)
@@ -686,8 +712,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         ready = self._ringing_motor_enabled & (~self._ringing_jump_active | (jump.landed & ~jump.landing_buffer_active))
         if self.terrain_objectives is not None:
             step = self.terrain_objectives.step_down
-            hold_s = step.support_cfg["dual_support_hold_s"] if step.support_cfg is not None else 0.
-            transfer = step.edge_left & (~step.landed | (self._mixed_age(physics=True) < step.land_time+hold_s))
+            if step.active_suspension:
+                transfer = step.edge_left & ~step.dual_hold_done
+            else:
+                hold_s = step.support_cfg["dual_support_hold_s"] if step.support_cfg is not None else 0.
+                transfer = step.edge_left & (~step.landed | (self._mixed_age(physics=True) < step.land_time+hold_s))
             ready = ready & ~transfer
         data = self.robot.data
         force_z = self.contact_sensor.data.net_forces_w[:, self._mixed_sensor_wheel_index, 2]
@@ -852,11 +881,14 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                     terms[name] = terms[name]*(~win)
             terms.update(self.terrain_objectives.reward_terms(age,self.step_dt))
             bump_cfg = self.cfg.port_mixed_spec.get("bump")
-            if self.terrain_objectives.bump is not None and bump_cfg and bump_cfg.get("suppressed_during_window"):
+            if self.terrain_objectives.bump is not None and bump_cfg:
                 bump_win = self.terrain_objectives.bump.interval_window
-                for name in bump_cfg["suppressed_during_window"]:
+                for name in bump_cfg.get("suppressed_during_window", ()):
                     if name in terms:
                         terms[name] = terms[name]*(~bump_win)
+                for name, scale in bump_cfg.get("scaled_during_window", {}).items():
+                    if name in terms:
+                        terms[name] = terms[name]*torch.where(bump_win, float(scale), 1.)
         if (stab_cfg := self.cfg.port_mixed_spec.get("stability_rewards")) is not None:
             from .stability_rewards import stability_reward_terms
             from .terrain_objectives import roll_pitch_deg
@@ -978,6 +1010,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             logs["Mixed/active_jump/root_height_mean_m"] = masked_mean(self.robot.data.root_pos_w[:, 2]-self.terrain.env_origins[:, 2], jump)
             logs["Mixed/active_jump/upward_velocity_mean_m_s"] = masked_mean(self.robot.data.root_lin_vel_w[:, 2], jump)
             logs["Mixed/active_jump/leg_motor_abs_mean_Nm"] = masked_mean(self.motor_effort[:, self._leg_output_index].abs(), jump)
+            if self.task_schedule.standup_active is not None:
+                st_mask = self.task_schedule.standup_active & ~self._numerical_safety_reset_buf
+                st_h = self.robot.data.root_pos_w[:, 2] - self.terrain.env_origins[:, 2]
+                logs["StandupReset/active_envs"] = st_mask.sum().float()
+                logs["StandupReset/height_error_mean_m"] = masked_mean((st_h - self.height_cmd).abs(), st_mask)
             bad_gap = self.constraint_gaps().amax(-1) > .003
             logs["Port/constraint_gap_over_3mm_env_fraction"] = bad_gap.float().mean()
             if self.terrain_objectives is not None:

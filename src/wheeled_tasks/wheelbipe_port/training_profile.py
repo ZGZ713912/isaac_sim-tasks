@@ -241,13 +241,28 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
                 spec["position_hold"]["lane_scale"].update(hold_ov.pop("lane_scale"))
             spec["position_hold"].update(hold_ov)
         if "step_down_overrides" in overlay:
-            spec["step_down"].update(overlay.pop("step_down_overrides"))
+            sd_ov = overlay.pop("step_down_overrides")
+            for nested in ("unlock", "calm", "success", "stumble", "event_bonuses", "support_recovery"):
+                if nested in sd_ov and isinstance(spec["step_down"].get(nested), dict):
+                    spec["step_down"][nested].update(sd_ov.pop(nested))
+            spec["step_down"].update(sd_ov)
         if "bump_overrides" in overlay:
             bump_ov = overlay.pop("bump_overrides")
-            for nested in ("unlock", "success", "event_bonuses", "reflex_reward"):
+            for nested in ("unlock", "success", "event_bonuses", "reflex_reward", "scaled_during_window"):
                 if nested in bump_ov and isinstance(spec["bump"].get(nested), dict):
                     spec["bump"][nested].update(bump_ov.pop(nested))
             spec["bump"].update(bump_ov)
+        if "cornering_overrides" in overlay:
+            cor_ov = overlay.pop("cornering_overrides")
+            for nested in ("reward_weights", "evaluation"):
+                if nested in cor_ov and isinstance(spec["cornering"].get(nested), dict):
+                    spec["cornering"][nested].update(cor_ov.pop(nested))
+            spec["cornering"].update(cor_ov)
+        if "arc_commands_overrides" in overlay:
+            arc_ov = overlay.pop("arc_commands_overrides")
+            if "fast" in arc_ov and isinstance(spec["arc_commands"].get("fast"), dict):
+                spec["arc_commands"]["fast"].update(arc_ov.pop("fast"))
+            spec["arc_commands"].update(arc_ov)
         if "motion_overrides" in overlay:
             mot_ov = overlay.pop("motion_overrides")
             if "zero_speed_tracking" in mot_ov and "zero_speed_tracking" in spec["motion"]:
