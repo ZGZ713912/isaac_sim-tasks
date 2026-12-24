@@ -43,10 +43,146 @@
       }
     }
   },
+  "low_crouch_standup_reset": {
+    "tasks": [
+      "stand"
+    ],
+    "fraction": 0.5,
+    "leg_length_range_m": [
+      0.162,
+      0.21
+    ],
+    "leg_angle_range_rad": [
+      -0.12,
+      0.12
+    ],
+    "pitch_range_deg": [
+      -5.0,
+      5.0
+    ],
+    "zero_initial_velocity": true,
+    "immediate_position_hold": true,
+    "height_preset_fraction": 0.25,
+    "height_presets_m": [
+      0.305
+    ]
+  },
+  "bump_overrides": {
+    "success": {
+      "max_tilt_deg": 6.5,
+      "min_speed_ratio": 0.55,
+      "max_height_dev_m": 0.04
+    },
+    "suppressed_during_window": [
+      "level_roll",
+      "level_pitch",
+      "leg_diff_action_rate",
+      "chassis_pitch_ringing",
+      "chassis_roll_ringing",
+      "roll_rate_ringing"
+    ],
+    "scaled_during_window": {
+      "no_fork": 0.35,
+      "no_fork_square": 0.35
+    },
+    "reflex_reward": {
+      "mode": "active_suspension",
+      "lift_bonus": 0.55,
+      "mount_bonus": 0.35,
+      "top_bonus": 0.55,
+      "cross_bonus": 0.65,
+      "level_deadband_deg": 1.5,
+      "level_scale_deg": 3.5,
+      "upright_sigma_deg": 6.5,
+      "top_tilt_sigma_deg": 4.0,
+      "top_wy_sigma_rad_s": 0.7,
+      "neutral_x_sigma_m": 0.045,
+      "response_window_s": 0.1,
+      "response_decay_s": 0.25,
+      "max_cross_tilt_deg": 8.0
+    }
+  },
+  "step_down_overrides": {
+    "window_after_landing_s": 0.7,
+    "calm": {
+      "tilt_deg": 4.5,
+      "vz_m_s": 0.18,
+      "height_error_m": 0.035,
+      "speed_error_m_s": 0.25,
+      "nonwheel_force_n": 2
+    },
+    "success": {
+      "max_window_tilt_deg": 8.0,
+      "min_speed_ratio": 0.55
+    },
+    "support_recovery": {
+      "mode": "active_suspension",
+      "leg_reach_margin_m": 0.01,
+      "upper_leg_min_body_height_m": 0.233,
+      "reach_limit_descent_s": 0.3,
+      "dual_support_hold_s": 0.08,
+      "return_s": 0.48,
+      "height_error_scale_m": 0.025,
+      "leg_reach_error_scale_m": 0.025,
+      "vertical_speed_error_scale_m_s": 0.2,
+      "premature_drop_multiplier": 1.8,
+      "level_deadband_deg": 1.5,
+      "level_scale_deg": 2.5,
+      "first_touch_bonus": 0.35,
+      "dual_hold_bonus": 0.6,
+      "touch_tilt_sigma_deg": 4.0,
+      "touch_drop_sigma_m": 0.04,
+      "touch_vz_sigma_m_s": 0.45
+    }
+  },
+  "cornering_overrides": {
+    "basis": "Commanded lateral acceleration vx_cmd*yaw_cmd with small-correction deadzone, brief-tap onset hold (0.10 s = 5-frame actor history), fast smooth ramp to full V28 inward lean atan(a_lat/g), and reachable_stance height adjustment.",
+    "reference_mode": "command_deadzone",
+    "activation_m_s2": 0.45,
+    "release_m_s2": 0.35,
+    "full_bank_m_s2": 0.85,
+    "onset_hold_s": 0.10,
+    "reference_tau_s": 0.18,
+    "max_bank_deg": 14.5,
+    "fixed_height_bank": false,
+    "reach_margin_m": 0.005,
+    "reach_scale_m": 0.030,
+    "minimum_wheel_load_bw": 0.20,
+    "reward_weights": {
+      "cornering_leg_reach": -1.2,
+      "cornering_low_wheel_load": -1.8
+    }
+  },
+  "arc_commands_overrides": {
+    "probability": 0.70,
+    "correction_fraction": 0.24,
+    "correction_max_m_s2": 0.32,
+    "brief_tap_fraction": 0.35,
+    "brief_tap_duration_s": [
+      0.04,
+      0.08
+    ],
+    "entry_s": 0.65,
+    "exit_s": 3.9
+  },
+  "terrain_reward_weights_overrides": {
+    "bump_level": -0.4,
+    "bump_body_vz": -3.0,
+    "step_down_level": -2.0,
+    "step_down_body_height": -2.2,
+    "step_down_leg_reach": -2.2,
+    "step_down_vertical_speed": -1.0,
+    "motion_roll": -0.6,
+    "arc_height": -0.8
+  },
   "changes": [
     "Widen pre_jump_height_range_m from [0.25, 0.36] to the full ordinary height range [0.23, 0.42] m with progressive ramp u=1800->7500, 35% high-stance focus [0.35, 0.42] m, 15% RMCS preset focus {0.23, 0.305, 0.42} m, and closed-chain IK reset directly to pre_jump_height.",
     "Add external-command-only height-adaptive smooth crouch timing (crouch_seconds = 0.35 + max(0, h0 - 0.305) * 1.75 s -> 0.551 s at 0.42 m, holding h0 below 0.25 m) so cubic crouch peak acceleration stays <= 0.34 g across [0.23, 0.42] m and shifts push/flight/handover/tuck-compensation clocks consistently without adding privileged actor inputs.",
     "Enforce crouch-before-push via active_sequence.crouch_course: align air_course push window to [crouch_s - 0.08, crouch_s + 0.12] s instead of t=0, add grounded bilateral crouch progress milestone (+1.0) and wheel-unloading/pitch stability guard during crouch, and progressively gate release energy, deferred push, apex height credit, and curriculum success on crouch completion along strict_push_ramp [8000, 14000] so cold-start gradients remain intact.",
-    "Add height-stratified (low <0.28, mid 0.28-0.36, high >=0.36 m) JumpSequence TensorBoard diagnostics and a dedicated height_jump scenario evaluation suite."
+    "Add height-stratified (low <0.28, mid 0.28-0.36, high >=0.36 m) JumpSequence TensorBoard diagnostics and a dedicated height_jump scenario evaluation suite.",
+    "Add low_crouch_standup_reset on 50% of stand lane resets from u=0: symmetric tucked legs (length 0.162-0.21 m, inner knee ~40-53.5 deg, upright base height ~0.223-0.271 m), wheels under chassis (angle +/-0.12 rad), slight pitch (+/-5 deg), exact wheel-cylinder ground placement without drop, zero initial velocities, immediate PositionHold anchor at t=0 to suppress forward drift during self-righting/step-up RL handover, StandupReset TensorBoard metrics, and a dedicated low_standup evaluation suite.",
+    "Replace V34 forward-swing bump shaping with active_suspension unilateral bump shaping (bump_overrides.reflex_reward.mode='active_suspension'): reward crisp vertical leg retraction within 0.10 s (lift_bonus=0.55) and neutral-axis curb mounting without forward leg swing (neutral_x_sigma_m=0.045, mount_bonus=0.35), tighten symmetric pitch/roll/vz flat-chassis rewards (bump_level=-0.40 with 1.5/3.5 deg, bump_body_vz=-3.0, top_bonus=0.55 with 4 deg/0.7 rad/s symmetric arrest, cross_bonus=0.65 weighted by peak flatness, max_tilt_deg=6.5, min_speed_ratio=0.55, max_height_dev_m=0.04), retain 35% fore-aft no_fork/no_fork_square regularization inside the bump window via scaled_during_window, and add Bump/{left,right}_{fork_m_sum,lift_time_s_sum,lift_done_count} diagnostics.",
+    "Upgrade step_down to active_suspension Z-axis stabilization (step_down_overrides.support_recovery.mode='active_suspension'): preserve full 1.0x downward-probe reach gradient when a single wheel departs asymmetrically, respect the upper-step leg minimum height (upper + 0.233 m) while one wheel remains on high 22-24 cm steps, require sustained dual-wheel lower-ground contact (dual_support_hold_s=0.08 s) before beginning the smooth 0.48 s descent to commanded height and before gating calm/success, penalize premature pre-touchdown body drop 1.8x with tighter Z/reach/vz scales (0.025 m / 0.025 m / 0.20 m/s) and stronger weights (step_down_body_height=-2.2, step_down_leg_reach=-2.2, step_down_vertical_speed=-1.0, step_down_level=-2.0 with 1.5/2.5 deg), add flat-chassis first-touch (+0.35/wheel) and dual-hold (+0.60) milestones, tighten calm/success tilt gates (4.5/8.0 deg), and log Mixed/step_down/{pre_land_drop_max_m_mean,dual_hold_done_fraction}.",
+    "Restore V28-grade curve roll banking while suppressing small A/D steering wobble (cornering_overrides.reference_mode='command_deadzone'): replace V33's overly large measured-lateral deadzone/ramp (1.0/0.75/2.1 m/s^2, 11 deg cap, fixed-height clamp down to 2.85 deg at h=0.42 m) with command-driven lateral acceleration vx_cmd*yaw_cmd using a tight deadzone (activation=0.45, release=0.35 m/s^2), 5-frame-observable brief-tap onset hold (onset_hold_s=0.10 s), fast cubic ramp reaching full V28 atan(a_lat/g) banking by full_bank_m_s2=0.85 m/s^2 (up to 14.3 deg at 2.5 m/s^2, max_bank_deg=14.5), and reachable_stance height adjustment (fixed_height_bank=false, reach_margin_m=0.005 m) so high-stance curves bank fully without tipping; update arc_commands_overrides (probability=0.70, correction_fraction=0.24, correction_max_m_s2=0.32, brief_tap_fraction=0.35 with 0.04-0.08 s pulses) and balance motion_roll=-0.6, arc_height=-0.8, cornering_leg_reach=-1.2, cornering_low_wheel_load=-1.8."
   ]
 }

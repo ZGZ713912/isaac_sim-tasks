@@ -252,6 +252,37 @@ def validate(spec):
     if "pitch_wheel_gain_regularization" in spec:
         from .roll_gain_regularization import validate_pitch_wheel_gain_regularization
         validate_pitch_wheel_gain_regularization(spec["pitch_wheel_gain_regularization"], valid_tasks=tasks)
+    if (lcr := spec.get("low_crouch_standup_reset")) is not None:
+        if not isinstance(lcr, dict):
+            raise ValueError("Invalid low_crouch_standup_reset")
+        lcr_tasks = lcr.get("tasks")
+        if (not isinstance(lcr_tasks, (list, tuple)) or not lcr_tasks
+                or any(t not in tasks for t in lcr_tasks)):
+            raise ValueError("Invalid low_crouch_standup_reset.tasks")
+        frac = lcr.get("fraction", -1.)
+        if not isinstance(frac, (int, float)) or isinstance(frac, bool) or not 0. < float(frac) <= 1.:
+            raise ValueError("Invalid low_crouch_standup_reset.fraction")
+        def _pair(name, lo_lim, hi_lim):
+            rng = lcr.get(name)
+            if (not isinstance(rng, (list, tuple)) or len(rng) != 2
+                    or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                               and math.isfinite(v) for v in rng)
+                    or not lo_lim <= float(rng[0]) <= float(rng[1]) <= hi_lim):
+                raise ValueError(f"Invalid low_crouch_standup_reset.{name}")
+        _pair("leg_length_range_m", 0.1618, 0.3776)
+        _pair("leg_angle_range_rad", -1.5, 1.5)
+        _pair("pitch_range_deg", -30., 30.)
+        if (not isinstance(lcr.get("zero_initial_velocity", True), bool)
+                or not isinstance(lcr.get("immediate_position_hold", True), bool)):
+            raise ValueError("Invalid low_crouch_standup_reset boolean flags")
+        if "height_preset_fraction" in lcr or "height_presets_m" in lcr:
+            hpf = lcr.get("height_preset_fraction", 0.)
+            hp = lcr.get("height_presets_m", ())
+            if (not isinstance(hpf, (int, float)) or isinstance(hpf, bool) or not 0. <= float(hpf) <= 1.
+                    or not isinstance(hp, (list, tuple)) or (hpf > 0. and not hp)
+                    or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                               and math.isfinite(v) and 0.2 <= float(v) <= 0.45 for v in hp)):
+                raise ValueError("Invalid low_crouch_standup_reset height presets")
     return spec
 
 
@@ -351,6 +382,17 @@ class TaskSchedule:
         self.handover_duration = torch.full((count,), float(spec["jump"]["outcome_seconds"]), device=device)
         self.post_jump_commands = torch.zeros(count, 3, device=device)
         self.post_jump_height = torch.full((count,), spec["jump"]["standing_height_m"], device=device)
+        self.standup_active = None
+        self.standup_leg_length = None
+        self.standup_leg_angle = None
+        self.standup_pitch_rad = None
+        self.standup_immediate = None
+        if "low_crouch_standup_reset" in spec:
+            self.standup_active = torch.zeros(count, device=device, dtype=torch.bool)
+            self.standup_leg_length = torch.zeros(count, device=device)
+            self.standup_leg_angle = torch.zeros(count, device=device)
+            self.standup_pitch_rad = torch.zeros(count, device=device)
+            self.standup_immediate = torch.zeros(count, device=device, dtype=torch.bool)
         self.update = 0
         self.has_platform = "platform" in self.tasks
         self.step_up = "step_up" in spec.get("platform", {})
@@ -534,6 +576,27 @@ class TaskSchedule:
             self._reset_platform(ids[self.mask("platform")[ids]], update)
         if self.terrain is not None:
             self.terrain.reset(ids, update)
+        if self.standup_active is not None:
+            lcr = self.spec["low_crouch_standup_reset"]
+            self.standup_active[ids] = False
+            self.standup_immediate[ids] = False
+            if not self.spec.get("evaluation"):
+                lane_mask = torch.zeros(len(ids), device=self.device, dtype=torch.bool)
+                for tname in lcr["tasks"]:
+                    lane_mask |= self.mask(tname)[ids]
+                chosen = lane_mask & (self.random(len(ids)) < float(lcr["fraction"]))
+                selected = ids[chosen]
+                if len(selected):
+                    l_lo, l_hi = lcr["leg_length_range_m"]
+                    a_lo, a_hi = lcr["leg_angle_range_rad"]
+                    p_lo, p_hi = lcr["pitch_range_deg"]
+                    self.standup_active[selected] = True
+                    self.standup_leg_length[selected] = l_lo + (l_hi - l_lo) * self.random(len(selected))
+                    self.standup_leg_angle[selected] = a_lo + (a_hi - a_lo) * self.random(len(selected))
+                    self.standup_pitch_rad[selected] = (
+                        (p_lo + (p_hi - p_lo) * self.random(len(selected))) * (math.pi / 180.)
+                    )
+                    self.standup_immediate[selected] = bool(lcr.get("immediate_position_hold", True))
         evaluation = self.spec.get("evaluation")
         if evaluation:
             selected = ids[self.mask(evaluation["target"])[ids]]
@@ -541,6 +604,14 @@ class TaskSchedule:
             self.height[selected] = cell["height"]
             self.pre_jump_height[selected] = cell["height"]
             self.wave_active[selected] = False
+            if self.standup_active is not None and cell.get("standup_leg_length_m") is not None:
+                self.standup_active[selected] = True
+                self.standup_leg_length[selected] = float(cell["standup_leg_length_m"])
+                self.standup_leg_angle[selected] = float(cell.get("standup_leg_angle_rad", 0.0))
+                self.standup_pitch_rad[selected] = math.radians(float(cell.get("standup_pitch_deg", 0.0)))
+                self.standup_immediate[selected] = bool(
+                    self.spec["low_crouch_standup_reset"].get("immediate_position_hold", True)
+                )
             if self.terrain is not None:
                 if "yaw_deg" in cell and cell["task"] != "bump":
                     self.terrain.yaw[selected] = math.radians(cell["yaw_deg"])
@@ -767,17 +838,40 @@ class TaskSchedule:
                     yaw = torch.where(fast_pick, fast_yaw, yaw)
                 if "correction_fraction" in arc:
                     correction = self.random(n) < arc["correction_fraction"]
+                    if "brief_tap_fraction" in arc:
+                        tap = correction & (self.random(n) < arc["brief_tap_fraction"])
+                        trim = correction & ~tap
+                    else:
+                        tap = torch.zeros_like(correction)
+                        trim = correction
                     small = .35*(.25+.75*self.random(n))
                     small = torch.minimum(small, arc["correction_max_m_s2"]/cmd[:, 0].abs().clamp_min(.1))
-                    yaw = torch.where(correction, yaw.sign()*small, yaw)
+                    yaw = torch.where(trim, yaw.sign()*small, yaw)
                     self.arc_yaw[ids] = torch.where(pick, yaw, 0.)
                     self.arc_entry[ids] = age[ids]+arc["entry_s"]
                     length = .12+.38*self.random(n)
+                    if "brief_tap_fraction" in arc:
+                        t_lo, t_hi = arc["brief_tap_duration_s"]
+                        tap_len = t_lo+(t_hi-t_lo)*self.random(n)
+                        length = torch.where(tap, tap_len, length)
                     self.arc_exit[ids] = torch.where(correction, self.arc_entry[ids]+length, age[ids]+arc["exit_s"])
                 cmd[:, 2] = torch.where(pick, yaw, cmd[:, 2])
             self.commands[ids] = cmd
             hlow, hhigh = phase["height_range_m"]
             self.height[ids] = hlow+(hhigh-hlow)*self.random(n)
+            if (self.standup_active is not None and not self.spec.get("evaluation")
+                    and (lcr := self.spec.get("low_crouch_standup_reset")) is not None):
+                hpf = float(lcr.get("height_preset_fraction", 0.))
+                presets = lcr.get("height_presets_m", ())
+                if hpf > 0. and presets:
+                    st_mask = self.standup_active[ids] & (generation == 0)
+                    if st_mask.any():
+                        pick_preset = st_mask & (self.random(n) < hpf)
+                        vals = torch.tensor(
+                            [min(max(float(v), hlow), hhigh) for v in presets],
+                            device=self.device, dtype=self.height.dtype)
+                        pidx = (self.random(n) * len(vals)).long().clamp_max(len(vals) - 1)
+                        self.height[ids] = torch.where(pick_preset, vals[pidx], self.height[ids])
             jump_only = r == index("jump")
             airborne_only = r == index("airborne")
             self.height[ids[jump_only]] = self.pre_jump_height[ids[jump_only]]
