@@ -68,6 +68,13 @@ def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None, high_a
     elif suite == "height_jump":
         for height, speed, apex in itertools.product((.23, .25, .305, .36, .39, .42), (0., 1.0), (.55, .62, .705)):
             add("jump", "jump", command=[speed, 0., 0.], height=height, apex=apex)
+    elif suite == "low_standup":
+        for leg_l, (leg_ang, pitch_deg), height in itertools.product(
+                (.165, .173, .195),
+                ((0., 0.), (-.10, 5.), (.10, -5.)),
+                (.23, .305, .36)):
+            add("low_standup", "stand", command=[0., 0., 0.], height=height,
+                standup_leg_length_m=leg_l, standup_leg_angle_rad=leg_ang, standup_pitch_deg=pitch_deg)
     elif suite == "flat_jump":
         for speed, apex in itertools.product((0., -.5, .5), (.43, .48)):
             add("jump", "jump", command=[speed, 0., 0.], height=.305, apex=apex)
@@ -125,6 +132,14 @@ def scenario_override(spec, cell, target_envs):
         end_s=6.5 if cell["kind"] == "slope_spin" else duration)
     if cell["kind"] in ("dash", "turn", "height_wave", "spin_hold"):
         evaluation["start_s"] = 1.5
+    if cell["kind"] == "low_standup":
+        evaluation["start_s"] = 0.0
+        if "low_crouch_standup_reset" not in spec:
+            patch["low_crouch_standup_reset"] = dict(
+                tasks=["stand"], fraction=1.0, leg_length_range_m=[0.162, 0.21],
+                leg_angle_range_rad=[-0.12, 0.12], pitch_range_deg=[-5.0, 5.0],
+                zero_initial_velocity=True, immediate_position_hold=True,
+            )
     if cell["kind"] == "arc":
         evaluation.update(duration_s=10., start_s=cell["entry_s"]+.6, end_s=cell["exit_s"],
             cell=dict(cell, tolerances=spec["cornering"]["evaluation"]))
@@ -196,7 +211,7 @@ class ScenarioRecorder:
         self.tail_valid = torch.zeros_like(self.valid)
         self.values = {key:torch.zeros(n,device=d) for key in ("samples","roll_square","pitch_square","max_roll_deg","max_pitch_deg",
             "over3","over6","radius_max_m","speed_error_sum","rpm_sum","tail_samples","tail_distance_m","base_contact",
-            "strip_success","strip_failure","height_dev_max_m","slip_sum","post_landing_slide_m",
+            "strip_success","strip_failure","height_dev_max_m","tail_height_dev_max_m","tail_max_tilt_deg","slip_sum","post_landing_slide_m",
             "speed_signed_error_sum","speed_actual_sum","speed_command_sum","wrong_direction_samples")}
         self.landing_xy = torch.zeros_like(self.anchor)
         self.slide_seen = torch.zeros_like(self.valid)
@@ -256,6 +271,8 @@ class ScenarioRecorder:
         wheel_xy,_ = e._wheel_geometry()
         reference = height-s.support_height(wheel_xy).mean(-1)
         v["height_dev_max_m"] = torch.maximum(v["height_dev_max_m"],(reference-e.height_cmd).abs()*active)
+        v["tail_height_dev_max_m"] = torch.maximum(v["tail_height_dev_max_m"],(reference-e.height_cmd).abs()*tail)
+        v["tail_max_tilt_deg"] = torch.maximum(v["tail_max_tilt_deg"],tilt*tail)
         if o is not None:
             if o.bump is not None:
                 v["strip_success"] += o.bump.success_count
@@ -375,7 +392,10 @@ class ScenarioRecorder:
             wrong_direction_fraction=mean_sum("wrong_direction_samples"),
             rpm_abs_mean=mean_sum("rpm_sum"),rpm_tail_min=minimum("tail_rpm_min"),
             drift_tail_m_s=max((r["tail_distance_m"]/max(r["tail_samples"]*self.env.step_dt,self.env.step_dt) for r in rows),default=None),
-            height_dev_max_m=maximum("height_dev_max_m"),speed_ratio_min=minimum("speed_ratio_min"),
+            height_dev_max_m=maximum("height_dev_max_m"),
+            tail_height_dev_max_m=maximum("tail_height_dev_max_m"),
+            tail_max_tilt_deg=maximum("tail_max_tilt_deg"),
+            speed_ratio_min=minimum("speed_ratio_min"),
             base_contact_episodes=sum(bool(r["base_contact"]) for r in rows),terminated_episodes=sum(r["terminated"] for r in rows),
             wheel_slip_mean_m_s=mean_sum("slip_sum"))
         for key in ("window_tilt_max_deg","window_speed_ratio_min","landing_force_peak_bw","slope_jump_tilt_max_deg","landing_offset_m","post_landing_slide_m"):
@@ -519,6 +539,9 @@ class ScenarioRecorder:
                 and r["rpm_sum"]/r["samples"] >= .9*target and r["tail_rpm_min"] >= (80 if target == 100 else .9*target)
                 and r["tail_distance_m"]/max(r["tail_samples"]*.02,.02) <= .02)
         if kind in ("slope_stand","stand"): return r["radius_max_m"] <= .05 and tilt <= 2.5
+        if kind == "low_standup":
+            return (r["radius_max_m"] <= .08 and r["tail_height_dev_max_m"] <= .03
+                    and r["tail_max_tilt_deg"] <= 3.0 and tilt <= 12.0)
         if kind in ("slope_drive","forward","reverse"): return r["speed_error_sum"]/r["samples"] <= .1 and tilt <= 3
         if kind in ("slope_jump","jump","airborne","platform"):
             return r["jump_success"] if kind != "slope_jump" else (r["jump_success"] and r["slope_jump_tilt_max_deg"] <= 8

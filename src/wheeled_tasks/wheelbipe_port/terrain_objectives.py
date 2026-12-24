@@ -75,11 +75,12 @@ class PositionHold:
         for name in ("anchor", "jump_anchor", "clock", "radius", "radius_max", "valid", "prev_zero", "jump_captured"):
             getattr(self, name)[ids] = 0
 
-    def update(self, xy, command, dt, *, blocked=None, request=None, jump_return=None):
+    def update(self, xy, command, dt, *, blocked=None, request=None, jump_return=None, immediate=None):
         empty = torch.zeros_like(self.valid)
         blocked = empty if blocked is None else blocked
         request = empty if request is None else request
         jump_return = empty if jump_return is None else jump_return
+        immediate = empty if immediate is None else immediate
         capture = request & ~self.jump_captured
         self.jump_anchor.copy_(torch.where(capture[:, None], xy, self.jump_anchor))
         self.jump_captured |= request
@@ -87,7 +88,7 @@ class PositionHold:
         new = zero & ~self.prev_zero
         self.valid &= zero & ~new
         self.clock = torch.where(zero, torch.where(new, 0., self.clock)+dt, 0.)
-        ready = zero & ~self.valid & (self.clock >= self.spec["settle_s"]-1e-7)
+        ready = zero & ~self.valid & ((self.clock >= self.spec["settle_s"]-1e-7) | immediate)
         # A settled in-place jump is measured against its request location,
         # rather than silently accepting the new landing location as zero drift.
         ready |= zero & jump_return & self.jump_captured & ~self.valid
@@ -117,6 +118,9 @@ class StepDownObserver:
         for name in ("seen_top", "edge_left", "landed", "stumble", "success", "timeout", "window", "interval_window", *self.EVENTS):
             setattr(self, name, torch.zeros_like(z, dtype=torch.bool))
         self.support_cfg = self.cfg.get("support_recovery")
+        self.active_suspension = bool(
+            self.support_cfg is not None and self.support_cfg.get("mode") == "active_suspension"
+        )
         if self.support_cfg is not None:
             if max_leg_reach is None:
                 raise ValueError("Step-down support requires the CAD leg reach limits")
@@ -135,6 +139,12 @@ class StepDownObserver:
             self.support_acquired = torch.zeros_like(self.wheel_departed)
             self.support_delay_integral = torch.zeros_like(z)
             self.support_cost = z.new_zeros((len(z), len(STEP_DOWN_SUPPORT_TERMS)))
+            if self.active_suspension:
+                for name in ("both_depart_time", "both_depart_height", "dual_hold_time",
+                             "descent_start_time", "pre_land_drop_max", "max_tilt_pre_desc", "milestone_bonus"):
+                    setattr(self, name, torch.zeros_like(z))
+                for name in ("both_departed", "dual_hold_done"):
+                    setattr(self, name, torch.zeros_like(z, dtype=torch.bool))
 
     def reset(self, ids):
         for name, value in vars(self).items():
@@ -146,6 +156,8 @@ class StepDownObserver:
             getattr(self, name).zero_()
         if self.support_cfg is not None:
             self.support_cost.zero_()
+            if self.active_suspension:
+                self.milestone_bonus.zero_()
 
     def observe(self, age, xy, bottom, support, force_z, height, vz, roll, pitch, speed, cmd, nonwheel,
                 *, leg_reach=None):
@@ -157,6 +169,7 @@ class StepDownObserver:
         self.seen_top |= on_top
         past_edge = xy[..., 0] > c["box_length_m"]
         low_contact = (support == 0.) & touching
+        acquired = None
         if self.support_cfg is None:
             left = self.seen_top & past_edge.any(-1)
         else:
@@ -187,7 +200,30 @@ class StepDownObserver:
         landed = self.edge_left & ~self.landed & low_contact.all(-1)
         self.land_time = torch.where(landed, age, self.land_time)
         self.landed |= landed
-        self.window = lane & self.edge_left & (~self.landed | (age <= self.land_time+c["window_after_landing_s"]))
+        dual_hold_now = None
+        if self.active_suspension:
+            sc = self.support_cfg
+            hold_height = self.top_height.minimum(self.height_limit)
+            upper_floor = self.s.terrain.terrain_height + sc["upper_leg_min_body_height_m"]
+            single_end = torch.maximum(hold_height, upper_floor).minimum(self.top_height)
+            p0 = ((age - self.edge_time) / sc["reach_limit_descent_s"]).clamp(0., 1.)
+            h0 = self.top_height + (single_end - self.top_height) * p0.square() * (3. - 2. * p0)
+            both_now = self.wheel_departed.all(-1)
+            first_both = both_now & ~self.both_departed
+            self.both_depart_height = torch.where(first_both, h0, self.both_depart_height)
+            self.both_depart_time = torch.where(first_both, age, self.both_depart_time)
+            self.both_departed |= both_now
+            holding = lane & self.landed & ~self.dual_hold_done
+            self.dual_hold_time = torch.where(
+                holding, torch.where(low_contact.all(-1), self.dual_hold_time + self.dt, 0.), self.dual_hold_time)
+            dual_hold_now = holding & (self.dual_hold_time >= sc["dual_support_hold_s"] - 1e-7)
+            self.descent_start_time = torch.where(dual_hold_now, age, self.descent_start_time)
+            self.dual_hold_done |= dual_hold_now
+        if self.active_suspension:
+            self.window = (lane & self.edge_left
+                & (~self.dual_hold_done | (age <= self.descent_start_time + c["window_after_landing_s"] - self.support_cfg["dual_support_hold_s"])))
+        else:
+            self.window = lane & self.edge_left & (~self.landed | (age <= self.land_time+c["window_after_landing_s"]))
         self.interval_window |= self.window
         tilt = torch.maximum(roll.abs(), pitch.abs())
         ratio = speed/cmd.clamp_min(1e-6)
@@ -203,8 +239,9 @@ class StepDownObserver:
             & ((height-self.s.height).abs() < c["calm"]["height_error_m"])
             & ((speed-cmd).abs() < c["calm"]["speed_error_m_s"])
             & (nonwheel <= c["calm"]["nonwheel_force_n"]) & touching.all(-1))
-        self.stable_time = torch.where(lane & self.landed & calm, self.stable_time+self.dt, 0.)
-        success = (lane & self.landed & (self.stable_time >= c["hold_seconds"]-1e-7)
+        calm_gate = self.dual_hold_done if self.active_suspension else self.landed
+        self.stable_time = torch.where(lane & calm_gate & calm, self.stable_time+self.dt, 0.)
+        success = (lane & calm_gate & (self.stable_time >= c["hold_seconds"]-1e-7)
             & (self.max_tilt_w <= c["success"]["max_window_tilt_deg"])
             & (self.min_ratio_w >= c["success"]["min_speed_ratio"]) & ~self.stumble & ~self.timeout)
         invalid = (self.stumble | (self.max_tilt_w > c["success"]["max_window_tilt_deg"])
@@ -219,11 +256,60 @@ class StepDownObserver:
         if self.support_cfg is not None:
             if leg_reach is None:
                 raise ValueError("Step-down support requires measured chassis-frame wheel reach")
-            self._observe_support(age, height, vz, bottom, leg_reach, past_edge)
+            self._observe_support(age, height, vz, bottom, leg_reach, past_edge,
+                                  tilt=tilt, acquired=acquired, dual_hold_now=dual_hold_now, lane=lane)
 
-    def _observe_support(self, age, height, vz, bottom, leg_reach, past_edge):
+    def _observe_support(self, age, height, vz, bottom, leg_reach, past_edge,
+                         *, tilt=None, acquired=None, dual_hold_now=None, lane=None):
         c = self.support_cfg
         hold_height = self.top_height.minimum(self.height_limit)
+        if self.active_suspension:
+            upper_floor = self.s.terrain.terrain_height + c["upper_leg_min_body_height_m"]
+            single_end = torch.maximum(hold_height, upper_floor).minimum(self.top_height)
+            start = torch.where(self.dual_hold_done, hold_height,
+                torch.where(self.both_departed, self.both_depart_height, self.top_height))
+            end = torch.where(self.dual_hold_done, self.s.height,
+                torch.where(self.both_departed, hold_height, single_end))
+            elapsed = torch.where(self.dual_hold_done, age - self.descent_start_time,
+                torch.where(self.both_departed, age - self.both_depart_time, age - self.edge_time))
+            duration = torch.where(self.dual_hold_done, c["return_s"], c["reach_limit_descent_s"])
+            progress = (elapsed / duration).clamp(0., 1.)
+            delta = end - start
+            target = start + delta * progress.square() * (3. - 2. * progress)
+            target_vz = delta * 6. * progress * (1. - progress) / duration
+
+            reach_needed = target[:, None] - self.wheel_radius
+            reach_target = reach_needed.clamp_min(0.).minimum(self.reach_limit)
+            unavoidable_gap = (reach_needed - self.reach_limit).clamp_min(0.)
+            floor_gap = (bottom - unavoidable_gap - self.s.spec["jump"]["landing_clearance_m"]).clamp_min(0.)
+            leg_error = (leg_reach - reach_target).abs().maximum(floor_gap)
+            track_leg = self.wheel_departed & past_edge
+            departed_count = track_leg.float().sum(-1)
+
+            h_err = height - target
+            premature = (~self.dual_hold_done) & (h_err < 0.)
+            h_err_eff = torch.where(premature, h_err * c["premature_drop_multiplier"], h_err)
+            height_cost = (1. + (h_err_eff / c["height_error_scale_m"]).square()).sqrt() - 1.
+            leg_cost = (1. + (leg_error / c["leg_reach_error_scale_m"]).square()).sqrt() - 1.
+            leg_cost_mean = torch.where(departed_count > 0.,
+                (leg_cost * track_leg).sum(-1) / departed_count.clamp_min(1.), 0.)
+            velocity_cost = (1. + ((vz - target_vz) / c["vertical_speed_error_scale_m_s"]).square()).sqrt() - 1.
+            costs = torch.stack((height_cost, leg_cost_mean, velocity_cost), dim=-1)
+            self.support_cost += costs * (self.window & ~self.timeout)[:, None] * self.dt
+
+            pre_desc = self.window & ~self.dual_hold_done & ~self.timeout
+            drop = (-h_err).clamp_min(0.)
+            self.pre_land_drop_max = torch.where(pre_desc, torch.maximum(self.pre_land_drop_max, drop), self.pre_land_drop_max)
+            self.max_tilt_pre_desc = torch.where(pre_desc, torch.maximum(self.max_tilt_pre_desc, tilt), self.max_tilt_pre_desc)
+            touch_w = (torch.exp(-(tilt / c["touch_tilt_sigma_deg"]).square())
+                       * torch.exp(-(drop / c["touch_drop_sigma_m"]).square())
+                       * torch.exp(-(vz.abs() / c["touch_vz_sigma_m_s"]).square()))
+            self.milestone_bonus += c["first_touch_bonus"] * acquired.float().sum(-1) * touch_w * (lane & ~self.stumble & ~self.timeout)
+            hold_w = (torch.exp(-(self.max_tilt_pre_desc / c["touch_tilt_sigma_deg"]).square())
+                      * torch.exp(-(self.pre_land_drop_max / c["touch_drop_sigma_m"]).square()))
+            self.milestone_bonus += c["dual_hold_bonus"] * dual_hold_now.float() * hold_w * (~self.stumble & ~self.timeout)
+            return
+
         start = torch.where(self.landed, hold_height, self.top_height)
         end = torch.where(self.landed, self.s.height, hold_height)
         elapsed = torch.where(self.landed, age-self.land_time-c["dual_support_hold_s"], age-self.edge_time)
@@ -253,10 +339,15 @@ class StepDownObserver:
         win, c = self.interval_window, self.cfg
         approach = self.s.mask("step_down") & self.s.terrain.active & ~self.edge_left
         b = c["event_bonuses"]
-        terms = dict(step_down_level=win*(deadband_square(roll, 3., 3., 25.)+deadband_square(pitch, 3., 3., 25.)),
+        lvl_db = self.support_cfg["level_deadband_deg"] if self.active_suspension else 3.
+        lvl_sc = self.support_cfg["level_scale_deg"] if self.active_suspension else 3.
+        events = b["success"]*self.success_event+b["stumble"]*self.stumble_event+b["timeout"]*self.timeout_event
+        if self.active_suspension:
+            events = events + self.milestone_bonus
+        terms = dict(step_down_level=win*(deadband_square(roll, lvl_db, lvl_sc, 25.)+deadband_square(pitch, lvl_db, lvl_sc, 25.)),
             step_down_speed=win*torch.exp(-((speed-cmd)/.3).square()),
             step_down_impact=-self.s.spec["jump"]["dense_scale"]*((self.force_peak_interval/self.weight-2.5)/2).clamp(0., 5.),
-            step_down_events=(b["success"]*self.success_event+b["stumble"]*self.stumble_event+b["timeout"]*self.timeout_event)/policy_dt,
+            step_down_events=events/policy_dt,
             step_down_hop=approach*(com_vz-c["hop_vz_threshold_m_s"]).clamp_min(0.).square())
         if self.support_cfg is not None:
             terms.update(zip(STEP_DOWN_SUPPORT_TERMS, (self.support_cost/policy_dt).unbind(1)))
@@ -271,6 +362,7 @@ class BumpObserver:
             setattr(self, name, torch.zeros(shape, device=schedule.device))
         self.unilateral = "side_offset_m" in self.cfg
         self.reflex = self.cfg.get("reflex_reward") if self.unilateral else None
+        self.suspension = bool(self.reflex is not None and self.reflex.get("mode") == "active_suspension")
         if self.unilateral:
             for name in ("entry_reach", "prev_reach", "work", "peak_tuck", "quality", "approach"):
                 setattr(self, name, torch.zeros(shape, device=schedule.device))
@@ -282,6 +374,11 @@ class BumpObserver:
                     setattr(self, name, torch.zeros(shape, device=schedule.device))
                 for name in ("impacted", "impacted_now"):
                     setattr(self, name, torch.zeros(shape, device=schedule.device, dtype=torch.bool))
+                if self.suspension:
+                    for name in ("climb_start_at", "peak_fork_x", "lift_time"):
+                        setattr(self, name, torch.zeros(shape, device=schedule.device))
+                    for name in ("climb_started", "lift_done"):
+                        setattr(self, name, torch.zeros(shape, device=schedule.device, dtype=torch.bool))
                 self.best_x = schedule.terrain.start_x.clone()
                 self.progress_credit = torch.zeros_like(schedule.height)
                 self.ever_entered = torch.zeros_like(schedule.role, dtype=torch.bool)
@@ -380,35 +477,75 @@ class BumpObserver:
                 tuck = torch.minimum(self.entry_reach-reach, other-reach).clamp_min(0.)
                 self.peak_tuck = torch.maximum(self.peak_tuck, tuck*active)
                 work_factor = .25+.75*(self.work/rc["work_norm_j"]).clamp_max(1.)
-                upright_w = torch.exp(-(tilt/12.).square())*(tilt < 20.)
                 fwd_w = (ratio > 0.).float()*(.3+.7*(ratio/.5).clamp(0., 1.))
-                # Stage 1: active unilateral retract & wheel lift after curb contact.
                 tuck_prog = (tuck/(.9*h)).clamp(0., 1.)
                 clear_prog = (wheel_bot_side/(.85*h)).clamp(0., 1.)
-                lift_score = climb_zone*(.55*tuck_prog+.45*clear_prog)*work_factor*upright_w*fwd_w
-                self.tuck_credit += rc["lift_bonus"]*(lift_score-self.best_lift).clamp_min(0.).sum(-1)
-                self.best_lift = torch.maximum(self.best_lift, lift_score)
-                # Stage 2a: swing the lifted wheel rapidly forward to catch nose-down pitch onto the lip.
-                pitch_down = (-pitch).clamp_min(0.)[:, None]
-                wy_down = wy.clamp_min(0.)[:, None]
-                x_target = (.02+.005*pitch_down+.015*wy_down).clamp(.02, .09)
-                swing_prog = ((wheel_bx_side+.06)/(x_target+.06)).clamp(0., 1.)
-                mount_clear = ((wheel_bot_side/(.85*h)).clamp(0., 1.)
-                               *(wheel_x_side >= start-.015)*(wheel_x_side <= start+.12))
-                mount_score = active*mount_clear*(.35+.65*swing_prog)*upright_w*(loaded | (force_z_side > 5.))
-                self.tuck_credit += rc["mount_bonus"]*(mount_score-self.best_mount).clamp_min(0.).sum(-1)
-                self.best_mount = torch.maximum(self.best_mount, mount_score)
-                # Stage 2b: load top of curb while arresting pitch/roll and keeping speed.
-                on_top = active & over & (wheel_bot_side >= .65*h) & (force_z_side > 5.) & loaded
-                self.contacted |= on_top
-                pitch_arrest = (torch.exp(-(pitch[:, None]/6.).square())
-                                *torch.exp(-(roll[:, None]/6.).square())
-                                *torch.exp(-(wy_down/1.).square()))
-                speed_keep = (ratio/.55).clamp(0., 1.)
-                tuck_hold = torch.exp(-((tuck/h-.9)/.55).square())
-                top_score = on_top*pitch_arrest*speed_keep*(.5+.5*tuck_hold)
-                self.tuck_credit += rc["top_bonus"]*(top_score-self.best_top).clamp_min(0.).sum(-1)
-                self.best_top = torch.maximum(self.best_top, top_score)
+                if self.suspension:
+                    other_bx_side = wbx.gather(1, 1-side)
+                    fork_x_side = (wheel_bx_side-other_bx_side).abs()
+                    self.peak_fork_x = torch.maximum(self.peak_fork_x, fork_x_side*active)
+                    climb_trigger = climb_zone & (self.impacted | over | (wheel_x_side >= start-.065))
+                    first_climb = climb_trigger & ~self.climb_started
+                    self.climb_start_at = torch.where(first_climb, age[:, None], self.climb_start_at)
+                    self.climb_started |= climb_trigger
+                    climb_dt = torch.where(self.climb_started, (age[:, None]-self.climb_start_at).clamp_min(0.), 0.)
+                    fast_w = .55+.45*torch.exp(-((climb_dt-rc["response_window_s"]).clamp_min(0.)/rc["response_decay_s"]).square())
+                    upright_w = torch.exp(-(tilt/rc["upright_sigma_deg"]).square())*(tilt < 20.)
+                    x_sig = rc["neutral_x_sigma_m"]
+                    align_w = torch.exp(-.5*((wheel_bx_side/x_sig).square()+(fork_x_side/x_sig).square()))
+                    lifted_now = self.climb_started & ~self.lift_done & (wheel_bot_side >= .85*h)
+                    self.lift_time = torch.where(lifted_now, climb_dt, self.lift_time)
+                    self.lift_done |= lifted_now
+                    # Stage 1: crisp vertical active-suspension retract after curb contact.
+                    lift_score = climb_zone*(.55*tuck_prog+.45*clear_prog)*work_factor*upright_w*fwd_w*fast_w
+                    self.tuck_credit += rc["lift_bonus"]*(lift_score-self.best_lift).clamp_min(0.).sum(-1)
+                    self.best_lift = torch.maximum(self.best_lift, lift_score)
+                    # Stage 2a: climb onto curb lip while staying near the neutral suspension axis (no forward swing).
+                    mount_clear = ((wheel_bot_side/(.85*h)).clamp(0., 1.)
+                                   *(wheel_x_side >= start-.015)*(wheel_x_side <= start+.12))
+                    mount_score = active*mount_clear*(.25+.75*align_w)*upright_w*fwd_w*(loaded | (force_z_side > 5.))
+                    self.tuck_credit += rc["mount_bonus"]*(mount_score-self.best_mount).clamp_min(0.).sum(-1)
+                    self.best_mount = torch.maximum(self.best_mount, mount_score)
+                    # Stage 2b: flat-chassis load support on top of the curb with symmetric pitch-rate damping.
+                    on_top = active & over & (wheel_bot_side >= .65*h) & (force_z_side > 5.) & loaded
+                    self.contacted |= on_top
+                    top_sig = rc["top_tilt_sigma_deg"]
+                    wy_sig = rc["top_wy_sigma_rad_s"]
+                    pitch_arrest = (torch.exp(-(pitch[:, None]/top_sig).square())
+                                    *torch.exp(-(roll[:, None]/top_sig).square())
+                                    *torch.exp(-(wy.abs()[:, None]/wy_sig).square()))
+                    speed_keep = (ratio/.65).clamp(0., 1.)
+                    tuck_hold = torch.exp(-((tuck/h-.9)/.55).square())
+                    top_score = on_top*pitch_arrest*speed_keep*(.4+.4*tuck_hold+.2*align_w)
+                    self.tuck_credit += rc["top_bonus"]*(top_score-self.best_top).clamp_min(0.).sum(-1)
+                    self.best_top = torch.maximum(self.best_top, top_score)
+                else:
+                    upright_w = torch.exp(-(tilt/12.).square())*(tilt < 20.)
+                    # Stage 1: active unilateral retract & wheel lift after curb contact.
+                    lift_score = climb_zone*(.55*tuck_prog+.45*clear_prog)*work_factor*upright_w*fwd_w
+                    self.tuck_credit += rc["lift_bonus"]*(lift_score-self.best_lift).clamp_min(0.).sum(-1)
+                    self.best_lift = torch.maximum(self.best_lift, lift_score)
+                    # Stage 2a: swing the lifted wheel rapidly forward to catch nose-down pitch onto the lip.
+                    pitch_down = (-pitch).clamp_min(0.)[:, None]
+                    wy_down = wy.clamp_min(0.)[:, None]
+                    x_target = (.02+.005*pitch_down+.015*wy_down).clamp(.02, .09)
+                    swing_prog = ((wheel_bx_side+.06)/(x_target+.06)).clamp(0., 1.)
+                    mount_clear = ((wheel_bot_side/(.85*h)).clamp(0., 1.)
+                                   *(wheel_x_side >= start-.015)*(wheel_x_side <= start+.12))
+                    mount_score = active*mount_clear*(.35+.65*swing_prog)*upright_w*(loaded | (force_z_side > 5.))
+                    self.tuck_credit += rc["mount_bonus"]*(mount_score-self.best_mount).clamp_min(0.).sum(-1)
+                    self.best_mount = torch.maximum(self.best_mount, mount_score)
+                    # Stage 2b: load top of curb while arresting pitch/roll and keeping speed.
+                    on_top = active & over & (wheel_bot_side >= .65*h) & (force_z_side > 5.) & loaded
+                    self.contacted |= on_top
+                    pitch_arrest = (torch.exp(-(pitch[:, None]/6.).square())
+                                    *torch.exp(-(roll[:, None]/6.).square())
+                                    *torch.exp(-(wy_down/1.).square()))
+                    speed_keep = (ratio/.55).clamp(0., 1.)
+                    tuck_hold = torch.exp(-((tuck/h-.9)/.55).square())
+                    top_score = on_top*pitch_arrest*speed_keep*(.5+.5*tuck_hold)
+                    self.tuck_credit += rc["top_bonus"]*(top_score-self.best_top).clamp_min(0.).sum(-1)
+                    self.best_top = torch.maximum(self.best_top, top_score)
                 self.approach = self.best_lift
                 self.quality = self.best_top
                 # Stage 3: cross & restore bilateral leg alignment.
@@ -419,8 +556,14 @@ class BumpObserver:
                            & (self.best_lift > .2) & (self.best_top > .25) & (self.peak_tuck < 1.7*h))
                 self.done_now |= settle
                 self.passed_now |= passed
-                credit = (self.best_top*settle*crossed*self.contacted*~stalled*(self.max_tilt < 12.)
-                          *(self.peak_tuck < 1.7*h)*restored*~self.nonwheel_seen*work_ok)
+                if self.suspension:
+                    flat_peak_w = torch.exp(-((self.max_tilt-2.).clamp_min(0.)/5.).square())
+                    credit = (self.best_top*flat_peak_w*settle*crossed*self.contacted*~stalled
+                              *(self.max_tilt < rc["max_cross_tilt_deg"])
+                              *(self.peak_tuck < 1.7*h)*restored*~self.nonwheel_seen*work_ok)
+                else:
+                    credit = (self.best_top*settle*crossed*self.contacted*~stalled*(self.max_tilt < 12.)
+                              *(self.peak_tuck < 1.7*h)*restored*~self.nonwheel_seen*work_ok)
                 self.tuck_credit += (rc["cross_bonus"]*credit).sum(-1)
                 # Anti-stall monotone forward progress & pre-strip stall penalty.
                 bump_lane = self.s.mask("bump") & t.active
@@ -526,11 +669,67 @@ class BallsObserver:
             balls_events=self.success_event*self.cfg["success"]["bonus"]/policy_dt)
 
 
+class LowCrouchStandupObserver:
+    """Episode-level diagnostics for low-crouch in-place stand-up resets."""
+    def __init__(self, schedule):
+        self.s = schedule
+        z = schedule.height
+        self.anchor = torch.zeros(len(z), 2, device=z.device)
+        self.anchor_valid = torch.zeros(len(z), dtype=torch.bool, device=z.device)
+        self.max_drift = torch.zeros_like(z)
+        self.max_pitch = torch.zeros_like(z)
+        self.settled_height_err = torch.full_like(z, float("inf"))
+        self.totals = {
+            key: torch.zeros((), device=z.device, dtype=torch.float64)
+            for key in ("completed", "success", "terminated", "drift_max_sum", "pitch_max_sum")
+        }
+
+    def reset(self, ids):
+        self.anchor[ids] = 0.
+        self.anchor_valid[ids] = False
+        self.max_drift[ids] = 0.
+        self.max_pitch[ids] = 0.
+        self.settled_height_err[ids] = float("inf")
+
+    def observe(self, age, root_xy, height_err, pitch_deg):
+        active = self.s.standup_active
+        first = active & ~self.anchor_valid
+        self.anchor.copy_(torch.where(first[:, None], root_xy, self.anchor))
+        self.anchor_valid |= active
+        drift = (root_xy - self.anchor).norm(dim=-1)
+        self.max_drift = torch.maximum(self.max_drift, torch.where(active, drift, 0.))
+        self.max_pitch = torch.maximum(self.max_pitch, torch.where(active, pitch_deg.abs(), 0.))
+        late = active & (age >= 1.0)
+        self.settled_height_err = torch.where(late, height_err.abs(), self.settled_height_err)
+
+    def finish(self, timeout, terminated):
+        done = (timeout | terminated) & self.s.standup_active
+        passed = (done & ~terminated & (self.max_drift <= 0.08)
+                  & (self.settled_height_err <= 0.03))
+        self.totals["completed"] += done.sum()
+        self.totals["success"] += passed.sum()
+        self.totals["terminated"] += (done & terminated).sum()
+        self.totals["drift_max_sum"] += (self.max_drift * done).sum()
+        self.totals["pitch_max_sum"] += (self.max_pitch * done).sum()
+
+    def metrics(self):
+        t = self.totals
+        denom = t["completed"].clamp_min(1.)
+        return {
+            "StandupReset/completed_episodes_total": t["completed"],
+            "StandupReset/success_fraction": t["success"] / denom,
+            "StandupReset/terminated_episodes_total": t["terminated"],
+            "StandupReset/drift_max_mean_m": t["drift_max_sum"] / denom,
+            "StandupReset/pitch_max_mean_deg": t["pitch_max_sum"] / denom,
+        }
+
+
 class TerrainObjectives:
     """Physical measurements, never passed back to the command scheduler."""
     def __init__(self, schedule, dt, mass, *, max_leg_reach=None):
         self.s, self.dt = schedule, dt
         self.hold = PositionHold(schedule)
+        self.standup = LowCrouchStandupObserver(schedule) if schedule.standup_active is not None else None
         self.step_down = StepDownObserver(schedule, dt, mass, max_leg_reach=max_leg_reach)
         self.bump = BumpObserver(schedule, dt) if "bump" in schedule.tasks else None
         self.balls = BallsObserver(schedule) if "balls" in schedule.tasks else None
@@ -552,7 +751,7 @@ class TerrainObjectives:
             for task in outcomes}
 
     def reset(self, ids):
-        for observer in (self.hold,self.step_down,self.bump):
+        for observer in (self.hold,self.standup,self.step_down,self.bump):
             if observer is not None:
                 observer.reset(ids)
         if self.balls is not None:
@@ -575,7 +774,8 @@ class TerrainObjectives:
         hold_s = self.s.spec.get("slope", {}).get("jump", {}).get("hold_after_landing_s", 0.)
         blocked = request & (~self.slope_landed | (age < self.slope_land_time+hold_s))
         jump_return = request & ~blocked & (self.s.terrain.speed.abs() < 1e-6)
-        self.hold.update(xy,command,policy_dt,blocked=blocked,request=request,jump_return=jump_return)
+        self.hold.update(xy,command,policy_dt,blocked=blocked,request=request,jump_return=jump_return,
+                         immediate=self.s.standup_immediate)
         self.slope_requested = request
 
     def observe(self, age, root_xy, wheel_xy, bottom, support, force_z, height, velocity_z,
@@ -595,6 +795,8 @@ class TerrainObjectives:
         first_air_land = s.mask("airborne") & ~self.air_landed & contact
         self.air_land_time = torch.where(first_air_land,age,self.air_land_time)
         self.air_landed |= first_air_land
+        if self.standup is not None:
+            self.standup.observe(age, root_xy, height - s.height, self.pitch)
         if "slope" not in s.tasks:
             if self.bump is not None:
                 self.bump.observe(age, wheel_xy, self.roll, self.pitch, speed, cmd, height-s.height,
@@ -641,6 +843,8 @@ class TerrainObjectives:
 
     def finish(self, timeout, terminated, jump_observer):
         from .terrain_curriculum import JUMP
+        if self.standup is not None:
+            self.standup.finish(timeout, terminated)
         if self.balls is not None:
             self.balls.finish(timeout,terminated)
         self.step_down.success_event &= ~terminated
@@ -694,6 +898,8 @@ class TerrainObjectives:
 
     def metrics(self):
         result = {}
+        if self.standup is not None:
+            result.update(self.standup.metrics())
         for task,row in self.totals.items():
             prefix = "Mixed/"+task+"/"
             result[prefix+"completed_episodes_total"] = row["completed"]

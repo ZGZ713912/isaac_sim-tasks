@@ -24,11 +24,28 @@ def validate_cornering(spec):
     if (not math.isfinite(cap) or not c["release_m_s2"] < c["activation_m_s2"] < cap
             or not 0. < c["minimum_wheel_load_bw"] < .5):
         raise ValueError("Invalid cornering activation or wheel load fraction")
-    if "full_bank_m_s2" in c and not (
-            c["activation_m_s2"] < c["full_bank_m_s2"] <= cap
-            and 0. < c["max_bank_deg"] <= 15.
-            and 0. < spec["arc_commands"]["correction_max_m_s2"] < c["release_m_s2"]):
-        raise ValueError("Invalid correction and banking thresholds")
+    if "full_bank_m_s2" in c:
+        mode = c.get("reference_mode", "measured")
+        onset = c.get("onset_hold_s", 0.)
+        fixed_h = c.get("fixed_height_bank", mode == "measured")
+        if (mode not in ("measured", "command_deadzone")
+                or not isinstance(fixed_h, bool)
+                or not (isinstance(onset, (int, float)) and not isinstance(onset, bool)
+                        and math.isfinite(onset) and 0. <= float(onset) <= .25)
+                or not (c["activation_m_s2"] < c["full_bank_m_s2"] <= cap
+                        and 0. < c["max_bank_deg"] <= 15.
+                        and 0. < spec["arc_commands"]["correction_max_m_s2"] < c["release_m_s2"])):
+            raise ValueError("Invalid correction and banking thresholds")
+    if "brief_tap_fraction" in spec["arc_commands"]:
+        arc = spec["arc_commands"]
+        btf = arc["brief_tap_fraction"]
+        btd = arc.get("brief_tap_duration_s")
+        if (not isinstance(btf, (int, float)) or isinstance(btf, bool) or not 0. <= float(btf) <= 1.
+                or not isinstance(btd, (list, tuple)) or len(btd) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                           and math.isfinite(v) for v in btd)
+                or not 0. < float(btd[0]) <= float(btd[1]) <= .25):
+            raise ValueError("Invalid arc_commands brief_tap settings")
     weights = c["reward_weights"]
     if set(weights) != set(REWARD_NAMES) or any(not math.isfinite(w) or w >= 0. for w in weights.values()):
         raise ValueError("Cornering reward weights must be finite costs")
@@ -74,6 +91,11 @@ class CorneringObjectives:
         self.grace = spec["level"]["reset_grace_s"]
         self.dt = policy_dt
         self.bank = "full_bank_m_s2" in self.settings
+        self.reference_mode = self.settings.get("reference_mode", "measured") if self.bank else "legacy"
+        self.onset_hold_s = float(self.settings.get("onset_hold_s", 0.)) if self.bank else 0.
+        self.fixed_height_bank = bool(
+            self.settings.get("fixed_height_bank", self.reference_mode == "measured")
+        ) if self.bank else False
         self.alpha = -math.expm1(-policy_dt/self.settings["reference_tau_s"])
         self.lanes, self.weight = lanes, mass*GRAVITY
         self.unloaded_force_n = spec["jump"]["force_threshold_n"]
@@ -86,7 +108,16 @@ class CorneringObjectives:
             raise ValueError("Cornering reference exceeds the calibrated wheel reach")
         self.filtered_lateral = torch.zeros_like(mass)
         self.lean = torch.zeros_like(mass)
+        self.lean_rate = torch.zeros_like(mass)
+        self.lateral = torch.zeros_like(mass)
+        self.eligible = torch.zeros_like(lanes)
         self.active = torch.zeros_like(lanes)
+        self.held = torch.zeros_like(lanes)
+        self.correcting = torch.zeros_like(lanes)
+        self.exiting = torch.zeros_like(lanes)
+        self.onset_time = torch.zeros_like(mass)
+        self.intent_sign = torch.zeros_like(mass)
+        self.intent_latched = torch.zeros_like(lanes)
         self.height = torch.zeros_like(mass)
         self.reach = mass.new_zeros((len(lanes), 2))
         self.leg_cost = torch.zeros_like(mass)
@@ -94,12 +125,19 @@ class CorneringObjectives:
         self.interval_sums = mass.new_zeros((len(lanes), len(STAT_NAMES)))
         self.rollout_sums = mass.new_zeros((len(STAT_NAMES),))
         self.roll_error = torch.zeros_like(mass)
+        self.rate_error = torch.zeros_like(mass)
+        self.height_error = torch.zeros_like(mass)
 
     def reset(self, ids):
         self.filtered_lateral[ids] = 0.
         self.active[ids] = False
         if self.bank:
             self.lean[ids] = 0.
+            self.lean_rate[ids] = 0.
+            self.held[ids] = False
+            self.onset_time[ids] = 0.
+            self.intent_sign[ids] = 0.
+            self.intent_latched[ids] = False
 
     def begin_interval(self, command, height, age, *, speed=None, yaw_rate=None):
         if self.bank:
@@ -119,32 +157,68 @@ class CorneringObjectives:
 
     def _bank_reference(self, command, height, age, speed, yaw_rate):
         c = self.settings
-        intent = command[:, 0]*command[:, 2]
-        # Quasi-steady lateral acceleration estimate. Never reward banking
-        # into a turn that has not started or is going the other way.
+        intent_raw = command[:, 0]*command[:, 2]
+        intent = intent_raw.clamp(-self.limit, self.limit)
+        # Quasi-steady lateral acceleration estimate (logged across modes;
+        # drives the reference directly only in V33/V34 "measured" mode).
         lateral = (speed*yaw_rate).clamp(-self.limit, self.limit)
         self.eligible = self.lanes & (age >= self.grace)
-        threshold = torch.where(self.active, c["release_m_s2"], c["activation_m_s2"])
-        self.active = (self.eligible & (intent.abs() >= c["activation_m_s2"])
-                       & (lateral*intent.sign() >= threshold))
-        u = ((lateral.abs()-c["release_m_s2"])/(c["full_bank_m_s2"]-c["release_m_s2"])).clamp(0., 1.)
-        target = lateral*u.square()*(3.-2.*u)
-        self.filtered_lateral.lerp_(torch.where(self.active, target, 0.), self.alpha)
-        # Limit bank at fixed operator height. Conservative bounds follow from
-        # sin(a)<=a and 1-cos(a)<=a^2/2 for both sides of reachable_stance.
-        y, r, width, lower, upper = self.geometry
+        if self.reference_mode == "command_deadzone":
+            # Deadzone + brief-tap onset hold on commanded lateral acceleration:
+            # keeps small A/D heading trims (|vx*wz| < activation) and brief
+            # <= onset_hold_s taps upright, then smoothly ramps to full V28
+            # quasi-static inward lean atan(a_lat/g) by full_bank_m_s2.
+            mag = intent.abs()
+            sgn = intent.sign()
+            threshold = torch.where(self.intent_latched, c["release_m_s2"], c["activation_m_s2"])
+            above = self.eligible & (mag >= threshold)
+            same_dir = above & ((self.intent_sign == 0.) | (sgn == self.intent_sign))
+            self.onset_time = torch.where(
+                same_dir, (self.onset_time+self.dt).clamp_max(1.),
+                torch.where(above, torch.full_like(self.onset_time, self.dt), 0.))
+            self.intent_sign = torch.where(above, sgn, 0.)
+            held = above & (self.onset_time+1.e-6 >= self.onset_hold_s)
+            self.intent_latched = held
+            self.held = held
+            u = ((mag-c["release_m_s2"])/(c["full_bank_m_s2"]-c["release_m_s2"])).clamp(0., 1.)
+            target = intent*u.square()*(3.-2.*u)
+            self.filtered_lateral.lerp_(torch.where(held, target, 0.), self.alpha)
+            self.active = self.eligible & (held | (self.filtered_lateral.abs() >= c["release_m_s2"]))
+        else:
+            # V33/V34 measured-lateral banking path. Never reward banking into a
+            # turn that has not started or is going the other way.
+            threshold = torch.where(self.active, c["release_m_s2"], c["activation_m_s2"])
+            self.active = (self.eligible & (intent_raw.abs() >= c["activation_m_s2"])
+                           & (lateral*intent_raw.sign() >= threshold))
+            self.held = self.active
+            u = ((lateral.abs()-c["release_m_s2"])/(c["full_bank_m_s2"]-c["release_m_s2"])).clamp(0., 1.)
+            target = lateral*u.square()*(3.-2.*u)
+            self.filtered_lateral.lerp_(torch.where(self.active, target, 0.), self.alpha)
         cap = math.radians(c["max_bank_deg"])
-        space = torch.minimum(height[:, None]-r-lower, r+upper-height[:, None]).clamp_min(0.)
-        bound = (space/(y.abs()+width+.5*(r+upper)*cap)).amin(-1).clamp_max(cap)
         previous = self.lean
-        lean = (self.filtered_lateral/GRAVITY).atan().clamp(-bound, bound)
-        self.lean = torch.where(self.eligible, lean, 0.)
+        if self.fixed_height_bank:
+            # Limit bank at fixed operator height. Conservative bounds follow from
+            # sin(a)<=a and 1-cos(a)<=a^2/2 for both sides of reachable_stance.
+            y, r, width, lower, upper = self.geometry
+            space = torch.minimum(height[:, None]-r-lower, r+upper-height[:, None]).clamp_min(0.)
+            bound = (space/(y.abs()+width+.5*(r+upper)*cap)).amin(-1).clamp_max(cap)
+            lean = (self.filtered_lateral/GRAVITY).atan().clamp(-bound, bound)
+            self.lean = torch.where(self.eligible, lean, 0.)
+            self.height = height.clone()
+            _, self.reach = reachable_stance(height, self.lean, *self.geometry)
+        else:
+            lean = (self.filtered_lateral/GRAVITY).atan().clamp(-cap, cap)
+            self.lean = torch.where(self.eligible, lean, 0.)
+            adj_height, self.reach = reachable_stance(height, self.lean, *self.geometry)
+            self.height = torch.where(self.eligible, adj_height, height)
         self.lean_rate = torch.where(self.eligible, (self.lean-previous)/self.dt, 0.)
-        self.height = height.clone()
-        _, self.reach = reachable_stance(height, self.lean, *self.geometry)
         self.lateral = lateral
-        self.correcting = self.eligible & (intent.abs() < c["activation_m_s2"]) & (intent.abs() > 0.)
-        self.exiting = self.eligible & ~self.active & (self.lean.abs() > .003)
+        if self.reference_mode == "command_deadzone":
+            self.correcting = self.eligible & ~self.active & (intent_raw.abs() > 0.)
+            self.exiting = self.eligible & ~self.held & (self.lean.abs() > .003)
+        else:
+            self.correcting = self.eligible & (intent_raw.abs() < c["activation_m_s2"]) & (intent_raw.abs() > 0.)
+            self.exiting = self.eligible & ~self.active & (self.lean.abs() > .003)
 
     def motion_terms(self, height, gravity, omega):
         # Differentiate atan2(g_y,-g_z). Pure world yaw must not look like
@@ -160,8 +234,9 @@ class CorneringObjectives:
                     arc_height=self.eligible*((self.height_error/.03).square().clamp_max(12.)))
 
     def motion_log(self, logs):
-        for name, mask in (("correction", self.correcting), ("bank", self.active),
-                           ("return", self.exiting), ("level", self.eligible & ~self.active & ~self.exiting)):
+        bank = self.held if self.reference_mode == "command_deadzone" else self.active
+        for name, mask in (("correction", self.correcting), ("bank", bank),
+                           ("return", self.exiting), ("level", self.eligible & ~bank & ~self.exiting)):
             prefix = f"Arc/{name}/"
             logs[prefix+"envs"] = mask.sum().float()
             for key, value in (("lean_deg", self.lean.rad2deg()), ("roll_error_deg", self.roll_error.rad2deg()),

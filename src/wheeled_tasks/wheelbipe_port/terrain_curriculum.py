@@ -54,12 +54,24 @@ def validate_terrain(spec):
                 if (not isinstance(jitter, (list, tuple)) or len(jitter) != 2
                         or not -2. <= jitter[0] <= jitter[1] < cfg["first_strip_x_m"] - cfg["window_margin_m"] - .1):
                     raise ValueError("Invalid bump.start_x_jitter_m")
+            if (scaled := cfg.get("scaled_during_window")) is not None:
+                if (not isinstance(scaled, dict)
+                        or any(not isinstance(k, str) or type(v) not in (int, float) or not 0. <= v <= 1.
+                               for k, v in scaled.items())):
+                    raise ValueError("Invalid bump.scaled_during_window")
             if (reflex := cfg.get("reflex_reward")) is not None:
                 pos = ("impact_force_n", "work_norm_j", "min_pass_work_j", "lift_bonus", "mount_bonus",
                        "top_bonus", "cross_bonus", "level_deadband_deg", "level_scale_deg", "pre_stall_extra_s")
+                mode = reflex.get("mode", "forward_swing") if isinstance(reflex, dict) else None
                 if (not isinstance(reflex, dict)
+                        or mode not in ("forward_swing", "active_suspension")
                         or any(type(reflex.get(k)) not in (int, float) or reflex[k] <= 0. for k in pos)):
                     raise ValueError("Invalid bump.reflex_reward")
+                if mode == "active_suspension":
+                    susp_pos = ("upright_sigma_deg", "top_tilt_sigma_deg", "top_wy_sigma_rad_s",
+                                "neutral_x_sigma_m", "response_window_s", "response_decay_s", "max_cross_tilt_deg")
+                    if any(type(reflex.get(k)) not in (int, float) or reflex[k] <= 0. for k in susp_pos):
+                        raise ValueError("Invalid bump.reflex_reward active_suspension parameters")
     from .terrain_objectives import STEP_DOWN_SUPPORT_TERMS
     down = spec["step_down"]
     support = down.get("support_recovery")
@@ -67,11 +79,20 @@ def validate_terrain(spec):
     if support is not None:
         positive_fields = ("leg_reach_margin_m", "reach_limit_descent_s", "dual_support_hold_s", "return_s",
                            "height_error_scale_m", "leg_reach_error_scale_m", "vertical_speed_error_scale_m_s")
+        sd_mode = support.get("mode", "legacy") if isinstance(support, dict) else None
         if (not isinstance(support, dict)
+                or sd_mode not in ("legacy", "active_suspension")
                 or any(type(support.get(key)) not in (int, float) or support[key] <= 0. for key in positive_fields)
                 or support["dual_support_hold_s"]+support["return_s"] > down["window_after_landing_s"]
                 or any(type(weights.get(key)) not in (int, float) or weights[key] >= 0. for key in STEP_DOWN_SUPPORT_TERMS)):
             raise ValueError("Invalid step-down support and recovery settings")
+        if sd_mode == "active_suspension":
+            sd_pos = ("upper_leg_min_body_height_m", "premature_drop_multiplier", "level_deadband_deg",
+                      "level_scale_deg", "first_touch_bonus", "dual_hold_bonus",
+                      "touch_tilt_sigma_deg", "touch_drop_sigma_m", "touch_vz_sigma_m_s")
+            if (any(type(support.get(k)) not in (int, float) or support[k] <= 0. for k in sd_pos)
+                    or support["premature_drop_multiplier"] < 1.):
+                raise ValueError("Invalid step-down active_suspension settings")
     elif any(key in weights for key in STEP_DOWN_SUPPORT_TERMS):
         raise ValueError("Step-down support weights require support and recovery settings")
     if down.get("heading_ramp") is not None:
