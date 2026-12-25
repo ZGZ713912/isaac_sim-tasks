@@ -41,6 +41,11 @@ def generate(contract: dict, gas_bytes: bytes) -> str:
         constants['CrouchExtraSecondsPerMeter'] = request['crouch_extra_seconds_per_m']
         if not math.isfinite(constants['CrouchExtraSecondsPerMeter']) or constants['CrouchExtraSecondsPerMeter'] < 0:
             raise ValueError('Invalid crouch_extra_seconds_per_m')
+    if 'push_height_target_m' in request:
+        constants['PushHeightTarget'] = request['push_height_target_m']
+        if (not math.isfinite(constants['PushHeightTarget'])
+                or not constants['ReleaseHeight'] <= constants['PushHeightTarget'] <= constants['HeightMax'] + 1e-6):
+            raise ValueError('Invalid push_height_target_m')
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
                for v in constants.values()):
         raise ValueError('All control constants must be finite numbers')

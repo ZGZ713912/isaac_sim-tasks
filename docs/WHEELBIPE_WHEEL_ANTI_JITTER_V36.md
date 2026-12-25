@@ -24,3 +24,22 @@
    - `still_wheel_action_rate`（权重 `-0.50`，死区 `0.02`、尺度 `0.15`）直接惩罚静止/低速 50 Hz 策略帧间轮目标跳变；
    - `still_wheel_torque_smoothness`（权重 `-0.50`，死区 `0.25 Nm`、尺度 `1.5 Nm`）对每策略步平均交付轮力矩计算二阶差分 $\bar{\tau}_k - 2\bar{\tau}_{k-1} + \bar{\tau}_{k-2}$，对 1 Hz 缓慢平衡斜坡近乎零惩罚、对 19–25 Hz 逐帧反号力矩震荡呈 $3.5\text{–}4\times$ 放大抑制；
    - 全局 `action_smoothness_wheel` 适度由 `-0.02` 调整至 `-0.04`；TensorBoard 新增 `WheelStillness/eligible_steps`、`WheelStillness/wheel_action_delta_rms` 与 `WheelStillness/wheel_torque_d2_rms_nm`（N·m）。
+
+## V36 主动跳跃确定性蹬地发力与能力门控课程升级
+
+针对 V28–V35 主动跳跃长期停滞或依赖后期偶发“破冰”的根因（站立级 `level_pitch/level_roll` 漏屏蔽制造巨型负回报势垒、二次核在 $v_z=0$ 处梯度消失、共享低 `std` 难以探索高幅 4 轴协同伸腿、`0.20 rad` 过冲约束卡死高速伸腿力矩以及固定轮次硬解锁），V36 在保持 175D 本体观测与 6 轴输出不变的前提下，同步完成训练侧与 RMCS 控制/指令侧优化：
+
+1. **拆除跳跃势垒（`reward_policy_overrides`）**：
+   - 在主动跳跃 `crouch + push + flight + landing_buffer`（`contact_age <= 1.0 s`，对齐 `recovery_window_s`）窗口内屏蔽站立级 `level_pitch` / `level_roll`，由跳跃专用姿态约束接管；Stage 0 同步暂停 `post_jump_handover` 避免破冰期提前切换随机指令；
+   - 在 `push + flight` 期将 `flat_orientation_*` 降至 `0.25×`，在 `push` 期将 `port_leg_target_projection` 降至 `0.1×`；
+   - Stage 0 将 `jump_intent_cost` 设为 `0`，并将 V35 `crouch_course.milestone_bonus` 拆分为 `0.3` 下蹲即时 + `0.7` 随向上蹬地进度兑现。
+2. **全程正斜率蹬地激励（`active_sequence.push_course`）**：
+   - 早期将 `jump_push_velocity` 混合为线性阶梯（`linear_velocity_fraction = 1.0`，随 `strict_push -> 1` 平滑回归原能量核），消除 $v_z = 0$ 处零梯度；
+   - 新增 5 ms 瞬时轮载前导奖励 `jump_push_force`（要求双轮对称超重 `> 1.05 BW` 且腿电机做正功，随 `strict_push -> 1` 衰减归零）；
+   - 将 `supported_push_tracking` 宽度由 `0.45` 扩至 `0.95 m/s`，并将 `crouch_course` 早期发力窗从 `0.35 s` 随 `strict_push` 平滑收紧至 `0.14 s`。
+3. **RMCS 同步控制/指令升级 + 纯训练侧在策略跳跃探索（`jump_exploration`）**：
+   - 仅在 `jump-request` 期间将 `virtual_pair_overtravel_rad` 放宽至 `0.35 rad`，将 `jump_pd_schedule` 调整为 `hip 75/1.6, knee 70/1.4`（普通站立/行走/小陀螺仍保持 `40/45, 1.8/1.8`）；
+   - `push` 阶段将 `height_cmd` 直接阶跃至 `push_height_target_m = 0.42 m`（同步 RMCS `JumpCommand::height()` 与 `wheel-leg-infantry-v36.yaml`）；
+   - 在训练侧通过 `jump_exploration.py` 包装 `ActorCritic.update_distribution`，对主动跳跃前 `1.2 s` 施加精确在策略腿部探索下限 `leg_std_floor = 0.22 -> 0.0`（与 PPO 更新分布完全一致，零 ONNX/推理改动），TensorBoard 记录 `JumpExploration/{leg_std_floor,active_fraction}`。
+4. **能力门控三阶段课程（`jump.mastery_curriculum`）**：
+   - 以按完成回合数加权的 EMA 指标驱动阶段跃迁并接入冷恢复状态保存：Stage 0 固定标准站高与低目标 `apex [0.43, 0.45] m` 专注破冰起跳 -> 达成 `flown_ema >= 0.70` 且 `release_vz_ema >= 0.95 m/s` 持续 150 iters 后解锁 Stage 1（全站高 `[0.23, 0.42] m` + 高 `apex` + 空中收腿） -> 达成 `tuck_held_ema >= 0.55` 且 `basic_success_ema >= 0.40` 后解锁 Stage 2（移动跳 / 高速跳 / 40 cm 高跳 / 满 `strict_push`），TensorBoard 记录 `JumpCurriculum/*`。

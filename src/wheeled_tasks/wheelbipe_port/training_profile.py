@@ -220,17 +220,26 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         spec = specification(expected_base)
         if "control_overrides" in overlay:
             ctrl_ov = overlay.pop("control_overrides")
-            if "tuck_spring_compensation" in ctrl_ov and isinstance(spec["control"].get("tuck_spring_compensation"), dict):
-                spec["control"]["tuck_spring_compensation"].update(ctrl_ov.pop("tuck_spring_compensation"))
+            for nested in ("tuck_spring_compensation", "jump_pd_schedule"):
+                if nested in ctrl_ov and isinstance(spec["control"].get(nested), dict):
+                    spec["control"][nested].update(ctrl_ov.pop(nested))
             spec["control"].update(ctrl_ov)
+        if "reward_policy_overrides" in overlay:
+            rp_ov = overlay.pop("reward_policy_overrides")
+            for nested in ("jump_request_cost_scales", "jump_push_flight_scales",
+                           "jump_push_cost_scales", "jump_level_suppression"):
+                if nested in rp_ov and isinstance(spec["reward_policy"].get(nested), dict):
+                    spec["reward_policy"][nested].update(rp_ov.pop(nested))
+            spec["reward_policy"].update(rp_ov)
         if "reward_overrides" in overlay:
             spec["reward_overrides"].update(overlay.pop("reward_overrides"))
         if "parameter_overrides" in overlay:
             spec["parameter_overrides"].update(overlay.pop("parameter_overrides"))
         if "stability_rewards_overrides" in overlay:
             stab_ov = overlay.pop("stability_rewards_overrides")
-            if "reward_weights" in stab_ov:
-                spec["stability_rewards"]["reward_weights"].update(stab_ov.pop("reward_weights"))
+            for nested in ("reward_weights", "jump_pitch", "straight_yaw"):
+                if nested in stab_ov and isinstance(spec["stability_rewards"].get(nested), dict):
+                    spec["stability_rewards"][nested].update(stab_ov.pop(nested))
             spec["stability_rewards"].update(stab_ov)
         if "body_ringing_overrides" in overlay:
             ring_ov = overlay.pop("body_ringing_overrides")
@@ -286,12 +295,12 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             jmp_ov = overlay.pop("jump_overrides")
             if "active_sequence" in jmp_ov and isinstance(spec["jump"].get("active_sequence"), dict):
                 seq_ov = jmp_ov.pop("active_sequence")
-                for sub_key in ("air_course", "crouch_course"):
+                for sub_key in ("air_course", "crouch_course", "push_course", "launch", "v30_guards"):
                     if sub_key in seq_ov and isinstance(spec["jump"]["active_sequence"].get(sub_key), dict):
                         spec["jump"]["active_sequence"][sub_key].update(seq_ov.pop(sub_key))
                 spec["jump"]["active_sequence"].update(seq_ov)
             for nested in ("sequence_objective", "moving_jump", "supported_push_tracking",
-                           "crouch_profile", "pre_jump_height_sampling"):
+                           "crouch_profile", "pre_jump_height_sampling", "mastery_curriculum"):
                 if nested in jmp_ov and isinstance(spec["jump"].get(nested), dict):
                     spec["jump"][nested].update(jmp_ov.pop(nested))
             spec["jump"].update(jmp_ov)
@@ -335,6 +344,12 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
         jump["pre_jump_height_start_update"] = scale(jump["pre_jump_height_start_update"])
     if "pre_jump_height_full_update" in jump:
         jump["pre_jump_height_full_update"] = scale(jump["pre_jump_height_full_update"])
+    if "mastery_curriculum" in jump:
+        mc = jump["mastery_curriculum"]
+        for key in ("min_update", "hold_updates", "stage1_ramp_updates", "stage2_ramp_updates"):
+            mc[key] = max(1, scale(mc[key]))
+        if "stage2_fallback_updates" in mc and mc["stage2_fallback_updates"] is not None:
+            mc["stage2_fallback_updates"] = max(1, scale(mc["stage2_fallback_updates"]))
     for key in ("start_update","full_update"):
         jump["moving_jump"][key] = scale(jump["moving_jump"][key])
     if "platform" in spec:

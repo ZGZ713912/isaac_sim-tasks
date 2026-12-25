@@ -44,6 +44,32 @@ def validate_course(jump):
                 or float(crouch["early_push_s"]) >= jump["crouch_seconds"]
                 or float(crouch["min_side_load_bw"]) > 0.5):
             raise ValueError("Invalid crouch_course bounds")
+        if "immediate_milestone_fraction" in crouch:
+            imm = float(crouch["immediate_milestone_fraction"])
+            if not math.isfinite(imm) or not 0. < imm <= 1.:
+                raise ValueError("Invalid crouch_course.immediate_milestone_fraction")
+        if "early_max_push_start_after_crouch_s" in crouch:
+            early_max = float(crouch["early_max_push_start_after_crouch_s"])
+            if (not math.isfinite(early_max)
+                    or early_max < float(crouch["max_push_start_after_crouch_s"])
+                    or early_max > 1.0):
+                raise ValueError("Invalid crouch_course.early_max_push_start_after_crouch_s")
+    if (push_c := cfg.get("push_course")) is not None:
+        if not isinstance(push_c, dict) or "air_course" not in cfg:
+            raise ValueError("push_course requires air_course")
+        if (not math.isfinite(float(push_c["linear_velocity_fraction"]))
+                or not 0. <= float(push_c["linear_velocity_fraction"]) <= 1.
+                or not math.isfinite(float(push_c["force_min_bw"]))
+                or not 1.0 <= float(push_c["force_min_bw"]) <= 2.0
+                or not math.isfinite(float(push_c["force_full_bw"]))
+                or not float(push_c["force_min_bw"]) < float(push_c["force_full_bw"]) <= 4.0
+                or not math.isfinite(float(push_c["power_ref_w"]))
+                or float(push_c["power_ref_w"]) <= 0.
+                or not math.isfinite(float(push_c["force_potential_bonus"]))
+                or float(push_c["force_potential_bonus"]) < 0.
+                or not math.isfinite(float(push_c["force_rate_per_s"]))
+                or float(push_c["force_rate_per_s"]) < 0.):
+            raise ValueError("Invalid push_course bounds")
     rise = clearance = 0.
     previous, target = -1, 0.
     for row in rows:
@@ -97,6 +123,7 @@ class ActiveJump:
         self.cfg = self.j["active_sequence"]
         self.air_course = self.cfg.get("air_course")
         self.crouch_course = self.cfg.get("crouch_course")
+        self.push_course = self.cfg.get("push_course")
         self.guards = self.cfg.get("v30_guards")
         z = schedule.height
         self.hold_share = torch.empty_like(z)
@@ -110,7 +137,11 @@ class ActiveJump:
         self.reset(torch.arange(len(z), device=z.device))
 
     def reset(self, ids):
-        stage = next(row for row in reversed(self.cfg["stages"]) if row["update"] <= self.schedule.update)
+        mastery = getattr(self.schedule, "mastery", None)
+        if mastery is not None:
+            stage = self.cfg["stages"][mastery.stage_row_index(len(self.cfg["stages"]))]
+        else:
+            stage = next(row for row in reversed(self.cfg["stages"]) if row["update"] <= self.schedule.update)
         self.rise_target[ids] = stage["rise_m"]
         self.clear_target[ids] = stage["clear_m"]
         if high := self.schedule.spec.get("high_jump"):
@@ -118,7 +149,9 @@ class ActiveJump:
                 low, top = high[key]
                 lesson = low+(top-low)*self.schedule.high_progress[ids]
                 value[ids] = torch.where(self.schedule.high_jump[ids], lesson, value[ids])
-        if self.air_course and (ramp := self.air_course.get("strict_push_ramp")) is not None:
+        if mastery is not None:
+            self.strict_push[ids] = mastery.strict_push()
+        elif self.air_course and (ramp := self.air_course.get("strict_push_ramp")) is not None:
             lo, hi = ramp
             self.strict_push[ids] = min(max((self.schedule.update - lo) / max(hi - lo, 1), 0.), 1.)
         else:
@@ -355,3 +388,6 @@ class ActiveJump:
         terms["jump_landing_stability"] = v["interval_landing_stability"] / policy_dt
         if self.crouch_course is not None:
             terms["jump_crouch_stability"] = v["interval_crouch_stability"] / policy_dt
+        if self.push_course is not None:
+            terms["jump_push_force"] = torch.where(
+                self.lane, (v["interval_push_force"] / policy_dt) * self.push_fraction, 0.)

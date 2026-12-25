@@ -102,11 +102,13 @@ class JumpSequence:
         self.course = None
         self.air_course = None
         self.crouch_course = None
+        self.push_course = None
         if "active_sequence" in schedule.spec["jump"]:
             from .active_jump import ActiveJump
             self.course = ActiveJump(schedule)
             self.air_course = self.course.air_course
             self.crouch_course = self.course.crouch_course
+            self.push_course = self.course.push_course
             if self.air_course:
                 for key in ("stroke_speed", "last_earned", "previous_vz", "stroke_work", "earned_speed",
                             "held_release", "apex_delta", "post_time", "request_work", "request_peak",
@@ -119,10 +121,13 @@ class JumpSequence:
                 self.values["velocity_known"] = torch.zeros_like(z, dtype=torch.bool)
             if self.crouch_course:
                 for key in ("crouch_min_height", "crouch_peak", "crouch_progress",
-                            "crouch_min_load_bw", "interval_crouch_stability"):
+                            "crouch_min_load_bw", "interval_crouch_stability", "crouch_deferred_paid"):
                     self.values[key] = torch.zeros_like(z)
                 for key in ("crouch_started", "crouch_guard_seen"):
                     self.values[key] = torch.zeros_like(z, dtype=torch.bool)
+            if self.push_course:
+                for key in ("best_push_force", "interval_push_force"):
+                    self.values[key] = torch.zeros_like(z)
             for key in ("release_momentum", "release_rate", "release_pitch", "launch_quality", "last_support",
                         "push_streak", "push_start_elapsed", "push_impulse_left", "push_impulse_right",
                         "flight_pitch", "touch_pitch", "height_credit", "interval_height", "lesson_peak", "air_credit", "strict_time", "rebound_time", "lesson_time", "lesson_extension", "contact_age",
@@ -157,6 +162,8 @@ class JumpSequence:
             self.values["interval_landing_stability"].zero_()
             if self.crouch_course is not None:
                 self.values["interval_crouch_stability"].zero_()
+            if self.push_course is not None:
+                self.values["interval_push_force"].zero_()
         self.values["interval_landing_force"].zero_()
         self.values["interval_release_bonus"].zero_()
         self.values["interval_push_payment"].zero_()
@@ -206,6 +213,8 @@ class JumpSequence:
         effort = physics.motor_effort
         positive_power = (effort*physics.joint_velocity).clamp_min(0.).sum(-1)
         speed = physics.com_vz
+        elapsed = age - s.delay
+        max_start = None
         if self.course is not None:
             from .launch import sample_launch, earned_push
             # Detect early loaded extension without paying for the downward crouch.
@@ -215,7 +224,6 @@ class JumpSequence:
                 bilateral = (physics.wheel_force_z >= min_side_f).all(-1)
             else:
                 bilateral = (physics.wheel_force_z > self.course.j["force_threshold_n"]).all(-1)
-            elapsed = age - s.delay
             early = elapsed >= self.course.j["crouch_seconds"] - self.course.cfg["launch"]["early_push_s"]
             actual = (active & early & support & bilateral & ~air & ~observer.flown & upright
                       & (nonwheel_force <= 2.) & (physics.com_vz > 0.))
@@ -240,7 +248,8 @@ class JumpSequence:
                 v["crouch_progress"] = torch.where(v["crouch_started"], prog, v["crouch_progress"])
                 crouch_gain = (v["crouch_progress"] - v["crouch_peak"]).clamp_min(0.) * crouch_loaded * needs_crouch
                 v["crouch_peak"] += crouch_gain
-                v["interval_milestones"] += float(cc["milestone_bonus"]) * crouch_gain
+                imm_frac = float(cc.get("immediate_milestone_fraction", 1.0))
+                v["interval_milestones"] += imm_frac * float(cc["milestone_bonus"]) * crouch_gain
                 crouch_guard = self.course.lane & ref["crouch"] & active & ~observer.flown & (v["push_duration"] <= 0.)
                 min_side_bw = (physics.wheel_force_z.amin(-1) / observer.weight).clamp_min(0.)
                 v["crouch_min_load_bw"] = torch.where(crouch_guard, torch.minimum(v["crouch_min_load_bw"], min_side_bw), v["crouch_min_load_bw"])
@@ -256,7 +265,10 @@ class JumpSequence:
             if self.air_course:
                 if self.crouch_course is not None:
                     cc = self.crouch_course
-                    max_start = crouch_s + float(cc["max_push_start_after_crouch_s"])
+                    final_max = float(cc["max_push_start_after_crouch_s"])
+                    early_max = float(cc.get("early_max_push_start_after_crouch_s", final_max))
+                    max_after = early_max + (final_max - early_max) * self.course.strict_push
+                    max_start = crouch_s + max_after
                     push_open = elapsed >= crouch_s - float(cc["early_push_s"])
                     window = (self.course.lane & ref["requested"] & active & ~observer.flown
                               & ~air & push_open & (elapsed <= max_start + self.course.cfg["launch"]["fresh_support_s"]))
@@ -266,6 +278,21 @@ class JumpSequence:
                               & ~air & (elapsed <= guards["max_push_start_s"] + self.course.cfg["launch"]["fresh_support_s"]))
                 v["request_work"] += window * positive_power * self.dt
                 v["request_peak"] = torch.maximum(v["request_peak"], window * force_z / observer.weight)
+                if self.push_course is not None:
+                    # 5 ms ground-force lead-in shaping: pays immediately when bilateral wheel load
+                    # exceeds body weight under positive leg motor work, decaying smoothly to 0 with strict_push.
+                    pc = self.push_course
+                    force_eligible = window & bilateral & upright & (nonwheel_force <= 2.) & (positive_power > 0.)
+                    min_side_bw_sym = (physics.wheel_force_z.amin(-1) / (0.5 * observer.weight)).clamp_min(0.)
+                    excess_bw = ((min_side_bw_sym - float(pc["force_min_bw"]))
+                                 / (float(pc["force_full_bw"]) - float(pc["force_min_bw"]))).clamp(0., 1.)
+                    power_gate = (positive_power / float(pc["power_ref_w"])).clamp(0., 1.)
+                    force_score = force_eligible.float() * excess_bw * power_gate
+                    best_f = torch.maximum(v["best_push_force"], force_score)
+                    f_pot = float(pc["force_potential_bonus"]) * (best_f - v["best_push_force"])
+                    v["best_push_force"] = best_f
+                    f_rate = float(pc["force_rate_per_s"]) * self.dt * force_score
+                    v["interval_push_force"] += (1. - self.course.strict_push) * (f_pot + f_rate)
                 actual = window & bilateral & upright & (nonwheel_force <= 2.) & (speed > 0.)
                 v["basic_push_streak"] = torch.where(actual, v["basic_push_streak"] + self.dt, 0.)
                 v["basic_impulse_left"] += actual * physics.wheel_force_z[:, 0].clamp_min(0.) * self.dt
@@ -301,12 +328,19 @@ class JumpSequence:
         v["push_axis_peak_effort"] = torch.maximum(v["push_axis_peak_effort"], self.push[:, None]*effort.abs())
         v["push_force_peak_bw"] = torch.maximum(v["push_force_peak_bw"],
             self.push*force_z/observer.weight)
-        progress = self.push*energy_shape(speed,
-            self.spec["push_velocity_scale_m_s"]**2/(2.*9.81))
+        v_scale = float(self.spec["push_velocity_scale_m_s"])
+        quad_shape = energy_shape(speed, v_scale**2/(2.*9.81))
+        if self.push_course is not None:
+            lin_shape = (speed.clamp_min(0.) / v_scale).clamp_max(1.)
+            alpha_lin = float(self.push_course["linear_velocity_fraction"]) * (1. - self.course.strict_push)
+            base_shape = torch.where(self.course.lane, alpha_lin * lin_shape + (1. - alpha_lin) * quad_shape, quad_shape)
+        else:
+            base_shape = quad_shape
+        progress = self.push * base_shape
         if self.air_course:
             # Below the speed needed for an 80 mm ballistic rise, ramp in the
             # grounded exploration discount with strict_push so cold-start
-            # retains V31's O(v^2) bootstrap gradient while late training blocks bounces.
+            # retains positive bootstrap gradient while late training blocks bounces.
             enough = 2. * 9.81 * self.spec["minimum_flight_com_rise_m"]
             raw_fraction = (speed.square() / enough).clamp_max(1.)
             strict = self.course.strict_push
@@ -315,6 +349,13 @@ class JumpSequence:
         best = torch.maximum(v["best_push_shape"], progress)
         gain = self.spec["push_velocity_scale"]*(best-v["best_push_shape"])
         v["best_push_shape"] = best
+        if self.crouch_course is not None:
+            imm_frac = float(self.crouch_course.get("immediate_milestone_fraction", 1.0))
+            if imm_frac < 1.0:
+                deferred_target = (1. - imm_frac) * float(self.crouch_course["milestone_bonus"]) * v["crouch_peak"] * best
+                deferred_gain = (deferred_target - v["crouch_deferred_paid"]).clamp_min(0.) * self.course.lane
+                v["crouch_deferred_paid"] += deferred_gain
+                v["interval_milestones"] += deferred_gain
         # Improvement pays once, independent of push duration or the 200 Hz
         # sampling rate. Repeated sub-threshold bounces cannot farm velocity.
         if self.course is not None:
@@ -323,11 +364,18 @@ class JumpSequence:
         v["interval_push_payment"] += gain
         if self.push_tracking is not None:
             bilateral = (physics.wheel_force_z > s.spec["jump"]["force_threshold_n"]).all(-1)
-            supported = self.push & ref["push"] & bilateral
+            if self.push_course is not None:
+                win_limit = max_start if max_start is not None else float(self.course.guards["max_push_start_s"])
+                in_track_win = ref["push"] | (self.course.lane & (self.course.strict_push < .8) & (elapsed <= win_limit))
+                target_v = torch.where(ref["push"], ref["velocity"], ref["release_velocity"])
+            else:
+                in_track_win = ref["push"]
+                target_v = ref["velocity"]
+            supported = self.push & in_track_win & bilateral
             if self.air_course:
                 require_valid = self.course.strict_push >= .8
                 supported &= ~self.course.lane | ~require_valid | support_valid
-            tracking = push_velocity_gain(speed, ref["velocity"], self.push_tracking["velocity_width_m_s"])
+            tracking = push_velocity_gain(speed, target_v, self.push_tracking["velocity_width_m_s"])
             v["interval_push_tracking"] += self.push_tracking["scale_per_s"]*self.dt*supported*tracking
         # Save the first collision, even when flight and landing both occur
         # inside one policy interval. Push contact never enters this payment.

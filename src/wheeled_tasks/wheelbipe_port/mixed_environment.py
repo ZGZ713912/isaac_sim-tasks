@@ -290,6 +290,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             role=self.task_schedule.role.clone(), generator=self.task_schedule.generator.get_state())
         if self.task_schedule.terrain is not None:
             state["terrain_episode_count"] = self.task_schedule.terrain.episode_count.clone()
+        if self.task_schedule.mastery is not None:
+            state["jump_mastery"] = self.task_schedule.mastery.state_dict()
         return state
 
     def restore_learning_curriculum_state(self, state):
@@ -299,6 +301,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self.task_schedule.generator.set_state(state["generator"].cpu())
         if self.task_schedule.terrain is not None:
             self.task_schedule.terrain.episode_count.copy_(state["terrain_episode_count"].to(self.device))
+        if self.task_schedule.mastery is not None and "jump_mastery" in state:
+            self.task_schedule.mastery.load_state_dict(state["jump_mastery"])
 
     def _mixed_age(self, physics=False):
         age = self.episode_length_buf.float()*self.step_dt
@@ -313,6 +317,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             return
         update = max(getattr(self.cfg, "port_start_completed_updates", 0), self._get_training_iteration())
         self._mixed_update = update
+        if (self.task_schedule is not None and self.task_schedule.mastery is not None
+                and self.jump_observer is not None and self.jump_observer.sequence is not None
+                and update > getattr(self, "_last_mastery_update", -1)):
+            self.task_schedule.mastery.observe_totals(update, self.jump_observer.sequence.totals.get("jump"))
+            self._last_mastery_update = update
         motion_update = update+getattr(self.cfg, "port_motion_update_offset", 0)
         phase = phase_for_update(motion_update, self.cfg.port_mixed_spec)
         if phase["start_update"] != self.port_training_phase:
@@ -867,6 +876,16 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             for name in ("track_lin_vel_xy", "track_lin_vel_xy_square"):
                 if name in terms:
                     terms[name] = terms[name] * torch.where(in_push_or_flight, h_scale, 1.)
+            for name, scale in self.cfg.port_mixed_spec["reward_policy"].get("jump_push_flight_scales", {}).items():
+                if name in terms:
+                    terms[name] = terms[name] * torch.where(in_push_or_flight, float(scale), 1.)
+            in_push = (
+                sequence.course.lane & ref["requested"] & ref["active"]
+                & ~self.jump_observer.flown & (ref["push"] | sequence.push)
+            )
+            for name, scale in self.cfg.port_mixed_spec["reward_policy"].get("jump_push_cost_scales", {}).items():
+                if name in terms:
+                    terms[name] = terms[name] * torch.where(in_push, float(scale), 1.)
         if fast := self.cfg.port_mixed_spec.get("fast_forward_jump"):
             speed, _, _ = self._motion_state()
             target = self.task_schedule.fast_jump_vx
@@ -905,6 +924,22 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                 for name, scale in bump_cfg.get("scaled_during_window", {}).items():
                     if name in terms:
                         terms[name] = terms[name]*torch.where(bump_win, float(scale), 1.)
+        if (j_lvl := self.cfg.port_mixed_spec["reward_policy"].get("jump_level_suppression")) is not None:
+            grace_s = float(j_lvl.get("contact_grace_s", 1.0))
+            j_lane = self.task_schedule.mask("jump")
+            j_active = j_lane & ref["requested"] & ref["active"]
+            if sequence is not None and "contact_age" in sequence.values:
+                in_jump_lvl = j_active | (
+                    j_lane & self.jump_observer.landed
+                    & (self.jump_observer.landing_buffer_active | (sequence.values["contact_age"] <= grace_s))
+                )
+            else:
+                in_jump_lvl = j_active | (
+                    j_lane & self.jump_observer.landed & self.jump_observer.landing_buffer_active
+                )
+            for name in ("level_pitch", "level_roll"):
+                if name in terms:
+                    terms[name] = terms[name] * (~in_jump_lvl)
         if (stab_cfg := self.cfg.port_mixed_spec.get("stability_rewards")) is not None:
             from .stability_rewards import stability_reward_terms
             from .terrain_objectives import roll_pitch_deg

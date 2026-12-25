@@ -574,6 +574,12 @@ def main():
                     profile.get("roll_gain_regularization"),
                     pitch_wheel_settings=profile.get("pitch_wheel_gain_regularization"),
                 )
+            jump_exploration_metrics = {}
+            if "jump_exploration" in profile:
+                from wheeled_tasks.wheelbipe_port.jump_exploration import attach_jump_exploration
+                jump_exploration_metrics = attach_jump_exploration(
+                    runner.alg, env, profile["jump_exploration"]
+                )
             if runner.alg.optimizer.state and args.resume is None:
                 raise ValueError("A fresh experiment must start with empty Adam")
             if rigid_course:
@@ -611,6 +617,11 @@ def main():
                     runner.writer.add_scalar(tag, value, values["it"])
                 for tag, value in roll_gain_metrics.items():
                     runner.writer.add_scalar(tag, value, values["it"])
+                for tag, value in jump_exploration_metrics.items():
+                    runner.writer.add_scalar(tag, value, values["it"])
+                if getattr(getattr(env, "task_schedule", None), "mastery", None) is not None:
+                    for tag, value in env.task_schedule.mastery.metrics().items():
+                        runner.writer.add_scalar(tag, value, values["it"])
                 if args.training_profile.startswith("foundation-jump-"):
                     from wheeled_tasks.wheelbipe_port.mixed_curriculum import rollout_metrics
                     storage = runner.alg.storage
