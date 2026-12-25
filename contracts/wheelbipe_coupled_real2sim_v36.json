@@ -1,0 +1,70 @@
+{
+  "schema": "wheelbipe-coupled-real2sim-v36",
+  "base_profile": "foundation-jump-v35",
+  "real2sim": "contracts/wheelbipe_real2sim_v36.json",
+  "reward_overrides": {
+    "action_smoothness_wheel": -0.04
+  },
+  "oscillation_overrides": {
+    "band_hz": [
+      6,
+      28
+    ]
+  },
+  "body_ringing_overrides": {
+    "bands_hz": [
+      [
+        1.0,
+        5.5
+      ],
+      [
+        5.5,
+        28.0
+      ]
+    ],
+    "reward_weights": {
+      "wheel_common_ringing": -1.1
+    }
+  },
+  "pitch_wheel_gain_regularization_overrides": {
+    "freq_hz_range": [
+      9.0,
+      24.5
+    ],
+    "target_prev_wheel_gain": 0.55,
+    "prev_wheel_loss_scale": 2.0,
+    "wheel_vel_amplitude_rad_s_range": [
+      0.5,
+      3.0
+    ],
+    "target_wheel_vel_wheel_gain": 0.05,
+    "wheel_vel_wheel_loss_scale": 1.5,
+    "weight": 0.008
+  },
+  "wheel_stillness": {
+    "basis": "Suppress 18-26 Hz 50 Hz-policy Nyquist wheel chatter and standstill torque hammering observed on V33 hardware without penalizing dynamic walking, turning, spinning, bumps, or jumping.",
+    "low_speed_vx_m_s": 0.25,
+    "low_speed_wz_rad_s": 0.35,
+    "command_grace_s": 0.24,
+    "transition_scale": 0.2,
+    "support_grace_s": 0.1,
+    "support_memory_s": 0.12,
+    "min_wheel_force_n": 2.0,
+    "action_deadband": 0.02,
+    "action_scale": 0.15,
+    "action_clamp": 9.0,
+    "torque_deadband_nm": 0.25,
+    "torque_scale_nm": 1.5,
+    "torque_clamp": 9.0,
+    "reward_weights": {
+      "still_wheel_action_rate": -0.5,
+      "still_wheel_torque_smoothness": -0.5
+    }
+  },
+  "changes": [
+    "Switch to contracts/wheelbipe_real2sim_v36.json, widening shared-bus CAN0 wheel_ground_dynamics DR (extra_actuation_delay_ms [0.5, 10.0] ms, torque_time_constant_ms [1.0, 5.0] ms, feedback_age_ms [1.0, 5.0] ms) to cover real-robot 5-15 ms grounded wheel lag while preserving healthy 2026-12-18 bench nominals.",
+    "Close the 18-26 Hz 50 Hz-policy Nyquist blind spot across all three anti-jitter layers: extend body_ringing high band from [5.5, 18.0] to [5.5, 28.0] Hz (wheel_common_ringing -0.85 -> -1.10), extend oscillation band from [6, 14] to [6, 28] Hz, and extend pitch_wheel_gain_regularization from [9.0, 18.0] to [9.0, 24.5] Hz.",
+    "Tighten autoregressive prev_wheel -> wheel gain cap (0.75 -> 0.55, loss_scale 1.5 -> 2.0) and add symmetric wheel_vel -> wheel high-frequency gain hinge (target_wheel_vel_wheel_gain = 0.05 raw/(rad/s), i.e., 0.5 in v_target/v_meas, loss_scale = 1.5, weight = 0.008) in pitch_wheel_gain_regularization.",
+    "Add WheelStillnessObjectives (still_wheel_action_rate = -0.50 and policy-step 2nd-difference still_wheel_torque_smoothness = -0.50) active only on supported ordinary standstill/low-speed commands (linear taper to zero by |vx_cmd|=0.25 m/s or |wz_cmd|=0.35 rad/s), raise global action_smoothness_wheel from -0.02 to -0.04, and log WheelStillness/{eligible_steps,wheel_action_delta_rms,wheel_torque_d2_rms_nm} to TensorBoard."
+  ]
+}

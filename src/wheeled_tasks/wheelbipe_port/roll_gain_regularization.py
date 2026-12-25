@@ -112,10 +112,22 @@ def validate_pitch_wheel_gain_regularization(cfg, valid_tasks=None):
         ("prev_wheel_loss_scale", 1.5),
         ("hip_vel_wheel_loss_scale", 1.0),
         ("knee_vel_wheel_loss_scale", 1.0),
+        ("wheel_vel_wheel_loss_scale", 0.0),
     ):
         val = float(cfg.get(key, default))
         if not math.isfinite(val) or val < 0.:
             raise ValueError(f"Invalid pitch_wheel_gain_regularization.{key}")
+    has_wheel_vel_scale = float(cfg.get("wheel_vel_wheel_loss_scale", 0.0)) > 0.0
+    if "wheel_vel_amplitude_rad_s_range" in cfg or "target_wheel_vel_wheel_gain" in cfg or has_wheel_vel_scale:
+        pair = cfg.get("wheel_vel_amplitude_rad_s_range")
+        if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                           and math.isfinite(v) for v in pair)
+                or not 0. < float(pair[0]) <= float(pair[1])):
+            raise ValueError("Invalid pitch_wheel_gain_regularization.wheel_vel_amplitude_rad_s_range")
+        val = float(cfg.get("target_wheel_vel_wheel_gain", 0.0))
+        if not math.isfinite(val) or val <= 0.:
+            raise ValueError("Invalid pitch_wheel_gain_regularization.target_wheel_vel_wheel_gain")
     batch_size = cfg.get("batch_size")
     if type(batch_size) is not int or batch_size < 16:
         raise ValueError("pitch_wheel_gain_regularization.batch_size must be an integer >= 16")
@@ -267,6 +279,14 @@ def attach_roll_gain_regularization(algorithm, roles, tasks, settings, *, pitch_
         pw_rh_vel_slots = frame_offsets + int(pitch_wheel_settings.get("right_hip_vel_index", 17))
         pw_lk_vel_slots = frame_offsets + int(pitch_wheel_settings.get("left_knee_vel_index", 18))
         pw_rk_vel_slots = frame_offsets + int(pitch_wheel_settings.get("right_knee_vel_index", 19))
+        pw_dqw_scale = float(pitch_wheel_settings.get("wheel_vel_wheel_loss_scale", 0.0))
+        pw_dqw_enabled = pw_dqw_scale > 0.0
+        if pw_dqw_enabled:
+            pw_lw_vel_slots = frame_offsets + int(pitch_wheel_settings.get("left_wheel_vel_index", 20))
+            pw_rw_vel_slots = frame_offsets + int(pitch_wheel_settings.get("right_wheel_vel_index", 21))
+            pw_dqw_lo, pw_dqw_hi = (float(pitch_wheel_settings["wheel_vel_amplitude_rad_s_range"][0]),
+                                    float(pitch_wheel_settings["wheel_vel_amplitude_rad_s_range"][1]))
+            pw_target_dqw_sq = float(pitch_wheel_settings["target_wheel_vel_wheel_gain"]) ** 2
 
         pw_target_wy_wheel_sq = float(pitch_wheel_settings["target_wy_wheel_gain"]) ** 2
         pw_target_wy_leg_sq = float(pitch_wheel_settings["target_wy_leg_gain"]) ** 2
@@ -355,6 +375,7 @@ def attach_roll_gain_regularization(algorithm, roles, tasks, settings, *, pitch_
         pw_paw_sq_sum = 0.0
         pw_dqh_sq_sum = 0.0
         pw_dqk_sq_sum = 0.0
+        pw_dqw_sq_sum = 0.0
         pw_loss_sum = 0.0
         pw_calls = 0
 
@@ -365,7 +386,7 @@ def attach_roll_gain_regularization(algorithm, roles, tasks, settings, *, pitch_
             nonlocal leg_sq_sum, leg_max_sum, wheel_sq_sum, lr_diff_sq_sum
             nonlocal gy_sq_sum, static_asym_sq_sum, loss_sum, calls
             nonlocal pw_wy_wheel_sq_sum, pw_wy_leg_sq_sum, pw_paw_sq_sum
-            nonlocal pw_dqh_sq_sum, pw_dqk_sq_sum, pw_loss_sum, pw_calls
+            nonlocal pw_dqh_sq_sum, pw_dqk_sq_sum, pw_dqw_sq_sum, pw_loss_sum, pw_calls
 
             run_roll = roll_enabled and eligible_count > 0
             run_pw = pw_enabled and pw_eligible_count > 0
@@ -424,6 +445,12 @@ def attach_roll_gain_regularization(algorithm, roles, tasks, settings, *, pitch_
                         ((pw_lk_vel_slots, pw_joint_vel_scale), (pw_rk_vel_slots, -pw_joint_vel_scale)))
                     chunks.extend((wy_c, wy_s, paw_c, paw_s, dqh_c, dqh_s, dqk_c, dqk_s))
                     sizes.extend((pw_m,) * 8)
+                    if pw_dqw_enabled:
+                        dqw_c, dqw_s, amp_dqw = _add_quadrature_pair(
+                            pw_obs_b, pw_m, pw_f_lo, pw_f_hi, pw_dqw_lo, pw_dqw_hi,
+                            ((pw_lw_vel_slots, pw_joint_vel_scale), (pw_rw_vel_slots, -pw_joint_vel_scale)))
+                        chunks.extend((dqw_c, dqw_s))
+                        sizes.extend((pw_m, pw_m))
 
                 outputs = algorithm.policy.actor(torch.cat(chunks, dim=0)).split(sizes, dim=0)
                 cursor = 0
@@ -485,6 +512,9 @@ def attach_roll_gain_regularization(algorithm, roles, tasks, settings, *, pitch_
                     mu_dqh_c, mu_dqh_s = outputs[cursor + 4], outputs[cursor + 5]
                     mu_dqk_c, mu_dqk_s = outputs[cursor + 6], outputs[cursor + 7]
                     cursor += 8
+                    if pw_dqw_enabled:
+                        mu_dqw_c, mu_dqw_s = outputs[cursor], outputs[cursor + 1]
+                        cursor += 2
 
                     dc_wy, ds_wy = mu_wy_c - pw_mu, mu_wy_s - pw_mu
                     inv_wy_sq = 1.0 / amp_wy.square()
@@ -505,6 +535,11 @@ def attach_roll_gain_regularization(algorithm, roles, tasks, settings, *, pitch_
                         + pw_dqh_scale * (dqh_sq / pw_target_dqh_sq - 1.0).clamp_min(0.0).mean()
                         + pw_dqk_scale * (dqk_sq / pw_target_dqk_sq - 1.0).clamp_min(0.0).mean()
                     )
+                    if pw_dqw_enabled:
+                        dqw_sq = ((mu_dqw_c[:, 4:6] - pw_mu[:, 4:6]).square()
+                                  + (mu_dqw_s[:, 4:6] - pw_mu[:, 4:6]).square()) / amp_dqw.square()
+                        pw_term = pw_term + pw_dqw_scale * (dqw_sq / pw_target_dqw_sq - 1.0).clamp_min(0.0).mean()
+                        pw_dqw_sq_sum += float(dqw_sq.detach().mean().item())
                     pw_loss = pw_weight * pw_term
                     reg_loss = pw_loss if reg_loss is None else reg_loss + pw_loss
 
@@ -548,6 +583,8 @@ def attach_roll_gain_regularization(algorithm, roles, tasks, settings, *, pitch_
             metrics["PitchWheelGainReg/prev_wheel_gain_rms"] = math.sqrt(max(pw_paw_sq_sum / pw_denom, 0.0))
             metrics["PitchWheelGainReg/hip_vel_wheel_gain_rms"] = math.sqrt(max(pw_dqh_sq_sum / pw_denom, 0.0))
             metrics["PitchWheelGainReg/knee_vel_wheel_gain_rms"] = math.sqrt(max(pw_dqk_sq_sum / pw_denom, 0.0))
+            if pw_dqw_enabled:
+                metrics["PitchWheelGainReg/wheel_vel_wheel_gain_rms"] = math.sqrt(max(pw_dqw_sq_sum / pw_denom, 0.0))
             metrics["PitchWheelGainReg/loss"] = pw_loss_sum / pw_denom
         return result
 

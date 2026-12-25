@@ -43,6 +43,7 @@ def reward_names(spec):
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
     body_ringing = tuple(spec.get("body_ringing", {}).get("reward_weights", {}))
     roll_damping = tuple(spec.get("roll_damping", {}).get("reward_weights", {}))
+    wheel_stillness = tuple(spec.get("wheel_stillness", {}).get("reward_weights", {}))
     cornering = tuple(spec.get("cornering", {}).get("reward_weights", {}))
     stability = tuple(spec.get("stability_rewards", {}).get("reward_weights", {}))
     platform = PLATFORM_REWARD_NAMES if "platform" in tasks_for(spec) else ()
@@ -51,7 +52,7 @@ def reward_names(spec):
         platform = STEP_UP_REWARD_NAMES
     return (REWARD_NAMES+sequence+platform
         +tuple(spec.get("terrain_reward_weights", {}))+tuple(spec.get("motion_reward_weights", {}))
-        +oscillation+body_ringing+roll_damping+cornering+stability)
+        +oscillation+body_ringing+roll_damping+wheel_stillness+cornering+stability)
 
 
 def _validate_extensions(spec):
@@ -143,6 +144,9 @@ def validate(spec):
     if "roll_damping" in spec:
         from .roll_damping import validate_roll_damping
         validate_roll_damping(spec["roll_damping"], 1. / spec["feedback_pd_hz"])
+    if "wheel_stillness" in spec:
+        from .wheel_stillness import validate_wheel_stillness
+        validate_wheel_stillness(spec["wheel_stillness"])
     if "fast_forward_jump" in spec:
         fast = spec["fast_forward_jump"]
         low, high = fast["speed_start_m_s"], fast["speed_final_m_s"]

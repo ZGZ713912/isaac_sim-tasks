@@ -29,6 +29,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         self.oscillation = None
         self.body_ringing = None
         self.roll_damping = None
+        self.wheel_stillness = None
         self._roll_damping_side_signs = None
         self.cornering = None
         super().__init__(*args, **kwargs)
@@ -114,6 +115,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                                                       self.step_dt, self.device)
             self._roll_damping_side_signs = mass.new_tensor(
                 [side["axis_y_sign"] for side in self.reset_lookup.sides])
+        if "wheel_stillness" in spec:
+            from .wheel_stillness import WheelStillnessObjectives
+            self.wheel_stillness = WheelStillnessObjectives(spec["wheel_stillness"], self.num_envs, self.feedback_dt,
+                                                            self.step_dt, self.device)
         wheel_names = ("L_link3", "R_link3")
         bodies = {body["name"]: body for body in self.asset.spec["bodies"]}
         collisions = [bodies[name]["collisions"][0] for name in wheel_names]
@@ -487,6 +492,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.body_ringing.reset(env_ids)
         if self.roll_damping is not None:
             self.roll_damping.reset(env_ids)
+        if self.wheel_stillness is not None:
+            self.wheel_stillness.reset(env_ids)
         if self.cornering is not None:
             self.cornering.reset(env_ids)
         if self.flat_position_hold is not None:
@@ -535,6 +542,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.roll_damping.begin_interval(
                 self.command, self.height_cmd, raw_legs, self._roll_damping_side_signs)
             if self.body_ringing is None:
+                self._ringing_jump_active = self.task_schedule.reference(self._mixed_age())["active"]
+        if self.wheel_stillness is not None:
+            self.wheel_stillness.begin_interval(
+                self.command, self.height_cmd, actions[:, 4:6])
+            if self.body_ringing is None and self.roll_damping is None:
                 self._ringing_jump_active = self.task_schedule.reference(self._mixed_age())["active"]
         if self._mixed_enabled():
             self.jump_observer.begin_interval()
@@ -704,7 +716,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         super()._apply_action()
         if self.scan is not None:
             self.scan.apply(self._mixed_age(physics=True), getattr(self, "_mixed_update", 0))
-        if (self.body_ringing is not None or self.roll_damping is not None) and (self.port_physics_calls-1) % self.feedback_substeps == 0:
+        if (self.body_ringing is not None or self.roll_damping is not None or self.wheel_stillness is not None) and (self.port_physics_calls-1) % self.feedback_substeps == 0:
             self._observe_body_ringing()
 
     def _observe_body_ringing(self):
@@ -730,9 +742,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.body_ringing.observe(signal, force_z, ready)
         if self.roll_damping is not None:
             self.roll_damping.observe(data.root_ang_vel_b[:, 0], force_z, ready)
+        if self.wheel_stillness is not None:
+            self.wheel_stillness.observe(self.motor_effort[:, 2::3], force_z, ready)
 
     def _observe_motor_request(self, velocity, wheel_target, enabled):
-        if self.body_ringing is not None or self.roll_damping is not None:
+        if self.body_ringing is not None or self.roll_damping is not None or self.wheel_stillness is not None:
             self._ringing_motor_enabled = enabled
         if self.cornering is None and self.oscillation is None:
             return
@@ -786,6 +800,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             terms.update(self.body_ringing.reward_terms())
         if self.roll_damping is not None:
             terms.update(self.roll_damping.reward_terms())
+        if self.wheel_stillness is not None:
+            terms.update(self.wheel_stillness.reward_terms())
         if (spin_cfg := (self.cfg.port_mixed_spec or {}).get("spin_curriculum")) is not None:
             if "track_ang_vel_z_square" in terms:
                 terms["track_ang_vel_z_square"] = terms["track_ang_vel_z_square"].clamp_max(
@@ -930,6 +946,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             self.body_ringing.record(~self._numerical_safety_reset_buf)
         if self.roll_damping is not None:
             self.roll_damping.record(~self._numerical_safety_reset_buf)
+        if self.wheel_stillness is not None:
+            self.wheel_stillness.record(~self._numerical_safety_reset_buf)
         if self.cornering is not None:
             self.cornering.record(~self._numerical_safety_reset_buf)
         if getattr(self.cfg,"port_motion",None) is not None:

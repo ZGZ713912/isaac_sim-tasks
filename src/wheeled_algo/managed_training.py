@@ -149,7 +149,7 @@ class WheelbipeSession(ManagedSession):
         controller_init.write_text("")
         pins.append(file_pin(controller_init))
         spec = dict(protocol=PROTOCOL, kind=KIND, name=name or root.name,
-                    architecture=("Wheelbipe175->6 / RSL-PPO" if _option(arguments,"--training-profile") in ("foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20", "foundation-jump-v23", "foundation-jump-v24", "foundation-jump-v25", "foundation-jump-v28", "foundation-jump-v29", "foundation-jump-v30", "foundation-jump-v31", "foundation-jump-v32", "foundation-jump-v33", "foundation-jump-v34", "foundation-jump-v35")
+                    architecture=("Wheelbipe175->6 / RSL-PPO" if _option(arguments,"--training-profile") in ("foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20", "foundation-jump-v23", "foundation-jump-v24", "foundation-jump-v25", "foundation-jump-v28", "foundation-jump-v29", "foundation-jump-v30", "foundation-jump-v31", "foundation-jump-v32", "foundation-jump-v33", "foundation-jump-v34", "foundation-jump-v35", "foundation-jump-v36")
                                   else "Wheelbipe35->6 / RSL-PPO"), source=str(source), script=str(script),
                     python=executable, supervisor_python=sys.executable,
                     training_args=arguments, updates=int(updates), num_envs=int(envs), seed=int(seed),
