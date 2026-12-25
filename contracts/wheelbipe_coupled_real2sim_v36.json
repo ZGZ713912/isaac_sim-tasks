@@ -201,7 +201,7 @@
     }
   },
   "changes": [
-    "Switch to contracts/wheelbipe_real2sim_v36.json, widening shared-bus CAN0 wheel_ground_dynamics DR (extra_actuation_delay_ms [0.5, 10.0] ms, torque_time_constant_ms [1.0, 5.0] ms, feedback_age_ms [1.0, 5.0] ms) to cover real-robot 5-15 ms grounded wheel lag while preserving healthy 2026-12-18 bench nominals.",
+    "Use contracts/wheelbipe_real2sim_v36.json with V34-aligned shared-bus CAN0 wheel_ground_dynamics DR (extra_actuation_delay_ms [0.5, 7.5] ms, torque_time_constant_ms [1.0, 4.0] ms, feedback_age_ms [1.0, 4.5] ms) while preserving healthy 2026-12-18 bench nominals.",
     "Close the 18-26 Hz 50 Hz-policy Nyquist blind spot across all three anti-jitter layers: extend body_ringing high band from [5.5, 18.0] to [5.5, 28.0] Hz (wheel_common_ringing -0.85 -> -1.10), extend oscillation band from [6, 14] to [6, 28] Hz, and extend pitch_wheel_gain_regularization from [9.0, 18.0] to [9.0, 24.5] Hz.",
     "Tighten autoregressive prev_wheel -> wheel gain cap (0.75 -> 0.55, loss_scale 1.5 -> 2.0) and add symmetric wheel_vel -> wheel high-frequency gain hinge (target_wheel_vel_wheel_gain = 0.05 raw/(rad/s), i.e., 0.5 in v_target/v_meas, loss_scale = 1.5, weight = 0.008) in pitch_wheel_gain_regularization.",
     "Add WheelStillnessObjectives (still_wheel_action_rate = -0.50 and policy-step 2nd-difference still_wheel_torque_smoothness = -0.50) active only on supported ordinary standstill/low-speed commands (linear taper to zero by |vx_cmd|=0.25 m/s or |wz_cmd|=0.35 rad/s), raise global action_smoothness_wheel from -0.02 to -0.04, and log WheelStillness/{eligible_steps,wheel_action_delta_rms,wheel_torque_d2_rms_nm} to TensorBoard.",
