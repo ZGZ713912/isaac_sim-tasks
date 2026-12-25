@@ -37,20 +37,20 @@ class WheelAntiJitterV36Test(unittest.TestCase):
         self.assertNotIn("wheel_stillness", v35)
         self.assertNotIn("target_wheel_vel_wheel_gain", v35["pitch_wheel_gain_regularization"])
 
-        # V36 loads independent real2sim v36 contract with widened grounded wheel lag DR.
+        # V36 loads independent real2sim v36 contract aligned to V34 grounded wheel lag DR.
         self.assertEqual(v36["schema"], "wheelbipe-coupled-real2sim-v36")
         self.assertEqual(v36["base_profile"], "foundation-jump-v35")
         self.assertEqual(v36["real2sim"], "contracts/wheelbipe_real2sim_v36.json")
         r2s = real2sim.load(v36["real2sim"])
         wg = r2s["wheel_ground_dynamics"]
         self.assertTrue(wg["shared_bus_delay"])
-        self.assertEqual(wg["extra_actuation_delay_ms"]["range"], [0.5, 10.0])
-        self.assertEqual(wg["torque_time_constant_ms"]["range"], [1.0, 5.0])
-        self.assertEqual(wg["feedback_age_ms"]["range"], [1.0, 5.0])
+        self.assertEqual(wg["extra_actuation_delay_ms"]["range"], [0.5, 7.5])
+        self.assertEqual(wg["torque_time_constant_ms"]["range"], [1.0, 4.0])
+        self.assertEqual(wg["feedback_age_ms"]["range"], [1.0, 4.5])
         dyn = real2sim.WheelGroundDynamics(r2s, 256, torch.device("cpu"), 0.005, 1.0)
         summary = dyn.summary()
-        self.assertGreater(summary["extra_actuation_delay_ms"][2], 8.0)
-        self.assertGreater(summary["torque_time_constant_ms"][2], 4.2)
+        self.assertGreater(summary["extra_actuation_delay_ms"][2], 6.0)
+        self.assertGreater(summary["torque_time_constant_ms"][2], 3.5)
 
         # V36 closes the 18-26 Hz Nyquist blind spot across all three layers.
         self.assertEqual(v36["body_ringing"]["bands_hz"], [[1.0, 5.5], [5.5, 28.0]])

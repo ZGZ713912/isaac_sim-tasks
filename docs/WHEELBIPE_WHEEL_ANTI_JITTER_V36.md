@@ -4,14 +4,15 @@
 
 ## 问题根因（V33 实车静止站立日志与 V34/V35 盲区）
 
-1. **实车着地轮端滞后**：V33 静止站立日志中 `tau_meas[k] = 0.67 * tau_cmd[k-1] + 0.15 * tau_cmd[k-2]`（$R^2 = 0.989$），轮端力矩实际响应滞后约 5 ms、叠加反馈与策略排队后全环路滞后可达 10–15 ms；V33 所用 `wheelbipe_real2sim_v29.json` 轮端延迟上界仅 `2.5 ms`，V34 虽已拓宽至 `7.5 ms` + `tau 4.0 ms`，仍有进一步覆盖至 15 ms 轮侧滞后的空间。
+1. **实车着地轮端滞后**：V33 静止站立日志（5 ms 采样）连续时间 ZOH 拟合得到 `Td + tau ≈ 3.3–3.6 ms`（例如 `Td = 0.5 ms, tau = 2.8–3.1 ms`, $R^2 = 0.989$），反馈年龄中位数仅 `~0.02 ms`；V34 的 `wheel_ground_dynamics` 范围（`extra_actuation_delay_ms [0.5, 7.5] ms`、`tau [1.0, 4.0] ms`、`feedback_age [1.0, 4.5] ms`）已足够覆盖该实测滞后。
 2. **V34/V35 存在 18–26 Hz Nyquist 频段盲区**：V33 实测站立轮端目标与力矩颤振峰位于 `18.7–26.6 Hz`（50 Hz 策略逐帧反号，`Autocorr(Δv_target, lag=1) = -0.749`，高站位 `h=0.42 m` 甚至触及 `±4.5 Nm` 力矩帽），而 V34/V35 的 `oscillation`（`6–14 Hz`）、`body_ringing`（`5.5–18.0 Hz`）与 `pitch_wheel_gain_regularization`（`9–18 Hz`）上界全部截止在 18 Hz 以下。
 3. **缺少 `wheel_vel -> wheel` 高频反馈通道约束与静止/低速专用轮端平滑惩罚**：V33 回归显示 `v_target` 同时受 `prev_wheel (-0.94)` 与 `v_wheel (+1.06)` 强烈高频驱动，而 V34/V35 的 `pitch_wheel_gain_regularization` 未包含 `wheel_vel -> wheel` 通道，且全局 `action_smoothness_wheel = -0.02` 在静止段偏弱、`torque_smoothness_wheel` 未启用。
 
 ## V36 改动（通过 `contracts/wheelbipe_coupled_real2sim_v36.json` 启用）
 
-1. **拓宽共模总线着地轮延迟/时间常数 DR（`contracts/wheelbipe_real2sim_v36.json`）**：
-   - 保留 2026-12-18 健康台架标称值（`0.9 / 1.45 / 2.1 ms`），将 `wheel_ground_dynamics` 的 `extra_actuation_delay_ms` 拓宽至 `[0.5, 10.0] ms`、`torque_time_constant_ms` 拓宽至 `[1.0, 5.0] ms`、`feedback_age_ms` 拓宽至 `[1.0, 5.0] ms`，保留 `shared_bus_delay: true` 与 `per_wheel_delay_jitter_ms: 0.5`。
+1. **对齐 V34 的共模总线着地轮延迟/时间常数 DR（`contracts/wheelbipe_real2sim_v36.json`）**：
+   - 保留 2026-12-18 健康台架标称值（`0.9 / 1.45 / 2.1 ms`）与共模总线 `shared_bus_delay: true`、`per_wheel_delay_jitter_ms: 0.5`；
+   - `wheel_ground_dynamics` 与 V34 保持一致：`extra_actuation_delay_ms ∈ [0.5, 7.5] ms`、`torque_time_constant_ms ∈ [1.0, 4.0] ms`、`feedback_age_ms ∈ [1.0, 4.5] ms`。
 2. **全链路闭合 18–26 Hz Nyquist 盲区**：
    - `body_ringing_overrides`：高频带由 `[5.5, 18.0]` 扩至 `[5.5, 28.0] Hz`，`wheel_common_ringing` 由 `-0.85` 加强至 `-1.10`；
    - `oscillation_overrides`：`band_hz` 由 `[6, 14]` 扩至 `[6, 28] Hz`；
