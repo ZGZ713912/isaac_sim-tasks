@@ -1,6 +1,6 @@
 {
   "schema": "wheelbipe-real2sim-v29-v1",
-  "scope": "V36 wheel anti-jitter real2sim contract extending V34: retains all 2026-12-14 leg/gas-spring fits, 23.0 kg / -0.3 cm CoM, 2026-12-18 bench nominals and CAD IMU EKF, and further widens shared-bus CAN0 wheel_ground_dynamics actuation delay [0.5, 10.0] ms, torque time constant [1.0, 5.0] ms, and feedback age [1.0, 5.0] ms to cover real-robot grounded wheel lag up to 15 ms.",
+  "scope": "V36 wheel anti-jitter real2sim contract aligned to V34 wheel_ground_dynamics DR: retains all 2026-12-14 leg/gas-spring fits, 23.0 kg / -0.3 cm CoM, 2026-12-18 bench nominals, CAD IMU EKF, and V34 shared-bus CAN0 wheel_ground_dynamics ranges (extra_actuation_delay_ms [0.5, 7.5] ms, torque_time_constant_ms [1.0, 4.0] ms, feedback_age_ms [1.0, 4.5] ms).",
   "physics_dt_s": 0.005,
   "symmetrize_coupled_plant": false,
   "coupled_leg_plant": {
@@ -11,9 +11,9 @@
     "source_segments": [
       "model/leg_joint_20261214/bench_source.json (2026-12-14 horizontal + vertical joint leg/gas-spring fit)",
       "RMCS latency_id_20261218 (2026-12-18 bench, remote:/tmp/latency_id_can32026-12-17_19-20-00): D1+D2 policy->200Hz PD p50 5.06 ms, leg downlink comm 0.31 ms + DM8009 pure Td [2.85, 4.35, 4.35, 4.60] ms (mean 4.04 ms) and tau [8.20, 10.51, 10.51, 10.51] ms, leg uplink u23+u4 p50 1.59 ms, bmi088_gyro_ekf_total_p50 3.06 ms, M3508 wheel downlink comm 0.42 ms + pure Td 0.48 ms and tau 1.45 ms",
-      "V33 standing real-robot telemetry (2026-12-25): grounded M3508 tau_meas[k] = 0.67*tau_cmd[k-1] + 0.15*tau_cmd[k-2] (R^2=0.989) with 18.7-26.6 Hz 50 Hz-policy Nyquist wheel chatter"
+      "V33 standing real-robot telemetry (2026-12-25): continuous-time ZOH fit Td+tau ~ 3.3-3.6 ms (e.g. Td=0.5 ms, tau=2.8-3.1 ms, R^2=0.989), feedback_age median ~0.02 ms; 18.7-26.6 Hz chatter is primarily a 50 Hz-policy Nyquist limit cycle"
     ],
-    "basis": "2026-12-18 unloaded bench nominals preserved with widened grounded wheel_ground_dynamics DR (extra_actuation_delay_ms up to 10.0 ms, torque_time_constant_ms up to 5.0 ms, feedback_age_ms up to 5.0 ms) covering observed 5-15 ms real-robot grounded wheel lag."
+    "basis": "2026-12-18 unloaded bench nominals preserved with V34 shared-bus wheel_ground_dynamics DR (extra_actuation_delay_ms [0.5, 7.5] ms, torque_time_constant_ms [1.0, 4.0] ms, feedback_age_ms [1.0, 4.5] ms), which already covers observed ~3.3-4.0 ms standing and ~7.7-8.7 ms spinning grounded wheel lag."
   },
   "leg_feedback": {
     "real_parameters": {
@@ -104,7 +104,7 @@
       "nominal": 0.9,
       "range": [
         0.5,
-        10.0
+        7.5
       ]
     },
     "torque_deadband_nm": {
@@ -116,19 +116,19 @@
     },
     "shared_bus_delay": true,
     "per_wheel_delay_jitter_ms": 0.5,
-    "basis": "2026-12-18 M3508 bench nominals retained (0.9/1.45/2.1 ms) with V36 widened shared-bus CAN0 0x200 delay DR (extra_actuation_delay_ms up to 10.0 ms, torque_time_constant_ms up to 5.0 ms, feedback_age_ms up to 5.0 ms, +/-0.5 ms per-wheel jitter) covering observed real-robot 5-15 ms grounded wheel actuation/ESC lag without shifting healthy nominal anchors.",
+    "basis": "Aligned to V34: 2026-12-18 M3508 bench nominals retained (0.9/1.45/2.1 ms) with shared-bus CAN0 0x200 delay DR (extra_actuation_delay_ms up to 7.5 ms, tau up to 4.0 ms, feedback_age up to 4.5 ms, +/-0.5 ms per-wheel jitter).",
     "torque_time_constant_ms": {
       "nominal": 1.45,
       "range": [
         1.0,
-        5.0
+        4.0
       ]
     },
     "feedback_age_ms": {
       "nominal": 2.1,
       "range": [
         1.0,
-        5.0
+        4.5
       ]
     }
   },
