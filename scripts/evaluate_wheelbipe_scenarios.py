@@ -57,10 +57,10 @@ def main():
     a = p.parse_args()
     no_platform_profiles = ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", *FLAT_MOTION_PROFILES)
     step_up_profiles = ("foundation-jump-v15", "foundation-jump-v20")
-    if a.suite == "fast_jump" and a.training_profile not in ("foundation-jump-v34", "foundation-jump-v35"):
-        p.error("fast_jump requires foundation-jump-v34 or foundation-jump-v35")
-    if a.suite in ("jump_retention", "height_jump", "low_standup") and a.training_profile not in ("foundation-jump-v28", "foundation-jump-v29", "foundation-jump-v30", "foundation-jump-v31", "foundation-jump-v32", "foundation-jump-v33", "foundation-jump-v34", "foundation-jump-v35"):
-        p.error(f"{a.suite} requires a V28 through V35 profile")
+    if a.suite == "fast_jump" and a.training_profile not in ("foundation-jump-v34", "foundation-jump-v35", "foundation-jump-v36"):
+        p.error("fast_jump requires foundation-jump-v34, foundation-jump-v35, or foundation-jump-v36")
+    if a.suite in ("jump_retention", "height_jump", "low_standup") and a.training_profile not in ("foundation-jump-v28", "foundation-jump-v29", "foundation-jump-v30", "foundation-jump-v31", "foundation-jump-v32", "foundation-jump-v33", "foundation-jump-v34", "foundation-jump-v35", "foundation-jump-v36"):
+        p.error(f"{a.suite} requires a V28 through V36 profile")
     if a.suite == "step_up" and a.training_profile not in step_up_profiles:
         p.error("The chassis-first step-up suite requires foundation-jump-v15 or foundation-jump-v20")
     if a.suite == "balls" and a.training_profile in RIGID_PROFILES:
