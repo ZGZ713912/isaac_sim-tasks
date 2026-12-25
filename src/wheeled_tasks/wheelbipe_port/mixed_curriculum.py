@@ -40,6 +40,8 @@ def reward_names(spec):
         sequence += ("jump_high_clearance", "jump_milestones", "jump_recovery", "jump_landing_stability", "jump_intent_cost")
         if "crouch_course" in spec["jump"]["active_sequence"]:
             sequence += ("jump_crouch_stability",)
+        if "push_course" in spec["jump"]["active_sequence"]:
+            sequence += ("jump_push_force",)
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
     body_ringing = tuple(spec.get("body_ringing", {}).get("reward_weights", {}))
     roll_damping = tuple(spec.get("roll_damping", {}).get("reward_weights", {}))
@@ -231,6 +233,17 @@ def validate(spec):
                 or float(cp["extra_seconds_per_m"]) < 0.
                 or not isinstance(cp.get("hold_below_crouch", True), bool)):
             raise ValueError("Invalid crouch_profile")
+    if (push_h := j.get("push_height_target_m")) is not None:
+        h_max = max(row["height_range_m"][1] for row in spec["phases"])
+        if (not isinstance(push_h, (int, float)) or isinstance(push_h, bool)
+                or not math.isfinite(float(push_h))
+                or not float(j["release_height_m"]) <= float(push_h) <= h_max + 1.e-6):
+            raise ValueError("Invalid jump.push_height_target_m")
+    if (mc := j.get("mastery_curriculum")) is not None:
+        validate_mastery_curriculum(mc)
+    if (je := spec.get("jump_exploration")) is not None:
+        from .jump_exploration import validate_jump_exploration
+        validate_jump_exploration(je)
     if "pre_jump_reset_to_height" in j and not isinstance(j["pre_jump_reset_to_height"], bool):
         raise ValueError("Invalid pre_jump_reset_to_height")
     if (x_off := j.get("air_alignment_x_offset_m")) is not None:
@@ -342,6 +355,169 @@ def step_profile(rise, spec):
                 to_apex=raise_s+hold_s+crouch_s+push+release_v/9.81)
 
 
+def validate_mastery_curriculum(mc):
+    if not isinstance(mc, dict):
+        raise ValueError("jump.mastery_curriculum must be a dict")
+    for key in ("tau_episodes", "min_episodes"):
+        if not math.isfinite(float(mc.get(key, 0.))) or float(mc[key]) <= 0.:
+            raise ValueError("Invalid mastery_curriculum." + key)
+    for key in ("min_update", "hold_updates", "stage1_ramp_updates", "stage2_ramp_updates"):
+        val = mc.get(key)
+        if type(val) is not int or val < (0 if key == "min_update" else 1):
+            raise ValueError("Invalid mastery_curriculum." + key)
+    for key in ("stage1_flown_min", "stage2_tuck_min", "stage2_basic_success_min", "stage2_min_stage1_progress"):
+        val = float(mc.get(key, -1.))
+        if not math.isfinite(val) or not 0. <= val <= 1.:
+            raise ValueError("Invalid mastery_curriculum." + key)
+    vz_min = float(mc.get("stage1_release_vz_min", -1.))
+    if not math.isfinite(vz_min) or not 0. <= vz_min <= 4.0:
+        raise ValueError("Invalid mastery_curriculum.stage1_release_vz_min")
+    fb = mc.get("stage2_fallback_updates")
+    if fb is not None and (type(fb) is not int or fb < 1):
+        raise ValueError("Invalid mastery_curriculum.stage2_fallback_updates")
+    return mc
+
+
+class JumpMasteryState:
+    """Episode-count-weighted mastery gate for progressive active-jump curriculum."""
+
+    def __init__(self, cfg, *, evaluation=False):
+        self.cfg = validate_mastery_curriculum(cfg)
+        self.evaluation = bool(evaluation)
+        self.completed_total = 0.0
+        self.flown_ema = 0.0
+        self.release_vz_ema = 0.0
+        self.tuck_held_ema = 0.0
+        self.basic_success_ema = 0.0
+        self.stage = 2 if self.evaluation else 0
+        self.stage1_streak = 0
+        self.stage2_streak = 0
+        self.stage1_unlock_update = 0 if self.evaluation else None
+        self.stage2_unlock_update = 0 if self.evaluation else None
+        self.stage1_progress = 1.0 if self.evaluation else 0.0
+        self.stage2_progress = 1.0 if self.evaluation else 0.0
+        self._prev = dict(completed=0.0, flown=0.0, release_vz=0.0, tuck_held=0.0, succeeded=0.0)
+
+    def observe_totals(self, update: int, totals_jump: dict | None):
+        if self.evaluation or not totals_jump:
+            return
+        cur = {
+            k: float(totals_jump[k].item() if isinstance(totals_jump[k], torch.Tensor) else totals_jump[k])
+            for k in ("completed", "flown", "release_vz", "tuck_held", "succeeded")
+            if k in totals_jump
+        }
+        if "completed" not in cur:
+            return
+        d_comp = max(0.0, cur["completed"] - self._prev["completed"])
+        d_flown = max(0.0, cur.get("flown", 0.0) - self._prev["flown"])
+        d_vz = max(0.0, cur.get("release_vz", 0.0) - self._prev["release_vz"])
+        d_tuck = max(0.0, cur.get("tuck_held", 0.0) - self._prev["tuck_held"])
+        d_succ = max(0.0, cur.get("succeeded", 0.0) - self._prev["succeeded"])
+        for k, val in cur.items():
+            self._prev[k] = val
+
+        tau = float(self.cfg["tau_episodes"])
+        if d_comp > 0.0:
+            self.completed_total += d_comp
+            w = 1.0 - math.exp(-d_comp / tau)
+            self.flown_ema = (1.0 - w) * self.flown_ema + w * (d_flown / d_comp)
+            self.tuck_held_ema = (1.0 - w) * self.tuck_held_ema + w * (d_tuck / d_comp)
+            self.basic_success_ema = (1.0 - w) * self.basic_success_ema + w * (d_succ / d_comp)
+        if d_flown > 0.0:
+            wf = 1.0 - math.exp(-d_flown / max(0.5 * tau, 1.0))
+            self.release_vz_ema = (1.0 - wf) * self.release_vz_ema + wf * (d_vz / d_flown)
+
+        hold = int(self.cfg["hold_updates"])
+        if self.stage == 0:
+            ready1 = (
+                update >= int(self.cfg["min_update"])
+                and self.completed_total >= float(self.cfg["min_episodes"])
+                and self.flown_ema >= float(self.cfg["stage1_flown_min"])
+                and self.release_vz_ema >= float(self.cfg["stage1_release_vz_min"])
+            )
+            self.stage1_streak = (self.stage1_streak + 1) if ready1 else max(0, self.stage1_streak - 1)
+            if self.stage1_streak >= hold:
+                self.stage = 1
+                self.stage1_unlock_update = int(update)
+        if self.stage >= 1 and self.stage1_unlock_update is not None:
+            self.stage1_progress = min(
+                max((update - self.stage1_unlock_update) / float(self.cfg["stage1_ramp_updates"]), 0.0), 1.0)
+        if self.stage == 1:
+            ready2 = (
+                self.stage1_progress >= float(self.cfg["stage2_min_stage1_progress"])
+                and self.tuck_held_ema >= float(self.cfg["stage2_tuck_min"])
+                and self.basic_success_ema >= float(self.cfg["stage2_basic_success_min"])
+            )
+            fb = self.cfg.get("stage2_fallback_updates")
+            if (not ready2 and fb is not None and self.stage1_unlock_update is not None
+                    and (update - self.stage1_unlock_update) >= int(fb)
+                    and self.flown_ema >= 0.85 and self.tuck_held_ema >= 0.35):
+                ready2 = True
+            self.stage2_streak = (self.stage2_streak + 1) if ready2 else max(0, self.stage2_streak - 1)
+            if self.stage2_streak >= hold:
+                self.stage = 2
+                self.stage2_unlock_update = int(update)
+        if self.stage >= 2 and self.stage2_unlock_update is not None:
+            self.stage2_progress = min(
+                max((update - self.stage2_unlock_update) / float(self.cfg["stage2_ramp_updates"]), 0.0), 1.0)
+
+    def stage_row_index(self, num_stages: int) -> int:
+        if num_stages <= 1 or self.stage == 0:
+            return 0
+        if self.stage == 1:
+            return 1 if self.stage1_progress < 0.5 else min(2, num_stages - 1)
+        return min(3, num_stages - 1) if self.stage2_progress < 0.5 else (num_stages - 1)
+
+    def strict_push(self) -> float:
+        return 0.5 * self.stage1_progress + 0.5 * min(self.stage2_progress / 0.7, 1.0)
+
+    def fast_jump_progress(self) -> float:
+        if self.stage < 2 or self.stage2_progress < 0.25:
+            return 0.0
+        return min(max((self.stage2_progress - 0.25) / 0.75, 0.0), 1.0)
+
+    def high_jump_progress(self) -> float:
+        if self.stage < 2 or self.stage2_progress < 0.35:
+            return 0.0
+        return min(max((self.stage2_progress - 0.35) / 0.65, 0.0), 1.0)
+
+    def state_dict(self) -> dict:
+        return dict(
+            completed_total=self.completed_total, flown_ema=self.flown_ema,
+            release_vz_ema=self.release_vz_ema, tuck_held_ema=self.tuck_held_ema,
+            basic_success_ema=self.basic_success_ema, stage=self.stage,
+            stage1_streak=self.stage1_streak, stage2_streak=self.stage2_streak,
+            stage1_unlock_update=self.stage1_unlock_update, stage2_unlock_update=self.stage2_unlock_update,
+            stage1_progress=self.stage1_progress, stage2_progress=self.stage2_progress,
+            prev=dict(self._prev),
+        )
+
+    def load_state_dict(self, state: dict):
+        if self.evaluation:
+            return
+        for key in ("completed_total", "flown_ema", "release_vz_ema", "tuck_held_ema",
+                    "basic_success_ema", "stage1_progress", "stage2_progress"):
+            setattr(self, key, float(state[key]))
+        for key in ("stage", "stage1_streak", "stage2_streak"):
+            setattr(self, key, int(state[key]))
+        self.stage1_unlock_update = None if state["stage1_unlock_update"] is None else int(state["stage1_unlock_update"])
+        self.stage2_unlock_update = None if state["stage2_unlock_update"] is None else int(state["stage2_unlock_update"])
+        self._prev = {k: float(v) for k, v in state["prev"].items()}
+
+    def metrics(self) -> dict:
+        return {
+            "JumpCurriculum/stage": float(self.stage),
+            "JumpCurriculum/stage1_progress": float(self.stage1_progress),
+            "JumpCurriculum/stage2_progress": float(self.stage2_progress),
+            "JumpCurriculum/flown_ema": float(self.flown_ema),
+            "JumpCurriculum/release_vz_ema_m_s": float(self.release_vz_ema),
+            "JumpCurriculum/tuck_held_ema": float(self.tuck_held_ema),
+            "JumpCurriculum/basic_success_ema": float(self.basic_success_ema),
+            "JumpCurriculum/stage1_streak": float(self.stage1_streak),
+            "JumpCurriculum/stage2_streak": float(self.stage2_streak),
+        }
+
+
 class TaskSchedule:
     """One fixed task per lane; resets cannot overwrite another task's quota."""
     def __init__(self, count, device, seed, spec):
@@ -398,6 +574,10 @@ class TaskSchedule:
             self.standup_pitch_rad = torch.zeros(count, device=device)
             self.standup_immediate = torch.zeros(count, device=device, dtype=torch.bool)
         self.update = 0
+        self.mastery = (
+            JumpMasteryState(spec["jump"]["mastery_curriculum"], evaluation=bool(spec.get("evaluation")))
+            if "mastery_curriculum" in spec["jump"] else None
+        )
         self.has_platform = "platform" in self.tasks
         self.step_up = "step_up" in spec.get("platform", {})
         if self.has_platform:
@@ -457,6 +637,8 @@ class TaskSchedule:
         moving = self.spec["jump"].get("moving_jump")
         if not moving:
             return 1.
+        if self.mastery is not None:
+            return self.mastery.stage2_progress
         return min(max((self.update-moving["start_update"])/
             (moving["full_update"]-moving["start_update"]), 0.), 1.)
 
@@ -484,19 +666,24 @@ class TaskSchedule:
     def reset(self, ids, update):
         j = self.spec["jump"]
         self.update = update
-        progress = min(max(update/j["difficulty_full_update"], 0.), 1.)
+        progress = (self.mastery.stage1_progress if self.mastery is not None
+                    else min(max(update/j["difficulty_full_update"], 0.), 1.))
         def sample(key):
             low, high = [a+(b-a)*progress for a, b in zip(j[key+"_start_m"], j[key+"_final_m"])]
             return low+(high-low)*self.random(len(ids))
         self.apex[ids] = sample("apex")
         if high := self.spec.get("high_jump"):
             start, end = high["ramp"]
-            fraction = min(1., max(0., (update-start)/(end-start)))
             low, top = high["apex_m"]
             if self.spec.get("evaluation"):
                 chosen = self.apex[ids] >= top-1.e-6
                 fraction = 1.
+            elif self.mastery is not None:
+                active_high = self.mastery.stage >= 2 and self.mastery.stage2_progress >= 0.35
+                fraction = self.mastery.high_jump_progress()
+                chosen = (self.random(len(ids)) < high["fraction"]) & active_high
             else:
+                fraction = min(1., max(0., (update-start)/(end-start)))
                 chosen = (self.random(len(ids)) < high["fraction"]) & (update >= start)
             selected = chosen & self.mask("jump")[ids]
             self.high_jump[ids] = selected
@@ -511,16 +698,23 @@ class TaskSchedule:
             self.spin_course.reset(ids)
         self.pre_jump_height[ids] = j["standing_height_m"]
         if (pre_range := j.get("pre_jump_height_range_m")) is not None:
-            start_u = j.get("pre_jump_height_start_update", 0)
-            if update >= start_u:
+            if self.mastery is not None:
+                pre_enabled = self.mastery.stage >= 1
+                frac = self.mastery.stage1_progress
+            else:
+                start_u = j.get("pre_jump_height_start_update", 0)
+                pre_enabled = update >= start_u
+                if (full_u := j.get("pre_jump_height_full_update")) is not None and full_u > start_u:
+                    frac = min(max((update - start_u) / (full_u - start_u), 0.), 1.)
+                else:
+                    frac = 1.
+            if pre_enabled:
                 jump_ids = ids[self.mask("jump")[ids]]
                 if len(jump_ids):
                     p_lo, p_hi = pre_range
-                    if (full_u := j.get("pre_jump_height_full_update")) is not None and full_u > start_u:
-                        frac = min(max((update - start_u) / (full_u - start_u), 0.), 1.)
-                        stand = j["standing_height_m"]
-                        p_lo = stand + (p_lo - stand) * frac
-                        p_hi = stand + (p_hi - stand) * frac
+                    stand = j["standing_height_m"]
+                    p_lo = stand + (p_lo - stand) * frac
+                    p_hi = stand + (p_hi - stand) * frac
                     sampled = p_lo + (p_hi - p_lo) * self.random(len(jump_ids))
                     if (hs := j.get("pre_jump_height_sampling")) is not None and not self.spec.get("evaluation"):
                         draw = self.random(len(jump_ids))
@@ -541,7 +735,8 @@ class TaskSchedule:
         self.handover_duration[ids] = float(j["outcome_seconds"])
         self.post_jump_commands[ids] = 0.
         self.post_jump_height[ids] = j["standing_height_m"]
-        if (pjh := j.get("post_jump_handover")) is not None and not self.spec.get("evaluation"):
+        if ((pjh := j.get("post_jump_handover")) is not None and not self.spec.get("evaluation")
+                and (self.mastery is None or self.mastery.stage >= 1)):
             jump_ids = ids[self.mask("jump")[ids]]
             if len(jump_ids):
                 phase = next(row for row in reversed(self.spec["phases"]) if row["start_update"] <= update)
@@ -641,10 +836,15 @@ class TaskSchedule:
                 return
             self.fast_jump_vx[lanes] = command[0]
         else:
-            start, end = cfg["ramp"]
-            if update < start:
-                return
-            progress = min(1., (update-start)/(end-start))
+            if self.mastery is not None:
+                if self.mastery.stage < 2 or self.mastery.stage2_progress < 0.25:
+                    return
+                progress = self.mastery.fast_jump_progress()
+            else:
+                start, end = cfg["ramp"]
+                if update < start:
+                    return
+                progress = min(1., (update-start)/(end-start))
             low, high = cfg["speed_start_m_s"], cfg["speed_final_m_s"]
             ceiling = low+(high-low)*progress
             lanes = lanes[self.random(len(lanes)) < cfg["fraction"]]
@@ -987,7 +1187,10 @@ class TaskSchedule:
         start_h = self.pre_jump_height
         h = torch.where(crouch, start_h+(crouch_h-start_h)*(3*p.square()-2*p.pow(3)), standing)
         acceleration = release_v/duration
-        h = torch.where(push, crouch_h+.5*acceleration*push_time.square(), h)
+        if (push_h := j.get("push_height_target_m")) is not None:
+            h = torch.where(push, float(push_h), h)
+        else:
+            h = torch.where(push, crouch_h+.5*acceleration*push_time.square(), h)
         if v2:
             h = torch.where(flight, j["release_height_m"], h)
         v = torch.where(push, acceleration*push_time, 0.)
