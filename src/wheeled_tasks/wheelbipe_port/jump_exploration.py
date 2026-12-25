@@ -84,10 +84,10 @@ def attach_jump_exploration(algorithm, env, settings):
         if not active.any():
             return
         dist = policy.distribution
-        std = dist.stddev.clone()
-        leg_std = std[..., :4]
-        std[..., :4] = torch.where(active[..., None], leg_std.clamp_min(floor), leg_std)
-        policy.distribution = torch.distributions.Normal(dist.mean, std)
+        std = dist.stddev
+        leg_std = torch.where(active[..., None], std[..., :4].clamp_min(floor), std[..., :4])
+        std_eff = torch.cat((leg_std, std[..., 4:]), dim=-1)
+        policy.distribution = torch.distributions.Normal(dist.mean, std_eff)
 
     policy.update_distribution = wrapped_update_distribution
 

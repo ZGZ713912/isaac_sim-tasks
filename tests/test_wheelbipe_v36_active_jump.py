@@ -210,10 +210,12 @@ class ActiveJumpV36Test(unittest.TestCase):
         class _DummyPolicy:
             is_recurrent = False
             def __init__(self):
-                self.std = torch.full((6,), 0.08)
+                self.std = torch.nn.Parameter(torch.full((6,), 0.08))
+                self.mean_layer = torch.nn.Linear(175, 6, bias=False)
+                torch.nn.init.zeros_(self.mean_layer.weight)
                 self.distribution = None
             def update_distribution(self, obs):
-                mean = torch.zeros((obs.shape[0], 6))
+                mean = self.mean_layer(obs)
                 self.distribution = torch.distributions.Normal(mean, self.std.expand_as(mean))
             def act(self, obs):
                 self.update_distribution(obs)
@@ -256,10 +258,15 @@ class ActiveJumpV36Test(unittest.TestCase):
         self.assertTrue(torch.allclose(std[2], torch.full((6,), 0.08)))
         self.assertTrue(torch.allclose(std[3], torch.full((6,), 0.08)))
 
-        # Re-evaluating during PPO update produces identical log_prob (exact on-policy ratio = 1.0).
+        # Re-evaluating during PPO update produces identical log_prob (exact on-policy ratio = 1.0)
+        # AND backpropagates through std and mean with zero in-place autograd errors.
         alg.policy.update_distribution(obs)
         lp_upd = alg.policy.get_actions_log_prob(actions)
         self.assertTrue(torch.allclose(lp_act, lp_upd, atol=1e-6))
+        loss = -lp_upd.mean() - 0.01 * alg.policy.distribution.entropy().mean()
+        loss.backward()
+        self.assertIsNotNone(alg.policy.std.grad)
+        self.assertTrue(torch.isfinite(alg.policy.std.grad).all())
 
         # After update, floor refreshes smoothly as stage1_progress advances.
         env.task_schedule.mastery.stage1_progress = 0.6
