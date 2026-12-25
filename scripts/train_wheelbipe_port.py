@@ -33,7 +33,7 @@ def sha(path):
 def main():
     from wheeled_tasks.wheelbipe_port.training_profile import (
         FLAT_MOTION_PROFILES, FULL_CURRICULUM_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS,
-        RIGID_PROFILES, STEP_UP_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE,
+        RIGID_PROFILES, STEP_UP_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE,
         apply_simulation_clock, physics_frequency, solver_settings, specification,
     )
 
@@ -209,7 +209,7 @@ def main():
             or args.mode != "train" or args.managed_control_dir is None or args.continue_from is not None):
         parser.error("--init-actor-from requires a managed V15 training session")
     args.sampling_backend = args.sampling_backend or (
-        "gpu-compiled" if (args.training_profile in (REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE)
+        "gpu-compiled" if (args.training_profile in (REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE)
             and args.device.startswith("cuda") and args.mode != "evaluate") else "eager")
     if args.sampling_backend == "gpu-compiled":
         # Bound cold-compile workers on shared training hosts; explicit user setting wins.
@@ -540,6 +540,9 @@ def main():
             if getattr(env, "roll_damping", None) is not None:
                 receipt["roll_damping_metrics"] = {tag:float(value)
                     for tag,value in env.roll_damping.take_metrics().items()}
+            if getattr(env, "wheel_stillness", None) is not None:
+                receipt["wheel_stillness_metrics"] = {tag:float(value)
+                    for tag,value in env.wheel_stillness.take_metrics().items()}
             if getattr(env, "cornering", None) is not None:
                 receipt["cornering_metrics"] = {tag:float(value)
                     for tag,value in env.cornering.take_metrics().items()}
@@ -637,6 +640,9 @@ def main():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.roll_damping is not None:
                         for tag, value in env.roll_damping.take_metrics().items():
+                            runner.writer.add_scalar(tag, value, values["it"])
+                    if env.wheel_stillness is not None:
+                        for tag, value in env.wheel_stillness.take_metrics().items():
                             runner.writer.add_scalar(tag, value, values["it"])
                     if env.cornering is not None:
                         for tag, value in env.cornering.take_metrics().items():
