@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from wheeled_tasks.chassis.gas_spring_compensation import GasSpringCompensation, load_compensation
-from wheeled_tasks.chassis.leg_motor_friction import LegMotorFriction, declaration, digest, load
+from wheelleg.hardware.gas_spring import GasSpringCompensation, load_compensation
+from wheelleg.hardware.leg_friction import LegMotorFriction, declaration, digest, load
 
 ROOT = Path(__file__).resolve().parents[1]
 FRICTION = "model/dm_leg_friction_20261110/model.json"
@@ -142,7 +142,7 @@ def test_v11_rejects_a_changed_calibration_binding(component, tmp_path):
 
 
 def test_v11_wheel_response_is_directional_and_uses_200hz_delay_once():
-    from wheeled_tasks.chassis.identified_wheel_response_v210 import IdentifiedWheelResponseV210, WHEEL_NAMES
+    from wheelleg.hardware.wheel_response_v210 import IdentifiedWheelResponseV210, WHEEL_NAMES
 
     spec = real2sim.load(specification("foundation-jump-v11")["real2sim"])
     wheels = IdentifiedWheelResponseV210(2, "cpu", .005, spec["wheel_response"], root=ROOT, dtype=torch.float64)

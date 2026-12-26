@@ -9,9 +9,9 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT/"src"), str(ROOT/"tools")]
+sys.path.insert(0, str(ROOT/"src"))
 import numpy as np
-import full_robot_v202 as geometry
+from wheelleg.hardware import cad_kinematics as geometry
 from wheeled_tasks.wheelbipe_port.model import BUNDLE, TABLE, digest
 
 

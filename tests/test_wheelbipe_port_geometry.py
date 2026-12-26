@@ -7,8 +7,8 @@ import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "src"),str(ROOT / "tools")]
-import full_robot_v202 as geometry
+sys.path.insert(0, str(ROOT / "src"))
+from wheelleg.hardware import cad_kinematics as geometry
 from wheeled_tasks.wheelbipe_port.model import (
     BODY_ALIASES, BUNDLE, JOINT_ALIASES, CollisionSupport, PairedTargets, ResetLookup, authenticate_source,
 )
