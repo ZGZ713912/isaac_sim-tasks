@@ -12,9 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from wheeled_algo import durable_checkpoint as checkpoint
-from wheeled_algo.managed_training import WheelbipeSession
-from wheeled_algo.trainctl_shared.training_control import file_pin, read_json, write_json
+from wheelleg.trainctl import durable_checkpoint as checkpoint
+from wheelleg.trainctl.managed_training import WheelbipeSession
+from wheelleg.trainctl.shared.training_control import file_pin, read_json, write_json
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -246,7 +246,7 @@ def test_unclean_attempt_cannot_replay_from_periodic_checkpoint(tmp_path):
         ["--iterations", "6", "--num-envs", "4", "--seed", "115"])
     attempt = session.root / "attempts/0001-123456abcdef"
     (attempt / "control").mkdir(parents=True)
-    from wheeled_algo.trainctl_shared.training_control import boot_id
+    from wheelleg.trainctl.shared.training_control import boot_id
     write_json(attempt / "request.json", dict(boot_id=boot_id(), token="x", submitted_epoch=0))
     write_json(attempt / "control/request.json", dict(operation="resume", sequence=0))
     write_json(session.root / "current.json", dict(attempt=attempt.name))
@@ -271,7 +271,7 @@ def test_manual_stop_during_released_review_prevents_automatic_restart(tmp_path,
 
 
 def test_shared_release_verifies_checkpoint_before_requesting_stop(tmp_path):
-    from wheeled_algo.trainctl_shared.training_cli import Release
+    from wheelleg.trainctl.shared.training_cli import Release
 
     requests = []
     session = SimpleNamespace(command=requests.append)
@@ -284,7 +284,7 @@ def test_shared_release_verifies_checkpoint_before_requesting_stop(tmp_path):
 
 
 def test_wheelbipe_release_requires_a_payload_pin_before_exit(tmp_path):
-    from wheeled_algo.managed_training import shared_console
+    from wheelleg.trainctl.managed_training import shared_console
 
     console = shared_console()
     requests = []
@@ -300,7 +300,7 @@ def test_wheelbipe_release_requires_a_payload_pin_before_exit(tmp_path):
 
 
 def test_wheelbipe_release_does_not_report_success_for_a_failed_exit(tmp_path):
-    from wheeled_algo.managed_training import shared_console
+    from wheelleg.trainctl.managed_training import shared_console
 
     release = shared_console().Release(SimpleNamespace(root=tmp_path), probe=lambda: None)
     release.stage = "stopping"
@@ -309,7 +309,7 @@ def test_wheelbipe_release_does_not_report_success_for_a_failed_exit(tmp_path):
 
 
 def test_wheelbipe_release_displays_the_real_route_and_quoted_session_path(tmp_path):
-    from wheeled_algo.managed_training import shared_console
+    from wheelleg.trainctl.managed_training import shared_console
     import shlex
 
     root = tmp_path / "session with spaces"
@@ -331,8 +331,8 @@ def _wait(predicate, timeout=25.):
 
 def test_owned_subprocess_release_exit_and_new_process_learning_resume(tmp_path):
     pytest.importorskip("torch")
-    from wheeled_algo.trainctl_shared.training_cli import _run_release
-    from wheeled_algo.trainctl_shared.training_control import process_identity
+    from wheelleg.trainctl.shared.training_cli import _run_release
+    from wheelleg.trainctl.shared.training_control import process_identity
 
     source = _fake_source(tmp_path)
     (source / "scripts/train_wheelbipe_port.py").write_text('''
@@ -340,7 +340,7 @@ import argparse,time
 from pathlib import Path
 from types import SimpleNamespace
 import torch
-from wheeled_algo.managed_training import ManagedWorker,ManagedStop
+from wheelleg.trainctl.managed_training import ManagedWorker,ManagedStop
 p=argparse.ArgumentParser()
 for key in ('iterations','num-envs','seed'):p.add_argument('--'+key,type=int)
 for key in ('output','managed-control-dir','resume'):p.add_argument('--'+key,type=Path)

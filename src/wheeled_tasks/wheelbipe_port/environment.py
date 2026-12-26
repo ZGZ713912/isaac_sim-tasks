@@ -54,7 +54,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         return self.physics_dt*self.feedback_substeps
 
     def __init__(self, cfg, *args, **kwargs):
-        from wheeled_tasks.chassis.identified_wheel_response import IdentifiedWheelResponse
+        from wheelleg.hardware.wheel_response import IdentifiedWheelResponse
 
         if (getattr(cfg, "port_mixed_spec", None) or {}).get("gimbal_scan"):
             from isaaclab.actuators import IdealPDActuatorCfg
@@ -76,7 +76,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self.wheel_speed_quantum = calibration.get("wheel_speed_quantum_rad_s")
         response_class = IdentifiedWheelResponse
         if wheel_settings is not None:
-            from wheeled_tasks.chassis.identified_wheel_response_v210 import IdentifiedWheelResponseV210
+            from wheelleg.hardware.wheel_response_v210 import IdentifiedWheelResponseV210
             from .config import wheel_actuator_properties
 
             response_class = IdentifiedWheelResponseV210
@@ -86,7 +86,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 setattr(wheel, name, value)
             wheel.effort_limit = wheel.effort_limit_sim = response.native_effort_limit
         super().__init__(cfg, *args, **kwargs)
-        from wheeled_tasks.chassis.full_robot_v202 import FullRobotV202
+        from wheelleg.hardware.full_robot_v202 import FullRobotV202
         self.asset = FullRobotV202()
         self.reset_lookup = ResetLookup(self.robot.cad_joint_names,self.device)
         self.collision_support = CollisionSupport(self.robot.cad_joint_names,self.device)
@@ -337,7 +337,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 self._pitch_transfer, amplitude("motor_strength"), self.cfg.seed)
 
     def _wheel_response_readback(self, wheel_ids, added_armature):
-        from wheeled_tasks.chassis.identified_wheel_response import WHEEL_NAMES
+        from wheelleg.hardware.wheel_response import WHEEL_NAMES
 
         view = self.robot.root_physx_view
         armature = torch.as_tensor(view.get_dof_armatures())[:, wheel_ids]
@@ -387,8 +387,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
             self.domain_receipt["real2sim"] = None
             return
         from copy import deepcopy
-        from wheeled_tasks.chassis.gas_spring_compensation import GasSpringCompensation
-        from wheeled_tasks.chassis.leg_motor_friction import LegMotorFriction
+        from wheelleg.hardware.gas_spring import GasSpringCompensation
+        from wheelleg.hardware.leg_friction import LegMotorFriction
         from . import real2sim
         stats = lambda x: [float(x.min()),float(x.mean()),float(x.max())]
         settings = deepcopy(self.asset.runtime["v5_control"]["gas_spring_compensation"])

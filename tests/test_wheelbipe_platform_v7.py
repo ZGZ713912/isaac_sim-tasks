@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from wheeled_tasks.chassis.gas_spring_compensation import GasSpringCompensation
+from wheelleg.hardware.gas_spring import GasSpringCompensation
 from wheeled_tasks.wheelbipe_port import real2sim
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import (
     DRIVE_OFF, FLAT, OVER, TASKS, JumpObserver, PlatformObserver, TaskSchedule, jump_timing, quota_counts,

@@ -57,7 +57,7 @@ def load(path=CONTRACT, root=ROOT):
 
 
 def _load_wheel_and_encoders(spec, root):
-    from wheeled_tasks.chassis.identified_wheel_response_v210 import load_wheel_response, validate_wheel_model
+    from wheelleg.hardware.wheel_response_v210 import load_wheel_response, validate_wheel_model
     from .model import BUNDLE
 
     wheel_cfg, wheel = load_wheel_response(spec["wheel_response"], root)

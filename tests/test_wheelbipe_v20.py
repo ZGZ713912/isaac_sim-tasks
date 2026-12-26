@@ -70,7 +70,7 @@ def test_v20_native_ppo_masks_excluded_privileged_samples(tmp_path):
     if version("rsl-rl-lib") != "2.3.3":
         pytest.skip("Requires the V20 RSL-RL environment")
     from rsl_rl.runners import OnPolicyRunner
-    from wheeled_algo.recovery_rollout import attach_recovery_rollout_mask
+    from wheelleg.rl.recovery_rollout import attach_recovery_rollout_mask
 
     class Env:
         num_envs, num_actions, max_episode_length, device = 4, 6, 100, "cpu"

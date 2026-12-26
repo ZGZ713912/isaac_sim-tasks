@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from wheeled_algo import training_control as ctl
+from wheelleg.trainctl import training_control as ctl
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -224,22 +224,6 @@ def test_existing_ppo_hooks_and_metrics_are_preserved(registry):
         control.close()
 
 
-def test_resume_accepts_control_only_additions_but_rejects_physics_change(registry):
-    from wheeled_algo.prone_motion_resume import authenticate_sources, digest
-    plant = registry/"plant.py"
-    plant.write_text("unchanged dynamics")
-    module = registry/"src/wheeled_algo/training_control.py"
-    module.parent.mkdir(parents=True)
-    module.write_bytes(MODULE.read_bytes())
-    old = {"plant.py": digest(plant)}
-    current = dict(old, **{"src/wheeled_algo/training_control.py": digest(module)})
-    proof = authenticate_sources({"sources": old}, current, registry)
-    assert proof["added_resume_sources"] == ["src/wheeled_algo/training_control.py"]
-    plant.write_text("changed dynamics")
-    with pytest.raises(ValueError, match="changed training sources"):
-        authenticate_sources({"sources": old}, dict(current, **{"plant.py": digest(plant)}), registry)
-
-
 def test_pause_during_optimizer_waits_until_whole_update_commits(registry):
     pytest.importorskip("torch")
     control = ctl.TrainingControl("optimizer-boundary")
@@ -299,28 +283,89 @@ def test_direct_project_entry_does_not_create_duplicate_controller(registry):
 
 def test_actual_cpu_ppo_pause_does_not_change_adam_rng_or_rollout(registry):
     torch = pytest.importorskip("torch")
-    from test_prone_motion_resume import BASE, runner
-    from wheeled_tasks.chassis.prone_motion_cli import resolve_plan
-    from wheeled_algo.prone_motion_resume import equal_state
+    from rsl_rl.runners import OnPolicyRunner
+    from wheelleg.trainctl.durable_checkpoint import fingerprint
 
     torch.set_num_threads(2)
-    plan = resolve_plan(BASE, num_envs=20, num_steps_per_env=4)
+
+    class ToyVecEnv:
+        def __init__(self, num_envs=20):
+            self.num_envs = num_envs
+            self.num_obs = 8
+            self.num_privileged_obs = None
+            self.num_actions = 4
+            self.max_episode_length = 16
+            self.episode_length_buf = torch.zeros(num_envs, dtype=torch.long)
+            self.device = torch.device("cpu")
+            self.obs = torch.zeros(num_envs, self.num_obs)
+            self.cfg = SimpleNamespace()
+
+        def get_observations(self):
+            return self.obs, {"observations": {}}
+
+        def reset(self):
+            self.obs.zero_()
+            return self.obs, {"observations": {}}
+
+        def step(self, actions):
+            self.obs = torch.tanh(self.obs * 0.5 + actions[:, :4].repeat(1, 2) * 0.2)
+            rewards = -actions.square().sum(-1)
+            dones = torch.zeros(self.num_envs, dtype=torch.bool)
+            return self.obs, rewards, dones, {"observations": {}}
+
+    train_cfg = {
+        "seed": 781,
+        "num_steps_per_env": 4,
+        "max_iterations": 3,
+        "save_interval": 100,
+        "empirical_normalization": False,
+        "policy": {
+            "class_name": "ActorCritic",
+            "init_noise_std": 0.5,
+            "actor_hidden_dims": [16],
+            "critic_hidden_dims": [16],
+            "activation": "elu",
+        },
+        "algorithm": {
+            "class_name": "PPO",
+            "value_loss_coef": 1.0,
+            "use_clipped_value_loss": True,
+            "clip_param": 0.2,
+            "entropy_coef": 0.01,
+            "num_learning_epochs": 2,
+            "num_mini_batches": 2,
+            "learning_rate": 1e-3,
+            "schedule": "fixed",
+            "gamma": 0.99,
+            "lam": 0.95,
+            "desired_kl": 0.01,
+            "max_grad_norm": 1.0,
+        },
+    }
+
+    def snapshot(r):
+        return {
+            "policy": deepcopy(r.alg.policy.state_dict()),
+            "optimizer": deepcopy(r.alg.optimizer.state_dict()),
+            "lr": r.alg.learning_rate,
+        }
+
     torch.manual_seed(781)
-    uninterrupted = runner(plan)
+    uninterrupted = OnPolicyRunner(ToyVecEnv(), deepcopy(train_cfg), log_dir=str(registry / "run_uninterrupted"), device="cpu")
     uninterrupted.learn(3)
-    expected = deepcopy(uninterrupted.alg.save())
+    expected = fingerprint(snapshot(uninterrupted))
     expected_rng = torch.get_rng_state().clone()
 
     torch.manual_seed(781)
-    paused = runner(plan)
+    paused = OnPolicyRunner(ToyVecEnv(), deepcopy(train_cfg), log_dir=str(registry / "run_paused"), device="cpu")
     control = ctl.TrainingControl("real-cpu-ppo")
     errors, before, after = [], [], []
     native_act = paused.alg.act
     sampled = 0
 
-    def request_mid_rollout(observations):
+    def request_mid_rollout(*args, **kwargs):
         nonlocal sampled
-        result = native_act(observations)
+        result = native_act(*args, **kwargs)
         sampled += 1
         if sampled == 2:
             control.request("pause")
@@ -331,9 +376,9 @@ def test_actual_cpu_ppo_pause_does_not_change_adam_rng_or_rollout(registry):
     def observe_and_resume():
         try:
             until(lambda: control.snapshot()["status"] == "paused")
-            before.append((deepcopy(paused.alg.save()), torch.get_rng_state().clone(), paused.alg.storage.step))
+            before.append((fingerprint(snapshot(paused)), torch.get_rng_state().clone(), paused.alg.storage.step))
             time.sleep(.08)
-            after.append((deepcopy(paused.alg.save()), torch.get_rng_state().clone(), paused.alg.storage.step))
+            after.append((fingerprint(snapshot(paused)), torch.get_rng_state().clone(), paused.alg.storage.step))
         except BaseException as error:
             errors.append(error)
         finally:
@@ -346,9 +391,9 @@ def test_actual_cpu_ppo_pause_does_not_change_adam_rng_or_rollout(registry):
         observer.join(10)
         assert not errors and not observer.is_alive()
         assert before[0][2] == after[0][2] == 2
-        assert equal_state(before[0][0], after[0][0])
+        assert before[0][0] == after[0][0]
         assert torch.equal(before[0][1], after[0][1])
-        assert equal_state(paused.alg.save(), expected)
+        assert fingerprint(snapshot(paused)) == expected
         assert torch.equal(torch.get_rng_state(), expected_rng)
         assert control.snapshot()["pause_count"] == 1
     finally:

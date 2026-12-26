@@ -8,7 +8,7 @@ import shutil
 import pytest
 import torch
 
-from wheeled_tasks.chassis.gas_spring_compensation import GasSpringCompensation
+from wheelleg.hardware.gas_spring import GasSpringCompensation
 from wheeled_tasks.wheelbipe_port import real2sim
 from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid
 from wheeled_tasks.wheelbipe_port.training_profile import (

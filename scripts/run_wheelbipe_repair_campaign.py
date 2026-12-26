@@ -18,8 +18,8 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"src"))
-from wheeled_algo.managed_training import WheelbipeSession
-from wheeled_algo.trainctl_shared.training_control import file_pin,read_json,write_json
+from wheelleg.trainctl.managed_training import WheelbipeSession
+from wheelleg.trainctl.shared.training_control import file_pin,read_json,write_json
 
 
 def timestamp():

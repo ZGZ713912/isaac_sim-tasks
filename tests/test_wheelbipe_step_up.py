@@ -5,8 +5,8 @@ import math
 import pytest
 import torch
 
-from wheeled_algo.learning_transfer import initialize_actor
-from wheeled_algo.trainctl_shared.training_control import file_pin
+from wheelleg.trainctl.learning_transfer import initialize_actor
+from wheelleg.trainctl.shared.training_control import file_pin
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import OVER, TaskSchedule, quota_counts, reward_names
 from wheeled_tasks.wheelbipe_port.motion import motion_terms, observation_contract
 from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid, scenario_override
@@ -734,7 +734,7 @@ def test_wheelbipe_native_ppo_excludes_passive_samples_from_actor_and_critic():
     from rsl_rl.algorithms import PPO
     from rsl_rl.modules import ActorCritic
     from tensordict import TensorDict
-    from wheeled_algo.recovery_rollout import attach_recovery_rollout_mask
+    from wheelleg.rl.recovery_rollout import attach_recovery_rollout_mask
 
     torch.manual_seed(84)
     obs = TensorDict({"x": torch.rand(2, 4)}, batch_size=[2])
