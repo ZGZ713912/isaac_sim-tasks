@@ -172,6 +172,9 @@ def validate(spec):
     if "cornering" in spec:
         from wheelleg.rewards.cornering import validate_cornering
         validate_cornering(spec)
+    if "gimbal_scan" in spec:
+        from wheelleg.curriculum.spin_course import validate_gimbal_scan
+        validate_gimbal_scan(spec["gimbal_scan"], spec["total_updates"])
     if (spin_cfg := spec.get("spin_curriculum")) is not None:
         ramp = spin_cfg.get("ramp")
         if (not isinstance(ramp, (list, tuple)) or len(ramp) != 2

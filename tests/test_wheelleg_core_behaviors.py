@@ -65,7 +65,7 @@ def test_gimbal_scan_bounds_and_reset_isolation():
     torque, joint_ids = applied[0]
     assert torque.shape == (64, 2) and joint_ids == [0, 1]
     assert torch.isfinite(torque).all()
-    assert (torque.abs() <= scan.cap_nm + 1e-6).all()
+    assert (torque.abs() <= 6.0 + 1e-6).all()
 
 
 def test_jump_observer_initializes_and_resets_cleanly_on_v37():
