@@ -277,33 +277,167 @@
   "feedback_pd_hz": 200,
   "gas_cancellation_feedforward": false,
   "gimbal_scan": {
-    "amplitude_rad": [
-      0.8,
-      0.3
+    "burst_duration_s": [
+      0.08,
+      0.35
     ],
-    "cap_nm": [
-      2.0,
-      10.0
+    "burst_torque_nm": [
+      [
+        0.5,
+        4.5
+      ],
+      [
+        0.5,
+        4.5
+      ]
     ],
-    "kd": [
-      0.85,
+    "cap_nm_range": [
+      [
+        0.6,
+        4.5
+      ],
+      [
+        1.2,
+        4.5
+      ]
+    ],
+    "hardware_max_torque_nm": [
+      4.5,
+      4.5
+    ],
+    "initial_hold_s": [
+      0.2,
+      1.2
+    ],
+    "kd_range": [
+      [
+        0.55,
+        1.35
+      ],
+      [
+        0.35,
+        0.65
+      ]
+    ],
+    "kp_range": [
+      [
+        5.0,
+        20.0
+      ],
+      [
+        5.0,
+        14.0
+      ]
+    ],
+    "mode": "world_randomized",
+    "mode_weights_other": {
+      "drag_or_coupled": 0.1,
+      "torque_burst": 0.15,
+      "world_lock": 0.2,
+      "world_scan": 0.2,
+      "world_slew": 0.35
+    },
+    "mode_weights_spin": {
+      "drag_or_coupled": 0.08,
+      "torque_burst": 0.12,
+      "world_lock": 0.35,
+      "world_scan": 0.15,
+      "world_slew": 0.3
+    },
+    "motor_model": "LK_MG4010E_i10",
+    "no_load_speed_rad_s": [
+      30.0,
+      30.0
+    ],
+    "nominal_cap_nm": [
+      3.0,
+      4.5
+    ],
+    "nominal_kd": [
+      0.9,
       0.5
     ],
-    "kp": [
-      12.0,
-      10.0
+    "nominal_kp": [
+      10.0,
+      9.0
     ],
-    "period_max_s": [
-      6.0,
-      4.0
-    ],
-    "period_min_s": [
-      3.0,
-      2.0
+    "pitch_target_limits_rad": [
+      -0.45,
+      0.52
     ],
     "ramp": [
-      15000,
-      21500
+      2000,
+      12000
+    ],
+    "reset_pitch_range_rad": [
+      -0.3,
+      0.35
+    ],
+    "reset_yaw_range_rad": [
+      -3.141592653589793,
+      3.141592653589793
+    ],
+    "scan_amplitude_rad": [
+      [
+        0.35,
+        2.4
+      ],
+      [
+        0.12,
+        0.42
+      ]
+    ],
+    "scan_drift_rad_s": [
+      -4.0,
+      4.0
+    ],
+    "scan_period_s": [
+      [
+        1.2,
+        5.0
+      ],
+      [
+        1.0,
+        4.0
+      ]
+    ],
+    "segment_duration_s": [
+      0.45,
+      2.2
+    ],
+    "slew_delta_yaw_rad": [
+      0.35,
+      3.141592653589793
+    ],
+    "slew_rate_rad_s": [
+      [
+        3.0,
+        16.0
+      ],
+      [
+        2.0,
+        10.0
+      ]
+    ],
+    "yaw_friction": {
+      "coulomb_nm": [
+        0.4,
+        0.85
+      ],
+      "ff_compensation_range": [
+        0.7,
+        1.15
+      ],
+      "ff_limit_nm": 0.85,
+      "smoothing_rad_s": 0.05,
+      "viscous_nm_s_per_rad": [
+        0.05,
+        0.14
+      ]
+    },
+    "zero_torque_speed_rad_s": [
+      36.0,
+      36.0
     ]
   },
   "high_jump": {

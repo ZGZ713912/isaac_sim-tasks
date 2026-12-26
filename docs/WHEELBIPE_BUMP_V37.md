@@ -52,7 +52,7 @@ TensorBoard 查看 `Port/wheel_power/` 下的 limit_W、requested_W、delivered_
 
 ## 世界系解耦与随机云台扰动（LK MG4010E-i10）
 
-V33–V36 的 `gimbal_scan` 在底盘系跟踪慢速正弦（前 15,000 次更新相对底盘锁死在 0 位，之后仅在 `±0.8 rad` 内慢摆），导致小陀螺时云台被伺服拽着与底盘同速旋转，底盘等效转动惯量和偏心离心力都与实车世界系稳像小陀螺不符。V37 在 `contracts/wheelbipe_coupled_real2sim_v37.json` 中启用 `gimbal_scan.mode = "world_randomized"`，仍保持 175 维观测与 6 维动作合同不变，云台关节状态不进入策略输入。
+V33–V36 的 `gimbal_scan` 在底盘系跟踪慢速正弦（前 15,000 次更新相对底盘锁死在 0 位，之后仅在 `±0.8 rad` 内慢摆），导致小陀螺时云台被伺服拽着与底盘同速旋转，底盘等效转动惯量和偏心离心力都与实车世界系稳像小陀螺不符。V37 在 `configs/profiles/v37_baseline.json` 中启用 `gimbal_scan.mode = "world_randomized"`，仍保持 175 维观测与 6 维动作合同不变，云台关节状态不进入策略输入。
 
 - **电机与机械包络**：实车云台 yaw 与 pitch 均使用 RMCS `LkMotor::Type::kMG4010Ei10`（10:1 行星减速，厂商与 RMCS 标称峰值输出力矩 **4.5 N·m**；实车 yaw 标称总限幅 3.0 N·m、速度环限幅 4.5 N·m；pitch 限位 `[-30°, +35°]`，指令软限幅 `[-0.45, +0.52] rad`）。200 Hz 物理步在输出端执行每段随机力矩上限（yaw `0.6–4.5 N·m`、pitch `1.2–4.5 N·m`，不超过 4.5 N·m 硬件上限）与高速反电动势降额（`30–36 rad/s` 线性衰减电动方向力矩，保留制动能力）。
 - **全向初始位姿与世界系稳像**：每次复位在所有腿部与地形复位完成后，于 `[-π, +π]` 均匀采样初始 yaw 角、在 `[-0.30, +0.35] rad` 采样初始 pitch 角并写入仿真。第 0 次更新起即启用世界系 yaw 锁向（`world_yaw = chassis_yaw + q_yaw`）与倾斜底盘坐标系下的 pitch 世界系稳像及重力前馈，避免小陀螺前期按“云台跟转”的错误惯量和恒定离心力定型。

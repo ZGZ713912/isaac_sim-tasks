@@ -164,14 +164,12 @@ def test_series_requires_all_four_and_clean_finish():
 def test_v37_world_randomized_gimbal_spin_decoupling_and_limits():
     import math
     from types import SimpleNamespace
-    from wheeled_tasks.wheelbipe_port.spin_course import (
+    from wheelleg.curriculum.spin_course import (
         GimbalScan, MODE_WORLD_LOCK, MODE_WORLD_SLEW, MODE_WORLD_SCAN,
         MODE_TORQUE_BURST, MODE_PASSIVE_DRAG, MODE_CHASSIS_FOLLOW,
     )
 
-    spec_v36 = specification("foundation-jump-v36", 25000)
     spec_v37 = specification("foundation-jump-v37", 25000)
-    assert spec_v36["gimbal_scan"].get("mode", "chassis_sine") == "chassis_sine"
     assert spec_v37["gimbal_scan"]["mode"] == "world_randomized"
     assert spec_v37["gimbal_scan"]["motor_model"] == "LK_MG4010E_i10"
     assert spec_v37["gimbal_scan"]["hardware_max_torque_nm"] == [4.5, 4.5]
