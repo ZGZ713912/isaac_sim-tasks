@@ -1,17 +1,13 @@
 """Actuator high-speed torque envelopes, action/motor delays, and wheel-ground dynamics."""
 from __future__ import annotations
 
-import math
 import torch
 
 from .plant_config import (
-    COUPLED_SCHEMAS,
     MAX_ACTUATION_TICKS,
     MAX_POLICY_ACTION_TICKS,
     MAX_WHEEL_GROUND_DELAY_TICKS,
-    V28_COUPLED_SCHEMA,
     V29_COUPLED_SCHEMA,
-    _validate_leg_high_speed_envelope,
 )
 from .randomization import sample
 

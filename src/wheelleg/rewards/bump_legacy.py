@@ -1,7 +1,6 @@
 """Unilateral and reflex bump-crossing observer."""
 from __future__ import annotations
 
-import math
 import torch
 
 from .terrain_geometry import deadband_square

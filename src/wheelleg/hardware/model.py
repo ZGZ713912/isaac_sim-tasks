@@ -6,9 +6,8 @@ import json
 from pathlib import Path
 import sys
 
-ROOT = Path(__file__).resolve().parents[3]
-VENDOR = ROOT / "third_party/wheelbipe"
-BUNDLE = ROOT / "model/wheel_leg_v2.0.2/friction_v1/isaac"
+from wheelleg.paths import BUNDLE, ROOT, VENDOR
+
 TABLE = ROOT / "model/wheelbipe_port_v202/reset_kinematics.json"
 SOURCE_COMMIT = "0b62556b34977cc629fb5767e1cda9daa0d4bf36"
 JOINT_ALIASES = {

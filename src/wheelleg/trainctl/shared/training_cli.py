@@ -1,4 +1,4 @@
-"""A dependency-free terminal dashboard for managed packed-policy training."""
+"""Terminal dashboard for managed Wheelbipe training."""
 from __future__ import annotations
 
 import argparse
@@ -17,8 +17,9 @@ import time
 import tty
 import unicodedata
 
-from .session_router import active_alias, open_session
-from .training_control import read_json, verify_pin
+import shlex
+from ..durable_checkpoint import FORMAT
+from .training_control import file_pin, read_json, verify_pin
 
 
 LABELS = {"ready": "待启动", "starting": "启动中", "initializing": "初始化环境", "collecting": "采样中",
@@ -217,7 +218,7 @@ def _gpu_memory():
     """读一次显存占用；WSL 下由 Windows 驱动回答，任何失败都静默返回 None。"""
     try:
         completed = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            [shutil.which("nvidia-smi") or "/usr/lib/wsl/lib/nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=2., check=False)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -246,11 +247,10 @@ def _checkpoint_files(state):
         record = None
     if not isinstance(record, dict):
         raise ValueError(f"保存点元数据不可解析：{meta}")
-    pins = record.get("checkpoint_pins")
-    for pin in pins if isinstance(pins, list) else ():
-        if isinstance(pin, dict) and str(pin.get("path", "")) == str(payload):
-            verify_pin(pin)
-            break
+    if (record.get("format") != FORMAT or record.get("checkpoint_pins") != [file_pin(payload)]
+            or record.get("completed_updates") != state.get("checkpoint_update")
+            or record.get("total_updates") != state.get("target_update")):
+        raise ValueError("保存点格式、文件摘要或更新预算不一致")
     return payload, meta
 
 
@@ -334,7 +334,12 @@ class Release:
             self.stage, self.marker = "stopping", self.clock()
             return True, f"{payload.name} 校验通过，正在保存并退出…", "info"
         if self.stage == "stopping":
-            if not state.get("active") or state.get("phase") in ("stopped", "completed"):
+            if not state.get("active"):
+                if state.get("phase") != "completed" and not (
+                    state.get("phase") == "stopped" and state.get("checkpoint_resume")
+                ):
+                    self.stage = "aborted"
+                    return False, "进程已退出，但恢复回执未通过校验。", "error"
                 self.stage = "done"
                 return False, self.report(state), "ok"
             if self.clock() - self.marker > self.STOP_TIMEOUT:
@@ -352,7 +357,7 @@ class Release:
         elif after:
             parts.append(f"当前显存 {after['used_mib']:,} MiB")
         parts.append(f"已保存到 update {state.get('checkpoint_update')}")
-        parts.append(f"恢复：trainctl resume {state.get('name')} --wait 60（冷启动 1–2 分钟）")
+        parts.append(f"恢复：trainctl wheelbipe resume {shlex.quote(str(self.session.root))} --wait 60（冷启动 1–2 分钟）")
         return "；".join(parts) + "。"
 
 
@@ -381,7 +386,6 @@ def watch(session, *, plain=False):
     release = None
     overlay = None
     memory, memory_at = None, 0.
-    live, live_at = None, 0.
     with _terminal():
         while True:
             columns, rows = shutil.get_terminal_size((84, 30))
@@ -396,14 +400,10 @@ def watch(session, *, plain=False):
                 message = text
                 if not running:
                     release = None
-            if not state.get("active") and now - live_at > 5.:
-                live, live_at = active_alias(), now
             extra = []
             if memory:
                 spare = (memory["total_mib"] - memory["used_mib"]) / 1024
                 extra.append(f"显存 {memory['used_mib']:,} / {memory['total_mib']:,} MiB · 剩余 {spare:.1f} GiB")
-            if not state.get("active") and live:
-                extra.append(f"该会话未在运行 · 当前活跃 {live}（trainctl watch {live}）")
             if confirm:
                 extra.append(f"确认：再按 {confirm['key']} 执行，其它键取消（{confirm['deadline'] - now:.0f}s）")
             screen = render(state, width=columns - 1, color=color, message=message, level=level,
@@ -488,34 +488,17 @@ def _tail(path, lines):
     return "\n".join(_text(line) for line in values[-lines:])
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog="trainctl", description="训练控制台 · 更新边界暂停 / 同进程继续 / 保存退出",
+def main(argv, *, open_session):
+    parser = argparse.ArgumentParser(prog="trainctl wheelbipe", description="训练控制台 · 更新边界暂停 / 同进程继续 / 保存退出",
         epilog="暂停保留完整内存状态；保存退出后的恢复保留学习状态并重置回合。旧冻结 campaign 不会被自动接管。")
     parser.add_argument("--plain", action="store_true", help="禁用颜色；也遵循 NO_COLOR")
     commands = parser.add_subparsers(dest="operation")
-    create = commands.add_parser("init", help="冻结配置与学习源码；不启动训练")
-    create.add_argument("session", type=Path)
-    create.add_argument("--config", type=Path, required=True)
-    create.add_argument("--env-factory", required=True)
-    create.add_argument("--python", default=sys.executable, help="已配置好运行环境的训练 Python")
-    create.add_argument("--python-path", type=Path, action="append", default=[], help="环境工厂的额外模块路径")
-    create.add_argument("--updates", type=_positive, required=True)
-    create.add_argument("--rollout-steps", type=_positive, default=48)
-    create.add_argument("--checkpoint-interval", type=_positive, default=40)
-    create.add_argument("--max-seconds", type=_seconds, default=3600.)
-    create.add_argument("--seed", type=int, default=0)
-    create.add_argument("--device", default="cpu")
-    create.add_argument("--name")
-    create.add_argument("--tensorboard", action="store_true")
-    adopt = commands.add_parser("adopt", help="继承已核验研究记录并登记队列；不启动训练")
-    adopt.add_argument("name")
-    adopt.add_argument("--plan", type=Path, required=True)
-    adopt.add_argument("--root", type=Path, required=True)
+    commands.add_parser("init", help="冻结源码及训练参数，详见 trainctl wheelbipe init --help")
     for name, help_text in (("start", "启动新会话或从正常退出点继续"), ("resume", "同进程继续；已退出时恢复学习状态"),
                             ("pause", "等待更新边界，保存后暂停原进程"), ("stop", "等待当前更新完成，保存学习状态并退出"),
                             ("release", "校验保存点后保存退出，释放进程占用的显存"),
                             ("status", "读取控制状态，不读取训练原始日志"), ("watch", "交互面板；q / Ctrl+C 仅离开面板"),
-                            ("logs", "显示本会话 worker 最近日志"), ("jobs", "显示研究队列的全部单元")):
+                            ("logs", "显示本会话 worker 最近日志")):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("session", type=Path)
         command.add_argument("--json", action="store_true", help="机器可读状态")
@@ -537,23 +520,11 @@ def main(argv=None):
         return 0
     message, level = "", "info"
     try:
-        if args.operation == "init":
-            from ..research.session import TrainingSession
-
-            session = TrainingSession.create(args.session, args.config, env_factory=args.env_factory,
-                updates=args.updates, python=args.python, device=args.device, seed=args.seed,
-                rollout_steps=args.rollout_steps, checkpoint_interval=args.checkpoint_interval,
-                max_seconds=args.max_seconds, python_paths=args.python_path, name=args.name, tensorboard=args.tensorboard)
-            state = session.status()
-        elif args.operation == "adopt":
-            from ..research.training_queue import TrainingQueue
-
-            state = TrainingQueue.adopt(args.root, args.plan, name=args.name).status()
-        elif args.operation == "list":
+        if args.operation == "list":
             states = []
             if args.directory.is_dir():
                 for child in sorted(args.directory.iterdir()):
-                    if child.is_dir() and any((child / item).is_file() for item in ("session.json", "queue.json", "structured.json")):
+                    if child.is_dir() and (child / "session.pin.json").is_file():
                         states.append(_display_state(open_session(child)))
             if args.json:
                 print(json.dumps(states, ensure_ascii=False, indent=2))
@@ -563,24 +534,10 @@ def main(argv=None):
                     print(f"{_text(item['name']):24}  {LABELS.get(item['phase'], item['phase'])}  "
                           f"{item.get('update', 0)}/{item['target_update']}  {_text(item['root'])}")
                 if not states:
-                    print("暂无会话。使用 trainctl init 创建配置快照。")
+                    print("暂无会话。使用 trainctl wheelbipe init 创建配置快照。")
             return 0
         else:
             session = open_session(args.session)
-            if getattr(session, "resolved_alias", None):
-                message = f"别名 {args.session} → 当前活跃会话 {session.resolved_alias}"
-            if args.operation == "jobs":
-                from ..research.training_queue import TrainingQueue
-
-                if not isinstance(session, TrainingQueue):
-                    raise ValueError("jobs requires a managed research queue")
-                rows = session.jobs()
-                if args.json:
-                    print(json.dumps(rows, ensure_ascii=False, indent=2))
-                else:
-                    for row in rows:
-                        print(f"{row['cell']:48} {row['status']}")
-                return 0
             if args.operation == "watch":
                 watch(session, plain=args.plain)
                 return 0
@@ -615,7 +572,3 @@ def main(argv=None):
     except (OSError, ValueError, KeyError) as error:
         print(f"trainctl: {_text(error)}", file=sys.stderr)
         return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

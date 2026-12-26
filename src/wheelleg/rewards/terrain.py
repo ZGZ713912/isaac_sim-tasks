@@ -1,7 +1,6 @@
 """Terrain objectives coordinator and public facade."""
 from __future__ import annotations
 
-import math
 import torch
 
 from .bump_legacy import BumpObserver
@@ -18,6 +17,12 @@ from .terrain_geometry import (
     slope_height,
     slope_leg_lengths,
 )
+
+__all__ = [
+    "BumpObserver", "PositionHold", "STEP_DOWN_SUPPORT_TERMS", "TerrainObjectives",
+    "deadband_square", "level_costs", "roll_pitch_deg", "slope_geometry", "slope_height", "slope_leg_lengths",
+]
+
 
 class TerrainObjectives:
     """Physical measurements, never passed back to the command scheduler."""

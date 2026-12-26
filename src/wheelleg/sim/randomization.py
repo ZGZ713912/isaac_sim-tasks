@@ -5,9 +5,6 @@ import math
 import torch
 
 from .plant_config import (
-    COUPLED_SCHEMAS,
-    JOINT_FIT_SCHEMAS,
-    V11_SCHEMA,
     friction_keys,
 )
 

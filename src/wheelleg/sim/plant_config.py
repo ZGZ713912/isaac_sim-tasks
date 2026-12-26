@@ -6,9 +6,8 @@ import json
 import math
 from pathlib import Path
 
-import torch
 
-ROOT = Path(__file__).resolve().parents[3]
+from wheelleg.paths import ROOT
 CONTRACT = "configs/real2sim/v37_plant.json"
 V11_RIGID_SCHEMA = "wheelbipe-real2sim-v11-v1"
 V11_SCHEMA = "wheelbipe-real2sim-v11-v2"

@@ -6,7 +6,6 @@ preserves the learner and its clock; it does not claim bitwise physics replay.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import random

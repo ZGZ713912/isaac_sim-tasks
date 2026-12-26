@@ -1,7 +1,6 @@
 """Terrain geometry helpers, position hold, balls, and low-crouch standup observers."""
 from __future__ import annotations
 
-import math
 
 import torch
 

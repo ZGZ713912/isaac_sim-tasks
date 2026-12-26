@@ -1,0 +1,207 @@
+{
+  "base_profile": "v35_baseline",
+  "body_ringing": {
+    "bands_hz": [
+      [
+        1.0,
+        5.5
+      ],
+      [
+        5.5,
+        28.0
+      ]
+    ],
+    "reward_weights": {
+      "wheel_common_ringing": -1.1
+    }
+  },
+  "changes": [
+    "Use contracts/wheelbipe_real2sim_v36.json with V34-aligned shared-bus CAN0 wheel_ground_dynamics DR (extra_actuation_delay_ms [0.5, 7.5] ms, torque_time_constant_ms [1.0, 4.0] ms, feedback_age_ms [1.0, 4.5] ms) while preserving healthy 2026-12-18 bench nominals.",
+    "Close the 18-26 Hz 50 Hz-policy Nyquist blind spot across all three anti-jitter layers: extend body_ringing high band from [5.5, 18.0] to [5.5, 28.0] Hz (wheel_common_ringing -0.85 -> -1.10), extend oscillation band from [6, 14] to [6, 28] Hz, and extend pitch_wheel_gain_regularization from [9.0, 18.0] to [9.0, 24.5] Hz.",
+    "Tighten autoregressive prev_wheel -> wheel gain cap (0.75 -> 0.55, loss_scale 1.5 -> 2.0) and add symmetric wheel_vel -> wheel high-frequency gain hinge (target_wheel_vel_wheel_gain = 0.05 raw/(rad/s), i.e., 0.5 in v_target/v_meas, loss_scale = 1.5, weight = 0.008) in pitch_wheel_gain_regularization.",
+    "Add WheelStillnessObjectives (still_wheel_action_rate = -0.50 and policy-step 2nd-difference still_wheel_torque_smoothness = -0.50) active only on supported ordinary standstill/low-speed commands (linear taper to zero by |vx_cmd|=0.25 m/s or |wz_cmd|=0.35 rad/s), raise global action_smoothness_wheel from -0.02 to -0.04, and log WheelStillness/{eligible_steps,wheel_action_delta_rms,wheel_torque_d2_rms_nm} to TensorBoard.",
+    "Eliminate the active-jump push reward barrier: suppress standing-grade level_pitch/level_roll during active jump crouch/push/flight/landing_buffer (contact_age <= 0.45 s), scale ordinary flat_orientation_* terms to 0.25x during push+flight and port_leg_target_projection to 0.1x during push, zero Stage-0 jump_intent_cost, and split V35 crouch milestone (0.3 immediate + 0.7 coupled to upward push progress).",
+    "Add strictly positive-slope push shaping from vz=0 (active_sequence.push_course): blend linear vz/v_scale into jump_push_velocity during early training, add 5 ms bilateral loaded ground-force lead-in shaping (jump_push_force, gated on positive leg motor power and decayed to 0 as strict_push -> 1), widen supported_push_tracking width (0.45 -> 0.95 m/s), and anneal crouch_course push window from 0.35 s to 0.14 s.",
+    "Synchronize RMCS-compatible jump-request actuation & push command upgrades: widen jump-request virtual_pair_overtravel_rad (0.20 -> 0.35 rad), tune jump_pd_schedule (hip 75/1.6, knee 70/1.4) while keeping ordinary stance 40/45, step height_cmd directly to push_height_target_m = 0.42 m during push, add training-only exact on-policy jump-window leg std floor (0.22 -> 0.0), and replace fixed-update jump unlocks with episode-EMA mastery_curriculum (Stage 0 bootstrap -> Stage 1 heights/tuck -> Stage 2 moving/fast/40 cm high jump)."
+  ],
+  "control": {
+    "jump_pd_schedule": {
+      "leg_kd_nm_s_per_rad": {
+        "hip": 1.6,
+        "knee": 1.4
+      },
+      "leg_kp_nm_per_rad": {
+        "hip": 75.0,
+        "knee": 70.0
+      }
+    },
+    "virtual_pair_overtravel_rad": 0.35
+  },
+  "jump": {
+    "active_sequence": {
+      "crouch_course": {
+        "early_max_push_start_after_crouch_s": 0.35,
+        "immediate_milestone_fraction": 0.3,
+        "max_push_start_after_crouch_s": 0.14
+      },
+      "push_course": {
+        "force_full_bw": 2.6,
+        "force_min_bw": 1.05,
+        "force_potential_bonus": 1.8,
+        "force_rate_per_s": 4.0,
+        "linear_velocity_fraction": 1.0,
+        "power_ref_w": 40.0
+      },
+      "stages": [
+        {
+          "clear_m": 0.08,
+          "exploration_fraction": 1.0,
+          "hold_share": 0.0,
+          "intent_cost_per_s": 0.0,
+          "push_fraction": 1.0,
+          "rise_m": 0.05,
+          "target_m": 0.05,
+          "update": 0
+        },
+        {
+          "clear_m": 0.16,
+          "exploration_fraction": 0.9,
+          "hold_share": 0.35,
+          "intent_cost_per_s": 2.0,
+          "push_fraction": 0.95,
+          "rise_m": 0.1,
+          "target_m": 0.08,
+          "update": 5000
+        },
+        {
+          "clear_m": 0.24,
+          "exploration_fraction": 0.8,
+          "hold_share": 0.55,
+          "intent_cost_per_s": 3.5,
+          "push_fraction": 0.85,
+          "rise_m": 0.15,
+          "target_m": 0.11,
+          "update": 10000
+        },
+        {
+          "clear_m": 0.3,
+          "exploration_fraction": 0.6,
+          "hold_share": 0.65,
+          "intent_cost_per_s": 2.0,
+          "push_fraction": 0.65,
+          "rise_m": 0.19,
+          "target_m": 0.14,
+          "update": 15000
+        },
+        {
+          "clear_m": 0.35,
+          "exploration_fraction": 0.5,
+          "hold_share": 0.7,
+          "intent_cost_per_s": 1.0,
+          "push_fraction": 0.5,
+          "rise_m": 0.25,
+          "target_m": 0.17,
+          "update": 18000
+        }
+      ]
+    },
+    "apex_start_m": [
+      0.43,
+      0.45
+    ],
+    "mastery_curriculum": {
+      "hold_updates": 150,
+      "min_episodes": 200.0,
+      "min_update": 300,
+      "stage1_flown_min": 0.7,
+      "stage1_ramp_updates": 5000,
+      "stage1_release_vz_min": 0.95,
+      "stage2_basic_success_min": 0.4,
+      "stage2_fallback_updates": 8000,
+      "stage2_min_stage1_progress": 0.5,
+      "stage2_ramp_updates": 7000,
+      "stage2_tuck_min": 0.55,
+      "tau_episodes": 250.0
+    },
+    "push_height_target_m": 0.42,
+    "supported_push_tracking": {
+      "scale_per_s": 5.0,
+      "velocity_width_m_s": 0.95
+    }
+  },
+  "jump_exploration": {
+    "decay_stage1_end": 0.6,
+    "final_leg_std_floor": 0.0,
+    "leg_std_floor": 0.22,
+    "max_elapsed_s": 1.2
+  },
+  "oscillation": {
+    "band_hz": [
+      6,
+      28
+    ]
+  },
+  "pitch_wheel_gain_regularization": {
+    "freq_hz_range": [
+      9.0,
+      24.5
+    ],
+    "prev_wheel_loss_scale": 2.0,
+    "target_prev_wheel_gain": 0.55,
+    "target_wheel_vel_wheel_gain": 0.05,
+    "weight": 0.008,
+    "wheel_vel_amplitude_rad_s_range": [
+      0.5,
+      3.0
+    ],
+    "wheel_vel_wheel_loss_scale": 1.5
+  },
+  "real2sim": "configs/real2sim/v37_plant.json",
+  "reward_overrides": {
+    "action_smoothness_wheel": -0.04
+  },
+  "reward_policy": {
+    "jump_level_suppression": {
+      "contact_grace_s": 1.0
+    },
+    "jump_push_cost_scales": {
+      "port_leg_target_projection": 0.1
+    },
+    "jump_push_flight_scales": {
+      "flat_orientation_x": 0.25,
+      "flat_orientation_x_exp": 0.25,
+      "flat_orientation_x_v": 0.25,
+      "flat_orientation_y": 0.25,
+      "flat_orientation_y_exp": 0.25,
+      "flat_orientation_y_v": 0.25
+    }
+  },
+  "schema": "wheelbipe-coupled-real2sim-v36",
+  "stability_rewards": {
+    "jump_pitch": {
+      "backward_pitch_deadband_deg": 3.0,
+      "backward_pitch_scale_deg": 5.0
+    }
+  },
+  "status": "real2sim_v36_unqualified",
+  "wheel_stillness": {
+    "action_clamp": 9.0,
+    "action_deadband": 0.02,
+    "action_scale": 0.15,
+    "basis": "Suppress 18-26 Hz 50 Hz-policy Nyquist wheel chatter and standstill torque hammering observed on V33 hardware without penalizing dynamic walking, turning, spinning, bumps, or jumping.",
+    "command_grace_s": 0.24,
+    "low_speed_vx_m_s": 0.25,
+    "low_speed_wz_rad_s": 0.35,
+    "min_wheel_force_n": 2.0,
+    "reward_weights": {
+      "still_wheel_action_rate": -0.5,
+      "still_wheel_torque_smoothness": -0.5
+    },
+    "support_grace_s": 0.1,
+    "support_memory_s": 0.12,
+    "torque_clamp": 9.0,
+    "torque_deadband_nm": 0.25,
+    "torque_scale_nm": 1.5,
+    "transition_scale": 0.2
+  }
+}

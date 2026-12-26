@@ -582,7 +582,7 @@ def main(argv=None):
                     print(f"{row['run_id']}  PID={row['identity']['pid']}  {row['status']:<17} "
                           f"updates={row['completed_updates']}  {row['name']}")
                 if not rows:
-                    print("No controlled training process. Start future jobs with trainctl run or train_prone_motion.sh.")
+                    print("No controlled training process. Start future jobs with trainctl run.")
         else:
             if args.wait < 0:
                 raise ValueError("--wait must be nonnegative")

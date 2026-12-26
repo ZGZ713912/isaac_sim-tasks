@@ -18,7 +18,7 @@ import traceback
 def main():
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root/"src"))
-    from wheelleg.config import DEFAULT_PROFILE, specification
+    from wheelleg.config import DEFAULT_PROFILE, deep_merge, specification
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, required=True)
@@ -26,8 +26,7 @@ def main():
     p.add_argument("--num-envs", type=int, default=256)
     p.add_argument("--steps", type=int, default=600)
     p.add_argument("--seed", type=int, default=119)
-    p.add_argument("--course-update", type=int, default=20000)
-    p.add_argument("--motion-update-offset", type=int, default=0)
+    p.add_argument("--course-update", type=int, help="Completed updates, defaulting to the resolved budget")
     p.add_argument("--randomization-profile", default="nominal")
     p.add_argument("--randomization-strength", type=float, default=0.)
     p.add_argument("--training-profile", default=DEFAULT_PROFILE)
@@ -47,7 +46,12 @@ def main():
     a = p.parse_args()
     if a.steps < 300 or a.output.exists():
         p.error("Use a new output directory and at least six simulated seconds")
-    if a.spec_override and "balls" not in specification(a.training_profile, a.course_updates):
+    spec = specification(a.training_profile, a.course_updates)
+    if a.course_update is None:
+        a.course_update = spec["total_updates"]
+    if not 0 <= a.course_update <= spec["total_updates"]:
+        p.error("--course-update must be within the resolved training budget")
+    if a.spec_override and "balls" not in spec:
         if "balls" in a.spec_override or "balls" in a.spec_override.get("tasks", ()):
             p.error("This profile has no ball-field scenario")
     from wheelleg.hardware.model import expose_source
@@ -67,17 +71,16 @@ def main():
     try:
         import torch
         from torch.utils.tensorboard import SummaryWriter
-        from wheelleg.env.cfg import WheelbipePortFlatCfg
-        from wheelleg.env.mixed_env import WheelbipeMixedEnv
+        from wheelleg.tasks.direct.locomotion.cfg import WheelbipePortFlatCfg
+        from wheelleg.tasks.direct.locomotion.mixed_env import WheelbipeMixedEnv
         from wheelleg.curriculum.mixed import quota_counts, rollout_metrics, validate
         from wheelleg.config.loader import configure_profile, apply_phase
         torch.set_num_threads(4)
         cfg = WheelbipePortFlatCfg()
         cfg.scene.num_envs, cfg.seed = a.num_envs, a.seed
         from wheelleg.config.loader import (
-            apply_simulation_clock, physics_frequency, solver_settings, specification,
+            apply_simulation_clock, physics_frequency, solver_settings,
         )
-        spec = specification(a.training_profile,a.course_updates)
         apply_simulation_clock(cfg, physics_frequency(spec))
         solver = solver_settings(spec,
             solver_type=a.solver_type,position_iterations=a.solver_position_iterations,
@@ -92,28 +95,19 @@ def main():
         cfg.port_randomization_profile = a.randomization_profile
         cfg.port_randomization_strength = a.randomization_strength
         cfg.port_record_peaks = True
-        configure_profile(cfg, a.training_profile, course_updates=a.course_updates)
+        configure_profile(cfg, a.training_profile, course_updates=a.course_updates, resolved=spec)
         from wheelleg.config.loader import apply_control_overrides
         apply_control_overrides(cfg,kp=a.leg_kp,kd=a.leg_kd,
             overtravel=a.leg_target_overtravel_rad,
             overtravel_scope=a.leg_target_overtravel_scope,tuck_mode=a.tuck_spring_compensation,
             tuck_gain=a.tuck_spring_gain,tuck_cap_nm=a.tuck_spring_cap_nm)
         if a.spec_override:
-            def merge(target, patch):
-                for key, value in patch.items():
-                    if isinstance(value, dict) and isinstance(target.get(key), dict):
-                        merge(target[key], value)
-                        if key == "step_down" and "heading_ramp" not in value:
-                            target[key].pop("heading_ramp", None)
-                    else:
-                        target[key] = value
-            merge(cfg.port_mixed_spec, a.spec_override)
+            cfg.port_mixed_spec = deep_merge(cfg.port_mixed_spec, a.spec_override)
             validate(cfg.port_mixed_spec)
             cfg.rewards.update(cfg.port_mixed_spec.get("terrain_reward_weights", {}))
             receipt["scenario_override"] = a.spec_override
         cfg.port_start_completed_updates = a.course_update
-        cfg.port_motion_update_offset = a.motion_update_offset
-        apply_phase(cfg, a.course_update+a.motion_update_offset)
+        apply_phase(cfg, a.course_update, cfg.port_mixed_spec)
         # Controlled standing births isolate command/reward wiring from the
         # original independent multi-pose recovery curriculum.
         cfg.use_leg_random_start = False
@@ -136,7 +130,7 @@ def main():
         counts = {name: int(env.task_schedule.mask(name).sum()) for name in env.task_schedule.tasks}
         if counts != expected:
             raise ValueError("Native task allocation differs from its contract")
-        from wheelleg.env.ball_field import check_ball_diagnostics
+        from wheelleg.tasks.direct.locomotion.ball_field import check_ball_diagnostics
         ball_speed_peak = 0.
         ball_minimum_z = float("inf")
         receipt.update(status="sampling", allocated_envs=counts, expected_envs=expected,

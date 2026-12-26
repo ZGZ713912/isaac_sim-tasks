@@ -1,1 +1,1 @@
-"""Unmodified shared console from the user-owned Kaiser transformer_rl project."""
+"""Disk-backed console adapted from the Kaiser transformer_rl project."""

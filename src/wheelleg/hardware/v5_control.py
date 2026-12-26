@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import torch
+from wheelleg.paths import ROOT
 
 from .motor_limits import motor_torque_limit
 
@@ -32,7 +33,7 @@ class V5Control:
         if settings.get("gas_spring_compensation", {}).get("enabled"):
             from pathlib import Path
             from .gas_spring import GasSpringCompensation
-            model_root = Path(root) if root is not None else Path(__file__).resolve().parents[3]
+            model_root = Path(root) if root is not None else ROOT
             self.gas_compensation = GasSpringCompensation(settings["gas_spring_compensation"],
                 root=model_root, device=device)
             if (manifest.get("files_sha256", {}).get("model_spec.json")

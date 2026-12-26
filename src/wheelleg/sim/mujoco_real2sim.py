@@ -1,8 +1,6 @@
 """Unified real2sim contract applicator for MuJoCo closed-chain cross-validation.
 
-Reads the exact same single-source-of-truth contract JSONs used by Isaac
-(`contracts/wheelbipe_coupled_real2sim_v30.json` + `contracts/wheelbipe_real2sim_v30.json`)
-so all 7 parameter groups match Isaac without duplicating constants:
+The selected training profile supplies the same calibrated plant as the Isaac task.
   1. Motor zero / joint angle references (from model_spec / coupled plant)
   2. Calibrated chassis mass (23.0 kg) and longitudinal CoM offset (-0.003 m) + mj_setConst
   3. Side-specific gas spring curve, 7-knot additive corrections, force_scale/offset
@@ -14,11 +12,9 @@ so all 7 parameter groups match Isaac without duplicating constants:
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 
 import numpy as np
-import torch
 
 from wheelleg.sim import real2sim
 from wheelleg.hardware.model import ROOT

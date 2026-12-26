@@ -1,1 +1,1 @@
-"""Offline scenario grids, recorders, trial assessments, and diagnostics."""
+"""Offline scenario grids, recorders, and diagnostics."""
