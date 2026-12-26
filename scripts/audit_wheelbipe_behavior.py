@@ -25,7 +25,7 @@ def main():
     p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--steps", type=int, default=400)
     p.add_argument("--seed", type=int, default=111)
-    p.add_argument("--training-profile",choices=("legacy","foundation-v1","foundation-v2","foundation-jump-v1","foundation-jump-v2","foundation-jump-v3","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12", "foundation-jump-v13"),default="legacy")
+    p.add_argument("--training-profile", default="v37_baseline")
     p.add_argument("--control", choices=("actor", "wheel-pulse"), default="actor")
     p.add_argument("--gas-feedforward", choices=("source", "disabled"), default="source",
         help="Isolated port-only control intervention; keeps physical gas springs unchanged")
@@ -123,7 +123,7 @@ def main():
                 virtual_pair_overtravel_rad=cfg.port_leg_target_overtravel_rad,
                 virtual_pair_overtravel_scope=cfg.port_leg_target_overtravel_scope,
                 tuck_spring_compensation=dict(cfg.port_tuck_spring_compensation))
-        if port and a.training_profile.startswith("foundation-jump-"):
+        if port and getattr(cfg, "port_mixed_spec", None) is not None:
             from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
             env = WheelbipeMixedEnv(cfg)
         else:

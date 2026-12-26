@@ -5,7 +5,7 @@ import math
 import pytest
 import torch
 
-from test_wheelbipe_foundation_profile import fake_cfg
+from helpers import fake_cfg
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule, reward_names
 from wheeled_tasks.wheelbipe_port.oscillation import (
     FLAT_TASKS, REWARD_NAMES, OscillationObjectives, added_wheel_saturation,
@@ -15,7 +15,7 @@ from wheeled_tasks.wheelbipe_port.training_profile import configure_profile, spe
 
 
 def objective(lanes):
-    settings = specification("foundation-jump-v11")["oscillation"]
+    settings = specification("v37_baseline")["oscillation"]
     return OscillationObjectives(settings, torch.tensor(lanes, dtype=torch.bool), .005, .02, .5, 4.5)
 
 
@@ -34,19 +34,18 @@ def observe(observer, *, command=None, height=None, force=None, target=None, req
 
 def test_v11_enables_frequency_and_wheel_target_costs_without_reweighting_motion_or_jump():
     cfg = fake_cfg()
-    configure_profile(cfg, "foundation-jump-v11")
+    configure_profile(cfg, "v37_baseline")
     spec = cfg.port_mixed_spec
     weights = spec["oscillation"]["reward_weights"]
     assert {name: cfg.rewards[name] for name in REWARD_NAMES} == weights
     assert set(REWARD_NAMES) <= set(reward_names(spec))
-    assert set(REWARD_NAMES).isdisjoint(reward_names(specification("foundation-jump-v10")))
     assert cfg.rewards["motion_tracking"] == 2.
-    assert cfg.rewards["step_down_leg_reach"] == -1.5
-    assert (cfg.port_leg_kp, cfg.port_leg_kd, cfg.observation_space) == (80, 1.5, 175)
+    assert cfg.rewards["step_down_leg_reach"] == spec["terrain_reward_weights"]["step_down_leg_reach"]
+    assert (cfg.port_leg_kp, cfg.port_leg_kd, cfg.observation_space) == ((40.0, 45.0), (1.8, 1.8), 175)
 
     schedule = TaskSchedule(96, "cpu", 214, spec)
     lanes = torch.stack([schedule.mask(task) for task in FLAT_TASKS]).any(0)
-    for task in ("jump", "airborne", "slope", "step_down", "bump", "balls"):
+    for task in (t for t in ("jump", "airborne", "slope", "step_down", "bump", "balls") if t in spec["tasks"]):
         assert schedule.mask(task).any()
         assert not (lanes & schedule.mask(task)).any()
 
@@ -83,7 +82,11 @@ def test_band_response_and_physics_tick_measurement():
             pooled += observer.interval_sums
     rms = oscillation_statistics(pooled)["leg_common_band_rms_rad_s"]
     assert rms[0] < .03
-    assert float(rms[1]) == pytest.approx(gain(10.)/math.sqrt(2), abs=.001)
+    lo, hi = specification("v37_baseline")["oscillation"]["band_hz"]
+    b_obs, a1_obs, a2_obs = band_coefficients(lo, hi, .005)
+    z10 = cmath.exp(-2j*math.pi*10.*.005)
+    gain10 = abs(b_obs*(1.-z10*z10)/(1.+a1_obs*z10+a2_obs*z10*z10))
+    assert float(rms[1]) == pytest.approx(gain10/math.sqrt(2), abs=.001)
     assert rms[2] == 0.
     assert rms[3] == pytest.approx(0., abs=1e-6)
 

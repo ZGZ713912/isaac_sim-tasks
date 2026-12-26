@@ -25,21 +25,10 @@ from wheeled_tasks.wheelbipe_port.mixed_curriculum import JumpMasteryState, Jump
 
 class ActiveJumpV36Test(unittest.TestCase):
     def test_v36_jump_contract_inheritance_scaling_and_header(self):
-        v35 = tp.specification("foundation-jump-v35")
-        v36 = tp.specification("foundation-jump-v36")
-        mixed_curriculum.validate(v35)
+        v36 = tp.specification("v37_baseline")
         mixed_curriculum.validate(v36)
 
-        # V35 stays completely unchanged.
-        self.assertAlmostEqual(v35["control"]["virtual_pair_overtravel_rad"], 0.2)
-        self.assertNotIn("push_height_target_m", v35["jump"])
-        self.assertNotIn("mastery_curriculum", v35["jump"])
-        self.assertNotIn("push_course", v35["jump"]["active_sequence"])
-        self.assertNotIn("jump_push_force", mixed_curriculum.reward_names(v35))
-        self.assertNotIn("jump_level_suppression", v35["reward_policy"])
-        self.assertNotIn("jump_exploration", v35)
-
-        # V36 enables barrier fixes, RMCS-synced control/command, push_course, mastery_curriculum, exploration.
+        # V36/V37 enables barrier fixes, RMCS-synced control/command, push_course, mastery_curriculum, exploration.
         self.assertAlmostEqual(v36["control"]["virtual_pair_overtravel_rad"], 0.35)
         self.assertEqual(v36["control"]["jump_pd_schedule"]["leg_kp_nm_per_rad"], {"hip": 75.0, "knee": 70.0})
         self.assertEqual(v36["control"]["jump_pd_schedule"]["leg_kd_nm_s_per_rad"], {"hip": 1.6, "knee": 1.4})
@@ -49,7 +38,7 @@ class ActiveJumpV36Test(unittest.TestCase):
         self.assertIn("jump_push_force", mixed_curriculum.reward_names(v36))
         self.assertIn("jump_level_suppression", v36["reward_policy"])
 
-        scaled = tp.specification("foundation-jump-v36", course_updates=5000)
+        scaled = tp.specification("v37_baseline", course_updates=5000)
         mixed_curriculum.validate(scaled)
         self.assertLess(scaled["jump"]["mastery_curriculum"]["stage1_ramp_updates"],
                         v36["jump"]["mastery_curriculum"]["stage1_ramp_updates"])
@@ -82,7 +71,7 @@ class ActiveJumpV36Test(unittest.TestCase):
         self.assertIn(f"kPushHeightTarget = {format(0.42, '.17g')};", header)
 
     def test_v36_push_height_step_force_leadin_linear_slope_and_fullgraph_compile(self):
-        v36 = tp.specification("foundation-jump-v36")
+        v36 = tp.specification("v37_baseline")
         s = TaskSchedule(32, "cpu", 107, v36)
         ids = torch.arange(32)
         jump = s.mask("jump")
@@ -152,7 +141,7 @@ class ActiveJumpV36Test(unittest.TestCase):
         self.assertGreater(o_comp.sequence.values["best_push_force"][jump].mean().item(), 0.2)
 
     def test_v36_mastery_curriculum_gating_and_state_roundtrip(self):
-        v36 = tp.specification("foundation-jump-v36")
+        v36 = tp.specification("v37_baseline")
         mc = dict(v36["jump"]["mastery_curriculum"], min_update=10, min_episodes=50.0, hold_updates=5,
                   stage1_ramp_updates=100, stage2_ramp_updates=100)
         v36["jump"]["mastery_curriculum"] = mc
@@ -201,7 +190,7 @@ class ActiveJumpV36Test(unittest.TestCase):
         self.assertAlmostEqual(m2.stage2_progress, m.stage2_progress)
 
     def test_v36_jump_exploration_exact_on_policy_std_floor(self):
-        v36 = tp.specification("foundation-jump-v36")
+        v36 = tp.specification("v37_baseline")
         je = dict(v36["jump_exploration"])
         validate_jump_exploration(je)
         self.assertAlmostEqual(compute_leg_std_floor(je, 0.0), 0.22)

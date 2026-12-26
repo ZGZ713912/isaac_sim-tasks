@@ -25,22 +25,12 @@ from wheeled_tasks.wheelbipe_port.wheel_stillness import (
 
 class WheelAntiJitterV36Test(unittest.TestCase):
     def test_v36_contract_and_real2sim_delay_dr(self):
-        v35 = tp.specification("foundation-jump-v35")
-        v36 = tp.specification("foundation-jump-v36")
+        v36 = tp.specification("v37_baseline")
         mixed_curriculum.validate(v36)
 
-        # V35 historical contracts stay untouched.
-        self.assertEqual(v35["real2sim"], "contracts/wheelbipe_real2sim_v34.json")
-        self.assertEqual(v35["body_ringing"]["bands_hz"], [[1.0, 5.5], [5.5, 18.0]])
-        self.assertEqual(v35["oscillation"]["band_hz"], [6, 14])
-        self.assertEqual(v35["pitch_wheel_gain_regularization"]["freq_hz_range"], [9.0, 18.0])
-        self.assertNotIn("wheel_stillness", v35)
-        self.assertNotIn("target_wheel_vel_wheel_gain", v35["pitch_wheel_gain_regularization"])
-
-        # V36 loads independent real2sim v36 contract aligned to V34 grounded wheel lag DR.
-        self.assertEqual(v36["schema"], "wheelbipe-coupled-real2sim-v36")
-        self.assertEqual(v36["base_profile"], "foundation-jump-v35")
-        self.assertEqual(v36["real2sim"], "contracts/wheelbipe_real2sim_v36.json")
+        # V36/V37 loads independent real2sim plant contract aligned to V34 grounded wheel lag DR.
+        self.assertEqual(v36["schema"], "wheelbipe-coupled-real2sim-v37")
+        self.assertEqual(v36["real2sim"], "configs/real2sim/v37_plant.json")
         r2s = real2sim.load(v36["real2sim"])
         wg = r2s["wheel_ground_dynamics"]
         self.assertTrue(wg["shared_bus_delay"])
@@ -66,11 +56,11 @@ class WheelAntiJitterV36Test(unittest.TestCase):
         names = mixed_curriculum.reward_names(v36)
         for reward_name in WHEEL_STILLNESS_REWARD_NAMES:
             self.assertIn(reward_name, names)
-        scaled = tp.specification("foundation-jump-v36", course_updates=5000)
+        scaled = tp.specification("v37_baseline", course_updates=5000)
         mixed_curriculum.validate(scaled)
 
     def test_wheel_stillness_targets_standstill_nyquist_and_ignores_fast_motion(self):
-        cfg = tp.specification("foundation-jump-v36")["wheel_stillness"]
+        cfg = tp.specification("v37_baseline")["wheel_stillness"]
         validate_wheel_stillness(cfg)
         obj = WheelStillnessObjectives(cfg, count=4, feedback_dt=0.005, policy_dt=0.02, device=torch.device("cpu"))
 
@@ -133,7 +123,7 @@ class WheelAntiJitterV36Test(unittest.TestCase):
         self.assertFalse(bool(obj.prev_action_ready[1]))
 
     def test_pitch_wheel_gain_reg_wheel_vel_channel(self):
-        v36 = tp.specification("foundation-jump-v36")
+        v36 = tp.specification("v37_baseline")
         pw_cfg = dict(v36["pitch_wheel_gain_regularization"])
         validate_pitch_wheel_gain_regularization(pw_cfg, valid_tasks=v36["tasks"])
 

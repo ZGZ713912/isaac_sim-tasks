@@ -152,7 +152,7 @@ def test_mixed_course_preserves_its_private_random_stream_and_lane_identity(tmp_
 
     class MixedClock(Clock):
         def __init__(self):
-            self.schedule = TaskSchedule(32, "cpu", 119, specification("foundation-jump-v1"))
+            self.schedule = TaskSchedule(32, "cpu", 119, specification("v37_baseline"))
 
         def learning_curriculum_state(self):
             return dict(role=self.schedule.role.clone(), generator=self.schedule.generator.get_state())

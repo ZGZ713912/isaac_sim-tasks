@@ -32,7 +32,7 @@ def scenario(rise, speed, over, count):
 
 def main():
     sys.path.insert(0, str(ROOT/"src"))
-    from wheeled_tasks.wheelbipe_port.training_profile import FLAT_MOTION_PROFILES, RIGID_PROFILES
+    from wheelleg.config import DEFAULT_PROFILE, specification
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--suite",choices=("platform","step_up","slope_spin","slope_still","step_down","bump","slope_jump","balls","motion","arc","flat_jump","regression","retention","jump_retention","fast_jump","height_jump","low_standup"),default="platform")
@@ -52,24 +52,17 @@ def main():
     p.add_argument("--rise", type=float, default=.2)
     p.add_argument("--speeds", type=float, nargs="+", default=[.5, .75, 1.])
     p.add_argument("--randomization-strength", type=float, default=0.)
-    p.add_argument("--training-profile", choices=("foundation-jump-v7", "foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20", *FLAT_MOTION_PROFILES), default="foundation-jump-v7")
+    p.add_argument("--training-profile", default=DEFAULT_PROFILE)
     p.add_argument("--python", default=sys.executable)
     a = p.parse_args()
-    no_platform_profiles = ("foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", *FLAT_MOTION_PROFILES)
-    step_up_profiles = ("foundation-jump-v15", "foundation-jump-v20")
-    if a.suite == "fast_jump" and a.training_profile not in ("foundation-jump-v34", "foundation-jump-v35", "foundation-jump-v36", "foundation-jump-v37"):
-        p.error("fast_jump requires foundation-jump-v34, foundation-jump-v35, foundation-jump-v36 or foundation-jump-v37")
-    if a.suite in ("jump_retention", "height_jump", "low_standup") and a.training_profile not in ("foundation-jump-v28", "foundation-jump-v29", "foundation-jump-v30", "foundation-jump-v31", "foundation-jump-v32", "foundation-jump-v33", "foundation-jump-v34", "foundation-jump-v35", "foundation-jump-v36", "foundation-jump-v37"):
-        p.error(f"{a.suite} requires a V28 through V37 profile")
-    if a.suite == "step_up" and a.training_profile not in step_up_profiles:
-        p.error("The chassis-first step-up suite requires foundation-jump-v15 or foundation-jump-v20")
-    if a.suite == "balls" and a.training_profile in RIGID_PROFILES:
-        p.error("The rigid motion courses have no ball-field scenario")
-    if a.suite == "arc" and a.training_profile not in (*no_platform_profiles, *step_up_profiles):
-        p.error("The arc suite requires the V11 cornering objective")
+    spec = specification(a.training_profile, a.course_updates)
+    if a.suite == "step_up" and "platform" not in spec:
+        p.error(f"{a.training_profile} does not define a platform/step_up task")
+    if a.suite == "balls" and "balls" not in spec:
+        p.error(f"{a.training_profile} does not define a ball-field task")
     if a.suite != "platform":
         return evaluate_suite(a)
-    if a.training_profile in (*no_platform_profiles, *step_up_profiles):
+    if "platform" not in spec:
         raise ValueError(f"{a.training_profile} does not train or evaluate the platform task")
     a.output.mkdir(parents=True, exist_ok=False)
     rows = []
@@ -98,11 +91,9 @@ def main():
 
 
 def evaluate_suite(a):
-    from wheeled_tasks.wheelbipe_port.training_profile import FLAT_MOTION_PROFILES, specification
+    from wheelleg.config import specification
     from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid,scenario_override,retention_warnings
     from torch.utils.tensorboard import SummaryWriter
-    if a.training_profile not in ("foundation-jump-v9", "foundation-jump-v10", "foundation-jump-v11", "foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20", *FLAT_MOTION_PROFILES) and not (a.suite == "regression" and a.training_profile == "foundation-jump-v8"):
-        raise ValueError("V9 suites require --training-profile foundation-jump-v9")
     if a.episodes < 1 or a.num_envs < 1:
         raise ValueError("Positive episode and target-lane counts are required")
     a.output.mkdir(parents=True,exist_ok=False)
@@ -113,7 +104,7 @@ def evaluate_suite(a):
     grid = scenario_grid(a.suite,update=a.course_update,tasks=tasks,
         bump_mastery="mastery" in spec.get("bump", {}),
         high_apex=spec["high_jump"]["apex_m"][1] if "high_jump" in spec and not a.reference_summary else None,
-        step_down_cfg=spec.get("step_down") if "step_down" in spec and a.training_profile in FLAT_MOTION_PROFILES else None)
+        step_down_cfg=spec.get("step_down"))
     if not grid:
         raise ValueError(f"{a.training_profile} has no tasks in the {a.suite} scenario suite")
     expected_cells = len(grid)

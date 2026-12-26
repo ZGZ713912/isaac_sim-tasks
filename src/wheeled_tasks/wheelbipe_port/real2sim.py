@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 ROOT = Path(__file__).resolve().parents[3]
-CONTRACT = "contracts/wheelbipe_real2sim_v3_20261110.json"
+CONTRACT = "configs/real2sim/v37_plant.json"
 V11_RIGID_SCHEMA = "wheelbipe-real2sim-v11-v1"
 V11_SCHEMA = "wheelbipe-real2sim-v11-v2"
 V20_RIGID_SCHEMA = "wheelbipe-real2sim-v20-v1"

@@ -320,7 +320,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         return age
 
     def _update_training_profile(self):
-        if not getattr(self.cfg, "port_training_profile", "").startswith("foundation-jump-"):
+        if getattr(self.cfg, "port_mixed_spec", None) is None:
             return super()._update_training_profile()
         if not getattr(self, "_port_ready", False) or hasattr(self, "eval_command"):
             return

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from test_wheelbipe_foundation_profile import fake_cfg
+from helpers import fake_cfg
 from wheeled_tasks.wheelbipe_port.cornering import (
     ARC_TASKS, GRAVITY, REWARD_NAMES, STAT_NAMES, CorneringObjectives,
     cornering_statistics, replace_level_terms,
@@ -46,7 +46,8 @@ def flat_curve_commands():
 
 
 def test_signed_lean_and_ground_height_are_consistent_with_cad_reach():
-    spec = specification("foundation-jump-v11")
+    spec = deepcopy(specification("v37_baseline"))
+    spec["cornering"].pop("full_bank_m_s2", None)
     corner = make_corner(spec, [True]*4)
     command = flat_curve_commands()
     height = torch.tensor([.305, .305, .42, .23])
@@ -68,7 +69,8 @@ def test_signed_lean_and_ground_height_are_consistent_with_cad_reach():
 
 
 def test_roll_penalties_bilateral_support_and_reversal():
-    spec = specification("foundation-jump-v11")
+    spec = deepcopy(specification("v37_baseline"))
+    spec["cornering"].pop("full_bank_m_s2", None)
     corner = make_corner(spec, [True, True, False, True])
     command = flat_curve_commands()
     command[3, 0] = 0.  # stationary spin
@@ -117,13 +119,12 @@ def test_roll_penalties_bilateral_support_and_reversal():
 
 
 def test_high_speed_sampler_retains_low_speed_and_exposes_all_signed_pairs():
-    name = "foundation-jump-v11"
+    name = "v37_baseline"
     spec = specification(name)
     cfg = fake_cfg()
     configure_profile(cfg, name)
     assert {k:cfg.rewards[k] for k in REWARD_NAMES} == spec["cornering"]["reward_weights"]
-    assert cfg.rewards["step_down_body_height"] == -1.
-    assert "cornering" not in specification("foundation-jump-v10")
+    assert cfg.rewards["step_down_body_height"] == spec["terrain_reward_weights"]["step_down_body_height"]
     baseline = deepcopy(spec)
     baseline.pop("cornering")
     baseline["arc_commands"].pop("fast")
@@ -135,7 +136,8 @@ def test_high_speed_sampler_retains_low_speed_and_exposes_all_signed_pairs():
     fast.reset(torch.arange(2048), 20000)
     covered = set()
     for k in range(5):
-        command, _ = fast.update_commands(t+5.*k, phase_for_update(20000, spec))
+        fast.update_commands(t + 5.*k, phase_for_update(20000, spec))
+        command, _ = fast.update_commands(t + 5.*k + 1.5, phase_for_update(20000, spec))
         lane = fast.mask("forward") | fast.mask("reverse") | fast.mask("dash")
         vx, yaw = command[lane, 0], command[lane, 2]
         assert ((vx*yaw).abs() <= 2.5+1.e-6).all()
@@ -147,7 +149,7 @@ def test_high_speed_sampler_retains_low_speed_and_exposes_all_signed_pairs():
 
 
 def test_arc_evaluation_turns_in_and_requires_motion_not_just_balance():
-    spec = specification("foundation-jump-v11")
+    spec = specification("v37_baseline")
     cells = scenario_grid("arc", tasks=spec["tasks"])
     assert len(cells) == 16
     cell = next(c for c in cells if c["command"][0] == -2.7 and c["height"] == .305)

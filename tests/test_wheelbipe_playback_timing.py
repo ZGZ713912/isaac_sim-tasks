@@ -87,7 +87,7 @@ def test_v32_gyro_bypass_and_lever_recurrence():
     assert imu.lever_substeps == 5
     assert imu.gyro_lpf_alpha.item() == 1.
     assert imu.alpha_lpf_alpha.item() == pytest.approx(1 - (25/26)**5)
-    torch.testing.assert_close(imu.r_nom, torch.tensor([[0., 0., -.124]]))
+    torch.testing.assert_close(imu.r_nom, torch.tensor([[0.02744, -0.0089, -0.124]]))
     imu.gyro_noise.zero_()
     imu.bias_walk.zero_()
     for _ in range(2):

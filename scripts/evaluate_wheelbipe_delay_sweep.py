@@ -501,7 +501,7 @@ def main() -> int:
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--onnx", type=Path, help="Path to exported ONNX policy")
     src.add_argument("--checkpoint", type=Path, help="Path to RSL-RL .pt checkpoint")
-    parser.add_argument("--training-profile", default="foundation-jump-v28")
+    parser.add_argument("--training-profile", default="v37_baseline")
     parser.add_argument("--seconds", type=float, default=12.0)
     parser.add_argument("--extra-delays-ms", default="0,10,15,20")
     parser.add_argument("--channels", default="cmd,torque,imu,all")

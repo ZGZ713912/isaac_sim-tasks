@@ -176,7 +176,7 @@ def main():
         cfg.port_record_peaks = True
         cfg.port_randomization_profile = 'requested'
         cfg.port_randomization_strength = a.randomization_strength
-        configure_profile(cfg,'foundation-v2')
+        configure_profile(cfg, 'v37_baseline')
         cfg.use_leg_random_start = False
         cfg.events.reset_base.params['pose_range'] = {}
         cfg.events.reset_base.params['velocity_range'] = {}

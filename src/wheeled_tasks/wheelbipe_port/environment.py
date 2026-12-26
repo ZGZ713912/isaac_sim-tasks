@@ -708,9 +708,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
             self.height_cmd.fill_(height)
 
     def _update_training_profile(self):
-        profile = getattr(self.cfg,"port_training_profile","legacy")
-        if (not getattr(self,"_port_ready",False) or hasattr(self,"eval_command")
-                or profile not in ("foundation-v1","foundation-v2")):
+        profile = getattr(self.cfg, "port_training_profile", None)
+        if not getattr(self, "_port_ready", False) or hasattr(self, "eval_command") or not profile:
             return
         from .training_profile import phase_for_update,apply_phase,specification
         update = max(getattr(self.cfg,"port_start_completed_updates",0),self._get_training_iteration())

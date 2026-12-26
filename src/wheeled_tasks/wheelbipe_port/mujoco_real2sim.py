@@ -22,14 +22,14 @@ import torch
 
 from . import real2sim
 from .model import ROOT
-from .training_profile import REAL2SIM_V30_PROFILE, specification
+from wheelleg.config import DEFAULT_PROFILE, specification
 
 LEG_JOINTS = ("L_joint1", "LL_joint1", "R_joint1", "RR_joint1")
 WHEEL_JOINTS = ("L_joint3", "R_joint3")
 SPRING_SLIDES = ("L_spring_slide", "R_spring_slide")
 
 
-def load_unified_params(profile_name: str = REAL2SIM_V30_PROFILE, root: Path = ROOT) -> dict:
+def load_unified_params(profile_name: str = DEFAULT_PROFILE, root: Path = ROOT) -> dict:
     """Resolve all 7 unified Isaac/MuJoCo parameter groups from the versioned contract."""
     spec = specification(profile_name)
     r2s = real2sim.load(spec["real2sim"], root=root)
