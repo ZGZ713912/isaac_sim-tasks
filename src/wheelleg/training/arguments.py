@@ -43,11 +43,6 @@ def build_parser():
         type=float,
         help="Save and stop managed training at the first completed update at or above this PPO seconds limit",
     )
-    parser.add_argument(
-        "--benchmark-without-balls",
-        action="store_true",
-        help="Diagnostic benchmark only: omit ball rigid bodies, retaining the same task quotas",
-    )
     parser.add_argument("--task", choices=("flat", "rough"), default="flat")
     parser.add_argument("--num-envs", type=int, default=4096)
     parser.add_argument("--iterations", type=int, help="Defaults to the profile budget, or 50 for benchmark")

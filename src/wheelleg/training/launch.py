@@ -18,6 +18,7 @@ from .receipts import record_runtime, save
 
 
 def main(argv=None):
+    os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     args, profile, solver, gap_limit = parse_args(argv)
     if args.sampling_backend == "gpu-compiled":
