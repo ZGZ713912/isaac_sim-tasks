@@ -1,176 +1,61 @@
 # isaac_wheeled_rl_train
 
-源码、正式合同和系统说明进入 Git；AI 报告、中间产物和导出包保存在仓库根目录的本地 AI 工作目录。
-目录和提交规则见[仓库文件归属](docs/REPOSITORY_LAYOUT.md)与[协作约定](AGENTS.md)。
+轮腿机器人强化学习训练、Real2Sim 闭链动力学建模与离线评测仓库（`wheelleg` 架构）。
 
-轮腿机器人强化学习训练、闭链机构建模与仿真验证。
+源码、声明式训练配置、正式合同、认证机械模型与长期系统说明进入 Git；AI 报告、训练日志、检查点与导出包保存在本地 `.codex/`、`.opencode/` 或 `.gemini/` 目录。详细规则见 [仓库文件归属](docs/REPOSITORY_LAYOUT.md) 与 [协作约定](AGENTS.md)。
 
-WheelBipe 完整混合训练使用 `foundation-jump-v20`。课程固定 20,000 次 PPO 更新，使用 175D 传感器历史 actor、78D critic 和 6D 动作。启动与评测见 [V20 轮腿完整课程](docs/WHEELBIPE_FULL_CURRICULUM_V20.md)。
-平地运动、主动跳和落地训练见 [V23 平地专项课程](docs/WHEELBIPE_MOTION_JUMP_V23.md)；基于 2026-12-10 耦合辨识参数的新一代训练入口见 [V25 Real2Sim 拟合模型](docs/WHEELBIPE_REAL2SIM_V25.md)（`foundation-jump-v25`）。
+## 目录结构
 
-## 连杆与气簧建模工具
+| 目录 | 职责 |
+|---|---|
+| `src/wheelleg/` | 主力分层代码包（`hardware` / `sim` / `config` / `curriculum` / `rewards` / `env` / `rl` / `eval` / `trainctl`） |
+| `configs/` | 声明式训练配置（`configs/profiles/v37_baseline.json`）与实车标定配置（`configs/real2sim/v37_plant.json`） |
+| `contracts/` | 正式验收口径与域随机化合同（如 `wheel_leg_acceptance_requirements_v2.json`） |
+| `scripts/` | 训练、预检、评测、ONNX 导出、RMCS 头文件生成、`trainctl` 安装与仓库卫生检查入口 |
+| `tests/` | 纯 CPU 可执行的配置等价性、动力学、课程、奖励、评测与 `trainctl` 回归测试 |
+| `model/` | 经 SHA-256 认证的 `wheel_leg_v2.0.2/friction_v1/isaac` 资产及实车辨识参数 |
+| `third_party/wheelbipe/` | 经 `provenance.json` 校验的上游 `WheelbipeV14Env` 基准环境 |
+| `docs/` | 架构说明、环境搭建、`trainctl` 手册与长期能力验收文档 |
 
-已将URDF审计、网格归属清理、四杆闭合、气簧移动副、力曲线拟合、动力验证和打包整理为
-[可复现工具链](tools/README.md)。完整研究模型在 `model/纯底盘_v5/urdf/`，
-[安装与华南虎对照](docs/V5_SPRING_INSTALLATION.md)说明气簧如何跨接大腿/小腿。
-
-```bash
-# 使用已安装 Sim6 / Lab3 的 Python；输出目录须为新目录。
-OMNI_KIT_ACCEPT_EULA=YES python scripts/preview_v5_springs.py \
-  --view whole --output .codex/report/v5_preview_new
-```
-
-原生窗口展示双侧连杆和气簧的真实PhysX联动，可调角度、开关气簧、暂停及切换特写。
-模型生成与验证命令见工具README；重复ZIP和运行产物不提交。
-
-## 当前主线：V5 多任务课程与固定评测
-
-- [V5.4部署对接文档](docs/V54_DEPLOYMENT_INTERFACE.md)：模型结构、35D输入、6D动作、坐标／单位、PD与时序，以及经过训练侧对照的NumPy/ONNX示例。
-- [V5代码架构](docs/V5_ARCHITECTURE.md)：当前入口、资产/控制、课程/奖励、行为验收、checkpoint与远端进程的职责边界。
-- 训练图表统一使用 **TensorBoard**。当前入口经SSH转发为 `http://127.0.0.1:6006`，重连命令见运行手册。
-- [SCUT35 可测量观测与分批训练](docs/V5_SCUT35_SENSOR_CONTRACT.md)：35D 单帧、仅编码器/IMU/命令输入，200Hz 物理与 50Hz 策略；新增运行中逐批回收和 GPU 容量探针。
-- 新基础合同：`contracts/v5_locomotion_v2.json`；`scripts/run_chassis_blocks.py`按500更新分块训练并独立评测，保留初始基线和通过验收的权重。
-- 固定评测入口：`scripts/evaluate_chassis.py`。逐例检查高度、速度、yaw、漂移和回合结束原因；不以混合reward判断技能是否通过。
-
-## V5.0 完整功能与多场景历史设计
-
-- 模型原件与审计：`model/纯底盘_v5/`；[气弹簧曲线与拟合说明](model/纯底盘_v5/gas_spring/README.md)。
-- [机器可读计划](contracts/v5_full_training_plan.json)为设计记录，尚不是可执行训练合同。V5 的惯量精度、质量疑点、主动轴映射和气弹簧安装基准仍需确认。
-
-> **V4.0 仅使用下列新增入口。** 旧V3.x/35D入口和自研算法存在已记录缺陷，保留用于历史审查，不是V4正确性依据。代码/环境检查通过也不代表已训练出有效策略或可直接上实机。
-
-## V4.0 独立研究线
-
-- 第二轮通过独立 `contracts/own_v40_v2.json` 选择；v1 默认值和原始合同保留。v2 扩大位置动作范围、采用有限膝区间的 97% 软奖励、接入观测噪声和初始速度扰动，取消 v1 额外的过早终止；不包含完整复旦 encoder 或质量/摩擦/延迟随机化。
-- 契约：`contracts/own_v40_v1.json`，25D×5帧=125D actor，29D privileged critic，6动作；200Hz物理/100Hz策略。当前是普通PPO＋FrameStack，不冒充复旦的显式历史估速辅助训练。
-- 宏观髋—膝—轮关系保持串联；髋/轮continuous，膝机械内角35°～80°。链传动在执行器层校准，不因同轴布局自动认定耦合；当前扭矩/惯量为关节空间研究先验，非识别后的真实电机指令。
-- 用户明确批准的模型清单：`assets/urdf_v40/research_manifest.json`。只排除6对直接关节连接体内部接触，对外/非邻接碰撞与硬限位保留。原`manifest.json`的材料审查仍false，未削切/镜像/伪修CAD。
-- 框架：Isaac Sim5.1.0、Isaac Lab **仓库tag v2.3.0/commit3c6e67bb…**、Python3.11、Torch2.7.0+cu128、RSL3.0.1。Lab的内部Python包版本并不叫2.3.0，入口同时核对它们和真实源码commit。
-- 采样采用48步（100Hz下0.48s）；PPO优化器参考华南虎普通PPO，上限20,000迭代。先显式2/100迭代短测再测吞吐，不能把上限或奖励上升当作收敛证明。
-
-```bash
-# 用已配置好的目标Python3.11解释器；不会启动仿真。
-/path/to/isaac-env/bin/python scripts/train_v40.py --preflight-only --research --headless
-# 从本机了解受管tmux启动/预算/回传参数（默认不联网/不启动）。
-python scripts/start_v40_tmux.py --help
-python scripts/pull_v40_artifacts.py --help
-```
-
-实际运行必须先过模型/版本/单环境检查，再通过独立tmux会话。主入口是`train_v40.py`；配套`check_v40_env.py`、`play_v40.py`、`evaluate_v40.py`、`export_v40_onnx.py`。初测需显式小环境数、2迭代及短时间预算；给保存、独立导出、回传预留至少30分钟。完整操作与限制见 [Isaac入口](docs/V40_ISAAC_RUN.md)、[预算和回传](docs/V40_TIMED_RUN.md)、[评估](docs/V40_EVALUATION.md)、[导出](docs/V40_EXPORT.md)、[资产审查](docs/V40_ASSETS.md)。
-
-## 以下为旧V3.x/并联腿历史说明（不要作为V4启动指南）
-
-轮足(Wheeled-biped)机器人端到端运动控制的训练与部署双仓库。训练端基于
-**Isaac Sim + Isaac Lab + rsl_rl**,部署端基于 **ROS2 + ros2_control + ONNX Runtime**,
-两仓以一份冻结的策略合同(35D 观测 → 6D 动作)为唯一接口权威。
-
-核心设计:训练中保留腿部并联结构与气弹簧的物理形态,通过单一 policy 实现
-end-to-end 的多任务盲走控制(平移 / 小陀螺 / 冲刺 / 变高),sim2real 依赖
-合同对齐 + 域随机化 + 延迟建模,不做补偿策略。
-
-```text
-训练:Isaac Lab 200Hz 物理 × 4 ──► 50Hz 策略 ──► PPO(adaptive-KL)
-部署:500Hz PD 闭环 ──► 50Hz ONNX 推理 ──► MuJoCo sim2sim / 真机串口
-```
-
-## 架构说明
-
-三包架构,依赖严格单向(完整文件级树见 [docs/project_tree.md](docs/project_tree.md)):
-
-| 包 | 职责 | 关键内容 |
-|---|---|---|
-| `wheeled_world` | 机器人物理形态 | ArticulationCfg(并联腿+气弹簧+armature 折算)、实测曲线电机模型 |
-| `wheeled_tasks` | 环境与课程 | DirectRLEnv(35D/43D/6D)、腾空-落地/台阶/坡面状态机、特殊模式指令桶、延迟 ring、域随机化、rough 高度场、跳跃稠密轨迹族 |
-| `wheeled_algo` | 算法插件层 | 共享 PPO 循环 + 五个分支、runner_class 分发、ONNX exporter、实验注册表 |
-
-两条训练通道并存:
-
-- **rsl_rl 集成(main 主路径)**:分支实现为 rsl_rl ActorCritic 子类,经
-  `class_name` 注入由官方 OnPolicyRunner 训练——与生态工具(分布式/日志/续训)天然兼容;
-- **自研 ExtPPOLoop(`self-impl` 分支)**:紧凑的采集→GAE→更新循环 +
-  extra_loss/surrogate_penalty 两个钩子,五分支各 ~120 行,本机 CPU 可收敛实证——
-  教学与快速迭代用。
-
-```text
-一个控制步的数据流(训练端)
-policy action ─► 解码(腿位置目标+轮速度目标)─► 动作延迟(20-60ms)
-  ─► 200Hz 物理内环(弹簧施力/PD)─► 观测延迟(20-80ms)+噪声
-  ─► 35D 观测拼装 ─► reward 表(exp 核跟踪+惩罚+跳跃轨迹族)─► GAE/PPO 更新
-```
-
-## 创新点
-
-相对已验证的赛季开源实践,本仓库在**工程形态**上做了六件事:
-
-1. **双训练通道**。赛季方案只有一条与 rsl_rl 深耦合的路径;本仓库把"算法机制"
-   (自研 ExtPPOLoop,可读可改可断言)与"生产形态"(rsl_rl 官方 Runner,可上服务器
-   全规模)分离为两条分支,同一份环境合同、同一组分支语义,学习路径与产出路径互不污染。
-
-2. **实验体系产品化**。控制变量实验从"散落的 cfg 副本"升级为注册表
-   (`ExperimentSpec`)+ 一键运行 + 断点续训 + `metrics.jsonl` 落盘 + 跨实验对比表/CSV。
-   一组对比实验之间强制单变量(exp003 vs exp004 仅 cost limit 不同),实验史可复现。
-
-3. **测试即规格**。7 套件 / 659 行纯 torch 回归(赛季方案为 0 行测试),三层断言:
-   行为断言(delay lag 语义、FSM 转换)、收敛断言(每个算法分支必须证明 toy 收敛)、
-   性质断言(轨迹边界条件、扭矩限幅 droop、桶互斥)。全部组件无需 Isaac Sim 即可验证。
-
-4. **合同工程化**。35D→6D 冻结合同独立成文(CONTRACT.md)并配校验器
-   (名称/shape/dtype/零输入前向四道检查),合同变更走五处同步流程;
-   critic 侧特权观测(43D)可自由扩展而不触碰部署面。
-
-5. **延迟与指令的向量化工程**。逐 env 延迟缓冲为预分配 ring(无每步分配)、
-   特殊模式指令桶与按地形指令覆盖全向量化(无逐 env Python 循环)——
-   4096 env 规模下避免隐式同步与 O(N) 解释器循环两类隐形税。
-
-6. **机制文档化**。每个机制的语义、调参入口、常见坑(migration.md 五大坑按踩中概率
-   排序、sim2real 排查表按症状→首查/次查组织)沉淀为 10 篇 docs,而不是散在注释里。
-
-## 核心机制速览
-
-| 机制 | 要点 | 详见 |
-|---|---|---|
-| 观测合同 | 35D = 指令3+高度1+IMU6+关节12+上帧动作6+模式标志7;critic 另含特权流+DR 回读 | [CONTRACT](../isaac_wheeled_rl_deploy/CONTRACT.md) |
-| Reward | exp 核速度/高度跟踪 + 力矩/加速度/动作率惩罚 + 跳跃全轨迹族;稀疏奖励与裸辅助力是已知陷阱 | docs/environment.md |
-| 指令课程 | spin(2π–4.5π)/dash(2–3 m/s) 按迭代数分批启用,桶互斥 | docs/environment.md |
-| 域随机化 | 质量/COM/材质/PD/摩擦,startup+reset(720 步门控)两档,采样值回读进 critic | docs/environment.md |
-| 延迟 | obs 20–80ms / act 20–60ms 逐 env 重采样;不足则实机抖动,过大则定点静差 | ../isaac_wheeled_rl_deploy/docs/timing.md |
-| 算法分支 | HIM(一步特权估计)/ DreamWaQ(VAE)/ NP3O(约束)/ GRU(记忆)/ FrameStack(对照) | docs/algorithms.md |
-| 辨识 | real2sim:真机 bag 回放 vs MuJoCo 同轨迹,曲线对齐;轮电机直接辨识 | ../isaac_wheeled_rl_deploy/docs/sim2real.md |
+架构细节与模块依赖方向见 [docs/architecture.md](docs/architecture.md)。
 
 ## 快速开始
 
+### 1. 纯 CPU 验证（无需 GPU / Isaac Sim）
+
+依赖矩阵见 [docs/server_setup.md](docs/server_setup.md)（Python 3.11、Torch `2.7.0`、`rsl-rl-lib==2.3.3`）。
+
 ```bash
-# 本机验证(无 Isaac Sim):CPU torch + rsl-rl-lib==2.3.3
-PYTHONPATH=src python tests/test_mdp.py
-PYTHONPATH=src python tests/test_rsl_rl_smoke.py
-PYTHONPATH=src python tests/test_algorithms.py
-
-# 实验(本机 toy 模式)
-python scripts/run_experiment.py --list
-python scripts/run_experiment.py --exp exp001_him_latent16 --iterations 60
-python scripts/compare_experiments.py runs/*
-
-# 服务器训练(Isaac Lab 环境)
-./isaaclab.sh -p scripts/train.py --task WheeledBiped-Flat-v0 \
-    --num_envs 4096 --max_iterations 20000 --headless
-./isaaclab.sh -p scripts/export_onnx.py --checkpoint logs/*/model_final.pt --output policy.onnx
+CUDA_VISIBLE_DEVICES="" PYTHONPATH="$PWD/src:$PWD/tests" python -m pytest tests -q
+python scripts/check_repository_hygiene.py
 ```
 
-## 文档
+### 2. 训练与托管控制（Isaac Sim 5.1 + Isaac Lab）
 
-| 文档 | 内容 |
-|---|---|
-| [docs/architecture.md](docs/architecture.md) | 三包架构、依赖方向、设计决策 |
-| [docs/environment.md](docs/environment.md) | 环境机制逐项详解 |
-| [docs/algorithms.md](docs/algorithms.md) | 算法分支指南 |
-| [docs/experiments.md](docs/experiments.md) | 实验工作流 |
-| [docs/migration.md](docs/migration.md) | 自有机器人迁移清单 |
-| [docs/project_tree.md](docs/project_tree.md) | 两仓库文件级架构树 |
-| [docs/server_setup.md](docs/server_setup.md) | 服务器训练环境搭建(版本矩阵/验证/云端工作流) |
+训练入口默认加载声明式基线配置 `v37_baseline`（兼容别名 `foundation-jump-v37`），也支持直接传入 `configs/profiles/*.json` 路径：
 
-## 硬件与已知限制
+```bash
+# 零 PPO 原生预检
+python scripts/train_wheelbipe_port.py \
+  --mode preflight --training-profile v37_baseline \
+  --num-envs 64 --steps 200 --output .gemini/artifacts/preflight_check
 
-- 训练硬件实测参考:RTX 5070 Ti 16GB / 云端 4090,flat+rough 全程约 300–500 卡时
-- 已知限制:rough 地形 patch 级难度课程、云台系指令模式、wheel_forward_scan 预瞄未实现;
-  辅助损失的 rsl_rl 侧接线规划中(完整实现见 self-impl 分支的 ExtTrainer 路径);
-  部署侧 RealBridge 帧字节需与固件对齐
+# 通过 trainctl wheelbipe 托管训练（支持保存退出与冷恢复，详见 docs/TRAINCTL.md）
+python scripts/install_trainctl.py
+trainctl wheelbipe init <session_dir> --source <frozen_source> --python <isaac_python> -- \
+  --task flat --training-profile v37_baseline --num-envs 4096 --iterations 25000 --seed 107
+```
+
+### 3. 新增版本配置（无需改动加载器代码）
+
+在 `configs/profiles/` 下新增 JSON 文件并声明 `"base_profile": "v37_baseline"` 与嵌套增量覆盖项即可，加载器会自动执行递归深合并、课程预算缩放与结构校验。
+
+## 关键文档
+
+- [docs/architecture.md](docs/architecture.md)：`src/wheelleg/` 分层架构与单向依赖边界
+- [docs/REPOSITORY_LAYOUT.md](docs/REPOSITORY_LAYOUT.md)：仓库文件归属与 Git 卫生检查
+- [docs/server_setup.md](docs/server_setup.md)：Python / Torch / RSL-RL / Isaac 环境矩阵
+- [docs/TRAINCTL.md](docs/TRAINCTL.md)：协作暂停、磁盘保存退出与冷恢复手册
+- [docs/WHEEL_LEG_ACCEPTANCE.md](docs/WHEEL_LEG_ACCEPTANCE.md)：轮腿长期能力验收清单
+- [docs/RMCS_JUMP_POLICY_HEADER.md](docs/RMCS_JUMP_POLICY_HEADER.md)：RMCS 部署头文件与导出合同
+- [docs/WHEELBIPE_BUMP_V37.md](docs/WHEELBIPE_BUMP_V37.md)：V37 过坎掌握课程与轮端抗抖动说明
