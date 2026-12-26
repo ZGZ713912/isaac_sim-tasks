@@ -62,6 +62,7 @@ class WheelbipePortEnv(WheelbipeV14Env):
             cfg.robot_cfg.actuators["scan"] = IdealPDActuatorCfg(
                 joint_names_expr=["gimbal_.*_joint"], stiffness=0., damping=0.,
                 effort_limit=10., effort_limit_sim=10., velocity_limit_sim=100.)
+        self.wheel_power = None
         self._port_ready = False
         self._port_reset_q = None
         self.leg_transmission = None
@@ -138,6 +139,10 @@ class WheelbipePortEnv(WheelbipeV14Env):
         self._reward_before_previous_electrical = self.motor_effort.clone()
         self.port_training_phase = None
         self._initialize_domains()
+        spec = getattr(cfg, "port_mixed_spec", None) or {}
+        if "wheel_power" in spec:
+            from .wheel_power import WheelPower
+            self.wheel_power = WheelPower(spec, self.num_envs, self.device, self.feedback_dt)
         self._port_ready = True
         self.port_physics_calls = 0
         self.port_control_calls = 0
@@ -234,6 +239,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
             root[:,2] += (penetration+.002).clamp_min(0.)
             self.robot.write_root_state_to_sim(root,env_ids)
             self.wheel_response.reset(env_ids)
+            if self.wheel_power is not None:
+                self.wheel_power.reset(env_ids)
             if self.leg_timing is not None:
                 self.leg_timing.reset(env_ids)
             if getattr(self, "policy_action_delay", None) is not None:
@@ -574,6 +581,12 @@ class WheelbipePortEnv(WheelbipeV14Env):
             return None
         return torch.zeros(self.num_envs,device=self.device,dtype=torch.bool)
 
+    def _pre_physics_step(self, actions):
+        super()._pre_physics_step(actions)
+        if self.wheel_power is not None:
+            update = max(getattr(self.cfg, "port_start_completed_updates", 0), self._get_training_iteration())
+            self.wheel_power.begin_interval(update, training=getattr(self.cfg, "port_power_curriculum", False))
+
     def _apply_action(self):
         control_tick = self.port_physics_calls % self.feedback_substeps == 0
         if control_tick:
@@ -584,6 +597,9 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if control_tick:
             self.port_control_calls += 1
             self._apply_motor_control(q, dq)
+            if self.wheel_power is not None:
+                self.motor_effort[:, 2::3] = self.wheel_power.delivered(
+                    self.motor_effort[:, 2::3], dq[:, 2::3])
         # At intermediate native ticks the measured motor effort remains held.
         self._apply_plant_efforts(q, dq)
         self._update_obs()
@@ -647,6 +663,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
         enabled = self.finish_init & (self.episode_length_buf*self.step_dt >= self.predefined_reset_ground_zero_torque_until_time)
         self._observe_motor_request(dq, wheels, enabled)
         motor.masked_fill_(~enabled[:, None], 0.)
+        if self.wheel_power is not None:
+            motor[:, 2::3] = self.wheel_power.command(motor[:, 2::3], pd_velocity[:, 2::3])
         if getattr(self, "wheel_ground_dynamics", None) is not None:
             motor[:, 2::3] = self.wheel_ground_dynamics.apply(motor[:, 2::3])
             motor.masked_fill_(~enabled[:, None], 0.)
@@ -735,6 +753,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
                 self._reward_previous_electrical,self._reward_before_previous_electrical))
             self._reward_before_previous_electrical.copy_(self._reward_previous_electrical)
             self._reward_previous_electrical.copy_(self.motor_effort)
+        if self.wheel_power is not None:
+            reward_terms["wheel_power_excess"] = self.wheel_power.cost / max(1, self.wheel_power.samples)
         return reward_terms
 
     def constraint_gaps(self):
@@ -789,6 +809,8 @@ class WheelbipePortEnv(WheelbipeV14Env):
         if self._port_ready:
             constraint_peak = self._measure_constraint_peak()
             logs = self.extras.setdefault("log",{})
+            if self.wheel_power is not None:
+                logs.update(self.wheel_power.logs())
             if self.leg_transmission is not None:
                 leg_ids = self._native_leg_index
                 q, dq = self.robot.data.joint_pos[:, leg_ids], self.robot.data.joint_vel[:, leg_ids]

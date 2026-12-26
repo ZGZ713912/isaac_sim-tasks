@@ -68,6 +68,13 @@ def main():
         help="Preflight only: record four steady policy steps after four warmup steps")
     parser.add_argument("--randomization-profile",default="requested")
     parser.add_argument("--randomization-strength",type=float,default=1.)
+    parser.add_argument("--wheel-power-stress", action="store_true",
+        help="Zero-PPO preflight only: alternate high wheel demands to exercise the shared limiter")
+    parser.add_argument("--wheel-referee-w", type=float, nargs=2, metavar=("MIN", "MAX"),
+        help="V37 referee power range in W before buffer and boost. Use equal values for a fixed base.")
+    parser.add_argument("--wheel-boost-probability", type=float, help="V37 per-episode Shift probability")
+    parser.add_argument("--wheel-hard-ramp", type=float, nargs=2, metavar=("START", "END"),
+        help="V37 course fractions for the transition from penalty only to strict shared power")
     parser.add_argument("--training-profile",choices=("legacy", *PROFILE_PATHS),default="legacy")
     parser.add_argument("--caps-spatial-weight", type=float,
         help="V13 spatial action smoothness weight; 0 disables this loss term")
@@ -127,6 +134,14 @@ def main():
             raise ValueError("Legacy training does not support course scaling")
         elif any(value is not None for value in step_up.values()):
             raise ValueError("Step-up sampling overrides require the V15 profile")
+        power_options = {key: value for key, value in {
+            "referee_w": args.wheel_referee_w, "boost_probability": args.wheel_boost_probability,
+            "hard_ramp_fraction": args.wheel_hard_ramp}.items() if value is not None}
+        if power_options:
+            if "wheel_power" not in profile:
+                raise ValueError("Wheel power options require a profile with wheel_power")
+            from wheeled_tasks.wheelbipe_port.wheel_power import validate_power
+            validate_power(profile["wheel_power"] | power_options)
         caps = profile.get("caps")
         study = None
         body_ringing = None
@@ -190,6 +205,8 @@ def main():
         parser.error("--resume requires a pinned managed session; legacy model-only checkpoints cannot cold-resume")
     if args.managed_control_dir is not None and args.mode!="train":
         parser.error("Only PPO training can use a managed control binding")
+    if args.wheel_power_stress and (args.mode != "preflight" or "wheel_power" not in profile):
+        parser.error("--wheel-power-stress requires a wheel power preflight")
     if args.profile_sampling and (args.mode != "preflight" or args.steps < 8):
         parser.error("--profile-sampling requires a preflight with at least eight steps")
     if args.preflight_course_update is not None and (args.mode != "preflight"
@@ -285,6 +302,11 @@ def main():
         cfg.rewards["port_leg_target_projection"] = -args.leg_target_projection_penalty
         from wheeled_tasks.wheelbipe_port.training_profile import configure_profile,apply_phase
         configure_profile(cfg,args.training_profile,course_updates=args.course_updates,**step_up)
+        cfg.port_power_curriculum = args.mode in ("train", "preflight", "benchmark")
+        if power_options:
+            cfg.port_mixed_spec["wheel_power"].update(power_options)
+            effective = json.dumps(cfg.port_mixed_spec, sort_keys=True, separators=(",", ":")).encode()
+            cfg.port_profile_sha256 = hashlib.sha256(effective).hexdigest()
         if caps is not None:
             from wheeled_tasks.wheelbipe_port.action_smoothness import validate_settings
             validate_settings(caps, args.policy_hz)
@@ -451,6 +473,7 @@ def main():
             receipt["effective_course_sha256"] = cfg.port_profile_sha256
         if args.mode=="preflight":
             peak_gap = 0.
+            peak_power_excess = peak_controllable = peak_penalty = 0.
             minimum_spring = float("inf")
             maximum_spring = 0.
             terminated = 0
@@ -473,6 +496,9 @@ def main():
             with profiler:
                 for step in range(args.steps):
                     actions = torch.empty(args.num_envs,6,device=env.device).uniform_(-.2,.2)
+                    if args.wheel_power_stress:
+                        actions[:, 4:] = 2. if step % 10 < 5 else -2.
+                        actions[::2, 5].neg_()
                     ascent_lanes = ascent.lanes() if ascent is not None else None
                     observations,reward,done,extras = wrapped.step(actions)
                     parts = (env.robot.data.joint_pos,env.robot.data.joint_vel,env.robot.data.root_state_w,
@@ -486,6 +512,16 @@ def main():
                         raise ValueError("Nonfinite source observations")
                     if env._obs_raw_policy_has_nonfinite.any() or env._obs_raw_critic_has_nonfinite.any():
                         raise ValueError("Source observation sanitization hid a nonfinite raw input")
+                    if env.wheel_power is not None:
+                        power = env.wheel_power
+                        if power.samples != cfg.decimation // env.feedback_substeps:
+                            raise ValueError("Missed wheel power control tick")
+                        penalty = env._last_reward_terms["wheel_power_excess"]
+                        peak_penalty = max(peak_penalty, float(-penalty.amin()))
+                        peak_power_excess = max(peak_power_excess, float(power.peak_excess))
+                        peak_controllable = max(peak_controllable, float(power.peak_controllable))
+                        if power.strength == 1. and peak_controllable > 1.e-3:
+                            raise ValueError("Exceeded shared wheel power budget")
                     peak_gap = max(peak_gap,float(env.port_constraint_gap_peak))
                     minimum_spring = min(minimum_spring,float(env.spring_force.min()))
                     maximum_spring = max(maximum_spring,float(env.spring_force.max()))
@@ -506,6 +542,13 @@ def main():
             if str(env.device).startswith("cuda"):
                 torch.cuda.synchronize(env.device)
             sample_elapsed = time.perf_counter()-sample_started
+            if args.wheel_power_stress and not peak_penalty > 0.:
+                raise ValueError("Wheel power stress did not exercise the excess penalty")
+            if env.wheel_power is not None:
+                receipt["wheel_power"] = dict(hard_fraction=env.wheel_power.strength,
+                    peak_excess_w=peak_power_excess, peak_controllable_excess_w=peak_controllable,
+                    peak_paid_penalty_per_step=peak_penalty,
+                    last_interval={k: float(v) for k, v in env.wheel_power.logs().items()})
             receipt.update(status="preflight_complete",native_steps=args.steps,
                 preflight_sample_wall_s=sample_elapsed,
                 preflight_policy_steps_per_s=args.steps*args.num_envs/sample_elapsed,

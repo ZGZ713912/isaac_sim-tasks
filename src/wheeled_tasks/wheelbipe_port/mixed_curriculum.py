@@ -42,6 +42,8 @@ def reward_names(spec):
             sequence += ("jump_crouch_stability",)
         if "push_course" in spec["jump"]["active_sequence"]:
             sequence += ("jump_push_force",)
+    if "wheel_power" in spec:
+        sequence += ("wheel_power_excess",)
     oscillation = tuple(spec.get("oscillation", {}).get("reward_weights", {}))
     body_ringing = tuple(spec.get("body_ringing", {}).get("reward_weights", {}))
     roll_damping = tuple(spec.get("roll_damping", {}).get("reward_weights", {}))
@@ -130,6 +132,9 @@ def validate(spec):
     if j.get("reward_version", 1) >= 5:
         from .jump_objectives import validate_objective
         validate_objective(j)
+    if "wheel_power" in spec:
+        from .wheel_power import validate_power
+        validate_power(spec["wheel_power"])
     _validate_extensions(spec)
     if "step_down" in tasks:
         from .terrain_curriculum import validate_terrain

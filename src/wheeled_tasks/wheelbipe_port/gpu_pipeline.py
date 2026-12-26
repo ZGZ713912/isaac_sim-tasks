@@ -81,6 +81,11 @@ def install(env, backend):
             env.control.async_finite_check = True
             q = env.robot.data.joint_pos[:, env._motor_index]
             legs = q[:, env._leg_output_index]
+            power = getattr(env, "wheel_power", None)
+            if power is not None:
+                wheels = q[:, 2::3]
+                power.project = TensorCudaGraph(power._project, wheels, wheels, power.buffer, power.blend)
+                captured.append("wheel_power")
             timing = env.leg_timing
             if timing is not None:
                 timing.update_replay = StatefulCudaGraph(timing._update,
