@@ -378,8 +378,6 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         schedule.reset(env_ids, getattr(self, "_mixed_update", 0))
         if self._step_up_wheel_materials is not None:
             self._update_ground_recovery_friction(env_ids)
-        if self.scan is not None:
-            self.scan.reset(env_ids)
         self.jump_observer.reset(env_ids)
         selected = (schedule.mask("jump") | schedule.mask("airborne"))[env_ids]
         ids = env_ids[selected]
@@ -474,6 +472,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
 
         if self.terrain_objectives is not None:
             self._reset_v9_terrain(env_ids)
+        if self.scan is not None:
+            self.scan.reset(env_ids)
 
     def _update_ground_recovery_friction(self, env_ids):
         from .step_up import GROUND_RECOVERY, ground_recovery_wheel_friction
@@ -1028,9 +1028,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
                     self.cornering.motion_log(logs)
                     schedule.spin_course.log(logs, self.command[:, 2], self.robot.data.root_ang_vel_b[:, 2],
                         self.terrain_objectives, rewards, self.reset_terminated)
-                    for i, axis in enumerate(("yaw", "pitch")):
-                        logs[f"Gimbal/{axis}_mae_rad"] = self.scan.error[:, i].abs().mean()
-                        logs[f"Gimbal/{axis}_abs_rad"] = self.robot.data.joint_pos[:, self.scan.ids[i]].abs().mean()
+                    if self.scan is not None:
+                        self.scan.log(logs)
                 counts = schedule.task_counts
                 rows = grouped_sum(schedule.role,torch.stack((rewards,rewards.square(),
                     (~self._numerical_safety_reset_buf).float()),-1),len(schedule.tasks))

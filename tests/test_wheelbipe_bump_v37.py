@@ -161,3 +161,117 @@ def test_series_requires_all_four_and_clean_finish():
     c.finish(b, lane, ~lane)
     assert c.counts[:, 1].sum() == 128
     assert c.counts[:, 2].sum() == 0
+
+
+def test_v37_world_randomized_gimbal_spin_decoupling_and_limits():
+    import math
+    from types import SimpleNamespace
+    from wheeled_tasks.wheelbipe_port.spin_course import (
+        GimbalScan, MODE_WORLD_LOCK, MODE_WORLD_SLEW, MODE_WORLD_SCAN,
+        MODE_TORQUE_BURST, MODE_PASSIVE_DRAG, MODE_CHASSIS_FOLLOW,
+    )
+
+    spec_v36 = specification("foundation-jump-v36", 25000)
+    spec_v37 = specification("foundation-jump-v37", 25000)
+    assert spec_v36["gimbal_scan"].get("mode", "chassis_sine") == "chassis_sine"
+    assert spec_v37["gimbal_scan"]["mode"] == "world_randomized"
+    assert spec_v37["gimbal_scan"]["motor_model"] == "LK_MG4010E_i10"
+    assert spec_v37["gimbal_scan"]["hardware_max_torque_nm"] == [4.5, 4.5]
+    assert specification("foundation-jump-v37", 12500)["gimbal_scan"]["ramp"] == [1000, 6000]
+
+    n = 512
+    s = TaskSchedule(n, "cpu", 107, spec_v37)
+    ids = torch.arange(n)
+    s.reset(ids, 24999)
+
+    q = torch.zeros(n, 2)
+    dq = torch.zeros(n, 2)
+    quat = torch.zeros(n, 4)
+    quat[:, 0] = 1.
+    ang_vel_b = torch.zeros(n, 3)
+    grav_b = torch.zeros(n, 3)
+    grav_b[:, 2] = -1.
+    applied = {}
+
+    def write_joint_state(pos, vel, joint_ids, env_ids):
+        q[env_ids] = pos
+        dq[env_ids] = vel
+
+    def set_effort(torque, joint_ids):
+        applied["torque"] = torque.clone()
+        applied["ids"] = list(joint_ids)
+
+    robot = SimpleNamespace(
+        cad_joint_names=["M_joint1", "M_joint2"],
+        data=SimpleNamespace(
+            joint_pos=q, joint_vel=dq,
+            root_quat_w=quat, root_ang_vel_b=ang_vel_b, projected_gravity_b=grav_b,
+        ),
+        write_joint_state_to_sim=write_joint_state,
+        set_joint_effort_target=set_effort,
+    )
+
+    scan = GimbalScan(robot, s)
+    scan.reset(ids)
+    # Full-circle yaw and safe pitch reset poses written to sim.
+    assert q[:, 0].min() < -2.5 and q[:, 0].max() > 2.5
+    assert q[:, 1].min() >= -0.3001 and q[:, 1].max() <= 0.3501
+
+    # Update 0 (pre-ramp): pure world_lock active from step 0 so spin is decoupled immediately.
+    # Rotate chassis by +1.2 rad at +15 rad/s while turret holds world heading (dq_yaw = -15 rad/s).
+    chassis_yaw = 1.2
+    quat[:, 0] = math.cos(chassis_yaw / 2.)
+    quat[:, 3] = math.sin(chassis_yaw / 2.)
+    ang_vel_b[:, 2] = 15.0
+    q[:, 0] = torch.remainder(scan.init_world_yaw - chassis_yaw + math.pi, 2. * math.pi) - math.pi
+    dq[:, 0] = -15.0
+    scan.apply(torch.full((n,), 3.0), 0)
+    assert (scan.last_mode == MODE_WORLD_LOCK).all()
+    assert scan.error[:, 0].abs().max() < 1e-5
+    assert scan.last_world_yaw_vel.abs().max() < 1e-5
+
+    # If turret mistakenly co-rotates with chassis (dq_yaw = 0, world_yaw_vel = +15 rad/s),
+    # world-frame servo must apply strong negative torque to oppose co-rotation (capped <= 4.5 Nm).
+    dq[:, 0] = 0.0
+    scan.apply(torch.full((n,), 3.0), 0)
+    assert (applied["torque"][:, 0] < -2.5).all()
+    assert applied["torque"].abs().max() <= 6.0
+
+    # Pitch tilt stabilization sign check: chassis nose up +0.2 rad at q_yaw=0 requires q_pitch = -0.2.
+    q[:, 0] = 0.0
+    q[:, 1] = 0.0
+    dq.zero_()
+    ang_vel_b.zero_()
+    quat[:, 0] = 1.0
+    quat[:, 3] = 0.0
+    scan.init_pitch.zero_()
+    grav_b[:, 0] = -math.sin(0.2)
+    grav_b[:, 1] = 0.0
+    grav_b[:, 2] = -math.cos(0.2)
+    scan.apply(torch.full((n,), 0.1), 0)
+    assert torch.allclose(scan.error[:, 1], torch.full((n,), -0.2), atol=1e-4)
+
+    # Full disturbance at update 24999 exercises all 6 modes and stays finite & bounded.
+    seen_modes = set()
+    for t in (1.5, 2.5, 4.0, 6.0):
+        scan.apply(torch.full((n,), t), 24999)
+        assert torch.isfinite(applied["torque"]).all()
+        assert applied["torque"].abs().max() <= 6.0
+        seen_modes.update(scan.last_mode.tolist())
+    assert {MODE_WORLD_LOCK, MODE_WORLD_SLEW, MODE_WORLD_SCAN,
+            MODE_TORQUE_BURST, MODE_PASSIVE_DRAG, MODE_CHASSIS_FOLLOW}.issubset(seen_modes)
+
+    # High-speed motoring droop above 36 rad/s cuts motoring torque cleanly.
+    drooped = scan._speed_droop(torch.tensor([[4.5, -4.5]]), torch.tensor([[38.0, 38.0]]))
+    assert drooped[0, 0] == pytest.approx(0.0)
+    assert drooped[0, 1] == pytest.approx(-4.5)
+
+    # TensorBoard logging exposes all V37 gimbal telemetry tags.
+    logs = {}
+    scan.log(logs)
+    for tag in ("Gimbal/yaw_mae_rad", "Gimbal/pitch_mae_rad",
+                "Gimbal/yaw_torque_abs_nm", "Gimbal/pitch_torque_abs_nm",
+                "Gimbal/yaw_torque_peak_nm", "Gimbal/pitch_torque_peak_nm",
+                "Gimbal/spin_world_yaw_vel_abs_rad_s", "Gimbal/spin_rel_yaw_vel_abs_rad_s",
+                "Gimbal/disturbance_scale"):
+        assert tag in logs and torch.isfinite(logs[tag])
