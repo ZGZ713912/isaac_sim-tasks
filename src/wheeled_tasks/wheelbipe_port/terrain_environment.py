@@ -44,10 +44,11 @@ class TerrainEnvironmentMixin:
                     cfg.func(path+"/StepDown",cfg,translation=tuple((offset+offset.new_tensor([c["box_length_m"]/2,0.,h/2])).tolist()))
                 else:
                     c,h,yaw = s.spec[task],float(t.terrain_height[i]),float(t.bump_yaw[i])
-                    for k in range(4):
+                    length = float(t.bump_course.length[i]) if t.bump_course else c["strip_length_m"]
+                    for k in range(4 if not t.bump_course or t.bump_course.series[i] else 1):
                         width = float(t.strip_widths[i,k]); along = float(t.strip_starts[i,k])+width/2
                         side = float(t.strip_offsets[i,k])
-                        cfg = sim_utils.CuboidCfg(size=(width,c["strip_length_m"],h),
+                        cfg = sim_utils.CuboidCfg(size=(width,length,h),
                             collision_props=sim_utils.CollisionPropertiesCfg(),physics_material=material)
                         cfg.func(path+f"/Bump_{k}",cfg,
                             translation=tuple((offset+offset.new_tensor([along*math.cos(yaw)-side*math.sin(yaw),along*math.sin(yaw)+side*math.cos(yaw),h/2])).tolist()),

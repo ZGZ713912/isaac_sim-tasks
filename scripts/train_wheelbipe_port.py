@@ -33,7 +33,7 @@ def sha(path):
 def main():
     from wheeled_tasks.wheelbipe_port.training_profile import (
         FLAT_MOTION_PROFILES, FULL_CURRICULUM_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS,
-        RIGID_PROFILES, STEP_UP_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE,
+        RIGID_PROFILES, STEP_UP_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE, REAL2SIM_V37_PROFILE,
         apply_simulation_clock, physics_frequency, solver_settings, specification,
     )
 
@@ -209,7 +209,7 @@ def main():
             or args.mode != "train" or args.managed_control_dir is None or args.continue_from is not None):
         parser.error("--init-actor-from requires a managed V15 training session")
     args.sampling_backend = args.sampling_backend or (
-        "gpu-compiled" if (args.training_profile in (REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE)
+        "gpu-compiled" if (args.training_profile in (REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE, REAL2SIM_V37_PROFILE)
             and args.device.startswith("cuda") and args.mode != "evaluate") else "eager")
     if args.sampling_backend == "gpu-compiled":
         # Bound cold-compile workers on shared training hosts; explicit user setting wins.

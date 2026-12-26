@@ -1,0 +1,163 @@
+"""V37 fixed colliders, mastery, transient damping and reward-only contact tests."""
+import torch
+import pytest
+
+from wheeled_tasks.wheelbipe_port.bump_observer import MasteryObserver, relax_wheel_costs
+from wheeled_tasks.wheelbipe_port.mixed_curriculum import JumpObserver, TaskSchedule, validate
+from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid, scenario_override
+from wheeled_tasks.wheelbipe_port.training_profile import specification
+
+
+def schedule(n=4096):
+    spec = specification("foundation-jump-v37", 25000)
+    validate(spec)
+    return TaskSchedule(n, "cpu", 107, spec)
+
+
+def test_layout_and_mastery():
+    s = schedule()
+    for key in ("task_fractions", "jump", "control", "real2sim", "step_down", "spin_course"):
+        assert s.spec[key] == specification("foundation-jump-v36", 25000)[key]
+    t = s.terrain
+    c = t.bump_course
+    ids = torch.arange(len(s.role))
+    s.reset(ids, 3999)
+    assert not (t.active & s.mask("bump")).any()
+    s.reset(ids, 4000)
+    assert not (t.active & c.series & s.mask("bump")).any()
+    for k in range(9):
+        for group in range(3):
+            mask = s.mask("bump") & (c.level_id == k) & (c.group == group)
+            assert (mask & c.series).any() and (mask & c.platform).any() and (mask & ~c.series & ~c.platform).any()
+            assert torch.allclose(t.terrain_height[mask], torch.full_like(t.terrain_height[mask], .01+.005*k))
+    for i in range(21):
+        mask = s.mask("bump") & (c.level_id <= c.level) & ~c.series
+        c.counts[mask, 0] += 200
+        c.counts[mask & (~c.dual if i < 2 else mask), 1] += 190
+        c.review(4250+i*250)
+        if i == 1:
+            assert c.level == 0
+    assert c.level == 8 and c.mastered_at is not None
+    c.review(c.mastered_at+2000)
+    s.reset(ids, c.mastered_at+2000)
+    assert c.quality == 1. and (c.series & t.active & s.mask("bump")).any()
+    restored = schedule().terrain.bump_course
+    restored.load_state_dict(c.state_dict())
+    assert restored.level == 8 and torch.equal(restored.counts, c.counts)
+    logs = {}
+    restored.logs(logs)
+    assert logs["BumpCourse/50mm/dual/episodes_total"] > 0
+
+
+@pytest.mark.parametrize("contact", ["left", "right", "dual"])
+def test_crossing(contact):
+    spec = specification("foundation-jump-v37")
+    cell = next(x for x in scenario_grid("bump", bump_mastery=True) if x["contact"] == contact)
+    patch, n = scenario_override(spec, cell, 256)
+    spec.update(patch)
+    validate(spec)
+    s = TaskSchedule(n, "cpu", 107, spec)
+    ids = torch.arange(n)
+    s.reset(ids, 0)
+    t = s.terrain
+    lane = s.mask("bump")
+    assert t.active[lane].all() and (t.speed[lane] == 1.).all()
+    assert (t.bump_course.required.sum(1)[lane] == 1).all()
+    b = MasteryObserver(s, .005)
+    b.reset(ids)
+    xy = torch.zeros(n, 2, 2)
+    xy[:, :, 1] = torch.tensor([.22, -.22])
+    pair = torch.ones(n, 2)
+    z = torch.zeros(n)
+
+    def sample(x, age, tilt=0., missing=False):
+        xy[:, :, 0] = x
+        bottom = t.support_height(xy)
+        if missing:
+            bottom[:, 1] = 0.
+        b.observe(z+age, xy, z, z+tilt, z+1., z+1., bottom.amin(1), z,
+                  leg_reach=.25-bottom, force_z=pair*100., leg_power=pair*10.,
+                  wheel_bottom=bottom, wheel_body_x=pair*0., pitch_rate=z, force_along=-pair*20.)
+
+    for i in range(3):
+        b.reset(ids)
+        b.begin_interval()
+        sample(.69, .7)
+        sample(.75, .75, tilt=10. if i == 1 else 0.)
+        sample(.85, .85, missing=i == 2)
+        assert (b.relief[lane] > 0.).all()
+        b.begin_interval()
+        for j in range(32):
+            sample(1.45, 1.45+j*.005)
+        assert (b.physical[lane, 0] == (i != 2 or contact == "left")).all()
+        assert (b.strip_succeeded[lane, 0] == (i == 0 or (i == 2 and contact == "left"))).all()
+        assert b.success_count.max() <= 1.
+        assert b.relief.max() == 0.
+        assert all(torch.isfinite(x).all() for x in b.reward_terms(z, z, z+1., z+1., z, .02).values())
+        t.bump_course.finish(b, lane, lane)
+        assert not t.bump_course.counts[:, 1].any()
+    terms = {key: z+1. for key in ("action_smoothness_wheel", "wheel_target_saturation")}
+    relax_wheel_costs(terms, b, lane)
+    assert (terms["action_smoothness_wheel"][lane] == .25).all()
+    assert (terms["action_smoothness_wheel"][~lane] == 1.).all()
+    assert (terms["wheel_target_saturation"] == 1.).all()
+
+
+def test_compiled_terrain_and_refusal():
+    from wheeled_tasks.wheelbipe_port.terrain_objectives import TerrainObjectives
+
+    s = schedule(512)
+    s.reset(torch.arange(512), 4000)
+    z = torch.zeros_like(s.height)
+    pair = z[:, None].expand(-1, 2).clone()
+    xy = torch.stack((pair, pair), 2)
+    gravity = torch.stack((z, z, z-1.), 1)
+    terrain = TerrainObjectives(s, .005, z+23., max_leg_reach=[.4, .4])
+    jump = JumpObserver(s, .005, z+23.)
+    observer = torch.compile(terrain.observe, backend="eager", fullgraph=True)
+    b = terrain.bump
+    b.reset(torch.arange(512))
+    mask = s.mask("bump") & s.terrain.active
+    for _ in range(2):
+        observer(z+5., pair, xy, pair, pair, pair+100., s.height, z, gravity,
+                 z, z+1., z, z, None, jump, leg_reach=pair+.25, leg_power=pair,
+                 wheel_body_x=pair, pitch_rate=z, force_along=pair)
+    assert mask.any() and torch.equal(b.pre_stall_count, mask.float())
+    assert (b.refusal[mask] > 0).all()
+    assert "BumpCourse/50mm/dual/strict_total" in terrain.metrics()
+
+
+def test_only_command_changes_relax_damping():
+    from types import SimpleNamespace
+    from wheeled_tasks.wheelbipe_port.bump_observer import command_relief
+
+    osc = SimpleNamespace(flat_lanes=torch.tensor([True, True, True, False]),
+                          command_ticks=torch.tensor([5, 10, -1, 10]), previous_command=torch.zeros(4, 4))
+    cmd = torch.tensor([[1., 0., 0.], [0., 0., -4.], [1., 0., 0.], [2., 0., 0.]])
+    remaining = command_relief(osc, cmd, torch.zeros(4), .02)
+    assert torch.equal(remaining > 0., torch.tensor([True, True, False, False]))
+    osc.previous_command[:, :3] = cmd
+    for _ in range(8):
+        remaining = command_relief(osc, cmd, remaining, .02)
+    assert remaining.max() < 1.e-6
+
+
+def test_series_requires_all_four_and_clean_finish():
+    spec = specification("foundation-jump-v37")
+    cell = next(x for x in scenario_grid("bump", bump_mastery=True)
+                if x["layout"] == "series" and x["contact"] == "dual")
+    patch, n = scenario_override(spec, cell, 128)
+    spec.update(patch)
+    s = TaskSchedule(n, "cpu", 107, spec)
+    s.reset(torch.arange(n), 0)
+    lane = s.mask("bump")
+    b = MasteryObserver(s, .005)
+    c = b.course
+    assert (c.required[lane].sum(1) == 4).all()
+    b.physical[:, :3] = True
+    c.finish(b, lane, ~lane)
+    assert c.counts[:, 1].sum() == 0
+    b.physical[:, 3] = True
+    c.finish(b, lane, ~lane)
+    assert c.counts[:, 1].sum() == 128
+    assert c.counts[:, 2].sum() == 0

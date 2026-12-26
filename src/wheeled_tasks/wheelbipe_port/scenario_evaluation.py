@@ -15,7 +15,7 @@ def wilson_lower(successes, count):
     return (p+z*z/(2*count)-z*math.sqrt(p*(1-p)/count+z*z/(4*count*count)))/(1+z*z/count)
 
 
-def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None, high_apex=None):
+def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None, high_apex=None, bump_mastery=False):
     cells = []
     def add(kind,task,**kw):
         cells.append(dict(kind=kind,task=task,**kw))
@@ -35,6 +35,11 @@ def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None, high_a
         height = specification(STEP_UP_PROFILE)["platform"]["step_up"]["high_stance_height_m"]
         for rise, speed in itertools.product((.15, .17, .19, .21, .23, .25, .27), (.65, .95)):
             add(suite, "platform", rise=rise, speed=speed, height=height)
+    elif suite == "bump" and bump_mastery:
+        for layout, speed, height, contact in itertools.product(
+                ("single", "platform", "series"), (1., .65, 1.35), (.33, .26, .38), ("left", "right", "dual")):
+            add(suite, "bump", rise=.05, speed=speed, yaw_deg=0, reverse=False, height=height,
+                contact=contact, layout=layout)
     elif suite == "bump":
         for rise,speed,yaw,reverse in itertools.product((.03,.05,.07),(.5,1.,1.5),(0,-30,30),(False,True)):
             add(suite,"bump",rise=rise,speed=speed,yaw_deg=yaw,reverse=reverse,height=.33)
@@ -531,7 +536,8 @@ class ScenarioRecorder:
         if kind == "step_down":
             return r.get("step_down_success",False) and r["window_tilt_max_deg"] <= 8 and r["window_speed_ratio_min"] >= .7 and r["landing_force_peak_bw"] <= 3.5
         if kind == "bump":
-            return r["strip_success"] > 0 and r["strip_failure"] == 0 and tilt <= 5 and r["height_dev_max_m"] <= .03 and r["speed_ratio_min"] >= .7
+            required = 4 if cell.get("layout") == "series" else 1
+            return r["strip_success"] >= required and r["strip_failure"] == 0 and tilt <= 5 and r["height_dev_max_m"] <= .03 and r["speed_ratio_min"] >= .7
         if kind == "slope_spin":
             angle = cell["angle_deg"]; target = abs(cell["rpm"])
             return (r["radius_max_m"] <= (.15 if angle == 12 else .10) and tilt <= (4 if angle == 12 else 3)

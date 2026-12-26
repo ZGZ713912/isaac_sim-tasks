@@ -50,6 +50,20 @@ def validate_terrain(spec):
                 or cfg["episode_seconds"] <= 0):
             raise ValueError("Invalid V9 "+name+" curriculum")
         if name == "bump":
+            if (m := cfg.get("mastery")) is not None:
+                if (not isinstance(m, dict) or values != sorted(set(values)) or min(values) <= 0
+                        or not all(isinstance(m.get(k), int) and m[k] > 0 for k in
+                                   ("min_episodes_per_group", "required_windows", "series_ramp_updates", "review_updates"))
+                        or not all(0. <= m.get(k, -1.) <= 1. for k in
+                                   ("pass_fraction", "max_terminated_fraction", "max_stall_fraction",
+                                    "retention_fraction", "maneuver_scale"))
+                        or not 0. < m.get("recovery_s", 0.) < cfg["stall_extra_s"]
+                        or m.get("dual_width_m", 0.) < 2*cfg["side_offset_m"]+cfg["strip_length_m"]
+                        or m.get("platform_length_m", 0.) <= max(cfg["strip_widths_m"])
+                        or not all(len(m.get(k, ())) == 2 and 0. < m[k][0] <= m[k][1] for k in
+                                   ("early_speed_m_s", "early_height_m", "final_height_m"))
+                        or (len(values) == 1 and spec.get("evaluation", {}).get("target") != "bump")):
+                    raise ValueError("Invalid bump.mastery")
             if (jitter := cfg.get("start_x_jitter_m")) is not None:
                 if (not isinstance(jitter, (list, tuple)) or len(jitter) != 2
                         or not -2. <= jitter[0] <= jitter[1] < cfg["first_strip_x_m"] - cfg["window_margin_m"] - .1):
@@ -146,6 +160,7 @@ class TerrainSchedule:
         self.sign = torch.ones_like(z)
         self.terrain_lane = torch.zeros_like(self.active)
         self.segment = torch.full_like(self.mode, -1)
+        self.bump_course = None
         self.force_full_ball_coverage = False
         for task in self.ids:
             self.terrain_lane |= schedule.mask(task)
@@ -161,6 +176,9 @@ class TerrainSchedule:
             self.strip_widths = widths[(rank[:, None]+torch.arange(4, device=z.device)) % len(widths)]
             side = 1.-2.*((rank[:, None]+torch.arange(4, device=z.device)) % 2)
             self.strip_offsets = side*self.spec["bump"].get("side_offset_m", 0.)
+            if "mastery" in self.spec["bump"]:
+                from .bump_mastery import BumpMastery
+                self.bump_course = BumpMastery(self)
             self.strip_starts = torch.full_like(self.strip_widths, self.spec["bump"]["first_strip_x_m"])
             self.strip_starts[:, 1:] += (self.strip_widths[:, :-1]+self.spec["bump"]["gap_m"]).cumsum(-1)
 
@@ -174,7 +192,7 @@ class TerrainSchedule:
         u = self.s.update if update is None else update
         if "slope" not in self.ids:
             return dict(slope=0., step_down=unlocked_limit(u, self.spec["step_down"], "height_m"),
-                        bump=unlocked_limit(u, self.spec["bump"], "height_m") if "bump" in self.ids else 0.,
+                        bump=self.bump_course.limit(u) if self.bump_course else unlocked_limit(u, self.spec["bump"], "height_m") if "bump" in self.ids else 0.,
                         spin_rpm=0., jump_probability=0., jump_angle=0., coverage=0.)
         p = self.spec["slope"]
         j = p["jump"]
@@ -185,7 +203,7 @@ class TerrainSchedule:
                 coverage = ramp(u, b["coverage_ramp"], b["coverage_start"], b["coverage_final"])
         return dict(slope=unlocked_limit(u, p, "angle_deg"),
             step_down=unlocked_limit(u, self.spec["step_down"], "height_m"),
-            bump=unlocked_limit(u, self.spec["bump"], "height_m"),
+            bump=self.bump_course.limit(u) if self.bump_course else unlocked_limit(u, self.spec["bump"], "height_m"),
             spin_rpm=ramp(u, p["spin"]["rpm_ramp"], p["spin"]["rpm_start"], p["spin"]["rpm_final"]),
             jump_probability=ramp(u, j["probability_ramp"], 0., j["probability_final"]),
             jump_angle=ramp(u, j["angle_limit_ramp"], j["angle_limit_start_deg"], j["angle_limit_final_deg"]),
@@ -269,6 +287,8 @@ class TerrainSchedule:
                 self.yaw_rate[lane] = c["arc_yaw_rad_s"]*self.sign[lane]*(s.random(n) < c["arc_fraction"])
                 if (jitter := c.get("start_x_jitter_m")) is not None:
                     self.start_x[lane] = self.uniform(lane, jitter)
+                if self.bump_course:
+                    self.bump_course.sample(lane, update)
             else:
                 self.active[lane] = limits["coverage"] > 0.
                 review = self.uniform(lane, [c["coverage_review_min"], max(c["coverage_review_min"], limits["coverage"])])
@@ -331,9 +351,12 @@ class TerrainSchedule:
         normal = torch.stack((self.bump_yaw.cos(), self.bump_yaw.sin()), -1)
         along = (xy*normal[:, None]).sum(-1)
         cross = (xy*torch.stack((-normal[:, 1], normal[:, 0]), -1)[:, None]).sum(-1)
+        length = self.bump_course.length[:, None, None] if self.bump_course else self.spec["bump"]["strip_length_m"]
         inside = ((along[..., None] >= self.strip_starts[:, None]-margin)
             & (along[..., None] <= (self.strip_starts+self.strip_widths)[:, None]+margin)
-            & ((cross[..., None]-self.strip_offsets[:, None]).abs() <= self.spec["bump"]["strip_length_m"]/2))
+            & ((cross[..., None]-self.strip_offsets[:, None]).abs() <= length/2))
+        if self.bump_course:
+            inside &= self.bump_course.required[:, None]
         return inside & (self.s.mask("bump") & self.active)[:, None, None]
 
     def bump_strip_height(self, xy):

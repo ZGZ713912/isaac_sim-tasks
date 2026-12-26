@@ -17,12 +17,13 @@ REAL2SIM_V28_PROFILE = "foundation-jump-v28"
 REAL2SIM_V29_PROFILE = "foundation-jump-v29"
 REAL2SIM_V30_PROFILE = "foundation-jump-v30"
 REAL2SIM_V31_PROFILE = "foundation-jump-v31"
+REAL2SIM_V37_PROFILE = "foundation-jump-v37"
 REAL2SIM_V36_PROFILE = "foundation-jump-v36"
 REAL2SIM_V35_PROFILE = "foundation-jump-v35"
 REAL2SIM_V34_PROFILE = "foundation-jump-v34"
 REAL2SIM_V33_PROFILE = "foundation-jump-v33"
 REAL2SIM_V32_PROFILE = "foundation-jump-v32"
-FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE, REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE)
+FLAT_MOTION_PROFILES = (MOTION_JUMP_PROFILE, ZERO_HOLD_PROFILE, REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE, REAL2SIM_V37_PROFILE)
 RIGID_PROFILES = (FULL_CURRICULUM_PROFILE, *FLAT_MOTION_PROFILES)
 PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  "foundation-v2": PROFILE_PATH.with_name("wheelbipe_foundation_repair_v2.json"),
@@ -47,6 +48,7 @@ PROFILE_PATHS = {"foundation-v1": PROFILE_PATH,
                  REAL2SIM_V28_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v28.json"),
                  REAL2SIM_V29_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v29.json"),
                  REAL2SIM_V30_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v30.json"),
+                 REAL2SIM_V37_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v37.json"),
                  REAL2SIM_V36_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v36.json"),
                  REAL2SIM_V35_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v35.json"),
                  REAL2SIM_V34_PROFILE: PROFILE_PATH.with_name("wheelbipe_coupled_real2sim_v34.json"),
@@ -163,7 +165,7 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             terrain["terrain_reward_weights"].items() if key.startswith("step_down_")})
         spec["tasks"].append("step_down")
         spec.update(overlay, status="zero_hold_unqualified")
-    if name in (REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE):
+    if name in (REAL2SIM_V25_PROFILE, REAL2SIM_V28_PROFILE, REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE, REAL2SIM_V37_PROFILE):
         overlay = deepcopy(spec)
         if name == REAL2SIM_V25_PROFILE:
             expected_base = ZERO_HOLD_PROFILE
@@ -177,6 +179,10 @@ def specification(name="foundation-v1", course_updates=None, *, step_up_fraction
             expected_base = REAL2SIM_V28_PROFILE
             expected_schema = "wheelbipe-coupled-real2sim-v29"
             status = "real2sim_v29_unqualified"
+        elif name == REAL2SIM_V37_PROFILE:
+            expected_base = REAL2SIM_V36_PROFILE
+            expected_schema = "wheelbipe-coupled-real2sim-v37"
+            status = "real2sim_v37_unqualified"
         elif name == REAL2SIM_V36_PROFILE:
             expected_base = REAL2SIM_V35_PROFILE
             expected_schema = "wheelbipe-coupled-real2sim-v36"
@@ -474,7 +480,7 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
     elif name in RIGID_PROFILES:
         from .real2sim import V20_RIGID_SCHEMA, V25_COUPLED_SCHEMA, V28_COUPLED_SCHEMA, V29_COUPLED_SCHEMA
         expected_schema = (
-            V29_COUPLED_SCHEMA if name in (REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE)
+            V29_COUPLED_SCHEMA if name in (REAL2SIM_V29_PROFILE, REAL2SIM_V30_PROFILE, REAL2SIM_V31_PROFILE, REAL2SIM_V32_PROFILE, REAL2SIM_V33_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE, REAL2SIM_V37_PROFILE)
             else (
                 V28_COUPLED_SCHEMA if name == REAL2SIM_V28_PROFILE
                 else (V25_COUPLED_SCHEMA if name == REAL2SIM_V25_PROFILE else V20_RIGID_SCHEMA)
