@@ -409,7 +409,12 @@ def main():
             wheel_model_sha256=env.wheel_response.cfg["model_sha256"],
             friction_model_sha256=(env.leg_friction.cfg["model_sha256"] if env.leg_friction.enabled
                 else cfg.port_real2sim["coupled_leg_plant"]["model_sha256"]),
-            gimbal="CAD mass retained; both joints fixed at zero",
+            gimbal=(
+                f"{cfg.port_mixed_spec['gimbal_scan'].get('mode', 'chassis_sine')} "
+                f"({cfg.port_mixed_spec['gimbal_scan'].get('motor_model', 'robot_gimbal_free.usda')})"
+                if (getattr(cfg, "port_mixed_spec", None) or {}).get("gimbal_scan")
+                else "CAD mass retained; both joints fixed at zero"
+            ),
             training_profile=args.training_profile,
             training_profile_sha256=getattr(cfg,"port_profile_sha256",None),
             gas_cancellation_feedforward=cfg.port_gas_feedforward,

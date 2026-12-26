@@ -49,3 +49,18 @@ P(s) = P0 + max(0, PL(s)) + max(0, PR(s))
 原入口 `scripts/train_wheelbipe_port.py` 可传 `--wheel-referee-w 45 100`、`--wheel-boost-probability 0.3`、`--wheel-hard-ramp 0.72 0.84`。固定基础值用相同上下界。零 PPO 检查可加 `--mode preflight --wheel-power-stress --preflight-course-update 21000 --wheel-referee-w 45 45 --wheel-boost-probability 0`，并指定独立输出目录。探索期对照把更新数设为 0。压力输入只允许用于预检，交替请求正反驱动和差速，不用于实车。
 
 TensorBoard 查看 `Port/wheel_power/` 下的 limit_W、requested_W、delivered_W、boost_W、buffer_J、hard_fraction、limited_fraction、excess_W、peak_excess_W、floor_over_limit_fraction、peak_controllable_excess_W。峰值先在策略步内跨环境和反馈步取最大，训练 logger 再做窗口汇总。零 PPO 回执保留整次检查的最大值。真实功率对照用 V37 CSV 的 `/chassis/power`、左右轮反馈转速与力矩、`/wheel_leg/power/{requested,delivered,scale}` 和预算信号。后两种功率估计分别对应缩放前后，均不能替代功率计。V37 配置要求新的对应 ONNX 和元数据，未导出前不能直接用于实机。
+
+## 世界系解耦与随机云台扰动（LK MG4010E-i10）
+
+V33–V36 的 `gimbal_scan` 在底盘系跟踪慢速正弦（前 15,000 次更新相对底盘锁死在 0 位，之后仅在 `±0.8 rad` 内慢摆），导致小陀螺时云台被伺服拽着与底盘同速旋转，底盘等效转动惯量和偏心离心力都与实车世界系稳像小陀螺不符。V37 在 `contracts/wheelbipe_coupled_real2sim_v37.json` 中启用 `gimbal_scan.mode = "world_randomized"`，仍保持 175 维观测与 6 维动作合同不变，云台关节状态不进入策略输入。
+
+- **电机与机械包络**：实车云台 yaw 与 pitch 均使用 RMCS `LkMotor::Type::kMG4010Ei10`（10:1 行星减速，厂商与 RMCS 标称峰值输出力矩 **4.5 N·m**；实车 yaw 标称总限幅 3.0 N·m、速度环限幅 4.5 N·m；pitch 限位 `[-30°, +35°]`，指令软限幅 `[-0.45, +0.52] rad`）。200 Hz 物理步在输出端执行每段随机力矩上限（yaw `0.6–4.5 N·m`、pitch `1.2–4.5 N·m`，不超过 4.5 N·m 硬件上限）与高速反电动势降额（`30–36 rad/s` 线性衰减电动方向力矩，保留制动能力）。
+- **全向初始位姿与世界系稳像**：每次复位在所有腿部与地形复位完成后，于 `[-π, +π]` 均匀采样初始 yaw 角、在 `[-0.30, +0.35] rad` 采样初始 pitch 角并写入仿真。第 0 次更新起即启用世界系 yaw 锁向（`world_yaw = chassis_yaw + q_yaw`）与倾斜底盘坐标系下的 pitch 世界系稳像及重力前馈，避免小陀螺前期按“云台跟转”的错误惯量和恒定离心力定型。
+- **多模态分段随机扰动**：第 2,000 至 12,000 次更新线性放大扰动概率与幅值（按总预算缩放）。回合内每段（首段 `0.20–1.20 s` 保持初始朝向，后续每段 `0.45–2.20 s`）独立切换模式：
+  - `world_lock`（小陀螺 35% / 其余 20%）：世界系稳像锁向，小陀螺时底盘高速自旋与换向、云台相对底盘 360° 持续解耦反向旋转。
+  - `world_slew`（小陀螺 30% / 其余 35%）：世界系大角度随机甩头（`±0.35` 至 `±π rad` 跳变）与俯仰切换，配随机增益、速度上限（yaw `3–16 rad/s`、pitch `2–10 rad/s`）及随机力矩上限（`0.6–4.5 N·m`）。
+  - `world_scan`（小陀螺 15% / 其余 20%）：世界系变速正弦叠加恒速漂移（`±4 rad/s`）连续跟踪。
+  - `torque_burst`（小陀螺 12% / 其余 15%）：短时（`0.08–0.35 s`）直接注入随机大小力矩冲击（`0.5–4.5 N·m`）后世界系急停制动，覆盖急转/受击/饱和等非平滑力矩突变。
+  - `drag_or_coupled`（小陀螺 8% / 其余 10%）：各半概率进入无驱动纯滑环摩擦滑转（库仑 `0.40–0.85 N·m` + 粘性 `0.05–0.14 N·m·s/rad`）或底盘相对跟随，覆盖云台掉电或跟转工况。
+- **滑环/减速器摩擦与前馈失配**：yaw 轴始终叠加物理库仑与粘性摩擦（按 RMCS 实测 `yaw_friction_ff` 量级标定），主动模式按 `0.70–1.15` 随机前馈补偿系数并限幅 `0.85 N·m`，自然产生自旋启停与换向时的残余耦合力矩。
+- **TensorBoard 监控**：保留 `Gimbal/{yaw,pitch}_{mae,abs}_rad`，新增 `Gimbal/{yaw,pitch}_torque_{abs,peak}_nm`、`Gimbal/spin_world_yaw_vel_abs_rad_s`、`Gimbal/spin_rel_yaw_vel_abs_rad_s` 与 `Gimbal/disturbance_scale`。小陀螺正常解耦时，应观察到 `spin_rel_yaw_vel_abs_rad_s` 接近底盘自旋速率而 `spin_world_yaw_vel_abs_rad_s` 显著更低。
