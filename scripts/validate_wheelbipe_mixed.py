@@ -18,7 +18,7 @@ import traceback
 def main():
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root/"src"))
-    from wheeled_tasks.wheelbipe_port.training_profile import FLAT_MOTION_PROFILES, RIGID_PROFILES
+    from wheelleg.config import DEFAULT_PROFILE, specification
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, required=True)
@@ -30,7 +30,7 @@ def main():
     p.add_argument("--motion-update-offset", type=int, default=0)
     p.add_argument("--randomization-profile", default="nominal")
     p.add_argument("--randomization-strength", type=float, default=0.)
-    p.add_argument("--training-profile", choices=("foundation-jump-v1", "foundation-jump-v2","foundation-jump-v3","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12", "foundation-jump-v13", "foundation-jump-v15", "foundation-jump-v20", *FLAT_MOTION_PROFILES), default="foundation-jump-v1")
+    p.add_argument("--training-profile", default=DEFAULT_PROFILE)
     p.add_argument("--leg-kp",type=float,default=None)
     p.add_argument("--leg-kd",type=float,default=None)
     p.add_argument("--solver-type",choices=("tgs","pgs"),default=None)
@@ -47,9 +47,9 @@ def main():
     a = p.parse_args()
     if a.steps < 300 or a.output.exists():
         p.error("Use a new output directory and at least six simulated seconds")
-    if a.training_profile in RIGID_PROFILES and a.spec_override:
+    if a.spec_override and "balls" not in specification(a.training_profile, a.course_updates):
         if "balls" in a.spec_override or "balls" in a.spec_override.get("tasks", ()):
-            p.error("The rigid motion courses have no ball-field scenario")
+            p.error("This profile has no ball-field scenario")
     from wheeled_tasks.wheelbipe_port.model import expose_source
     expose_source()
     a.output.mkdir(parents=True)

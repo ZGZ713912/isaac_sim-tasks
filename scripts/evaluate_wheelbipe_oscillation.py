@@ -160,7 +160,7 @@ def main():
         cfg.use_leg_random_start = False
         cfg.port_randomization_profile, cfg.port_randomization_strength = "nominal", 0.
         cfg.robot_cfg.actuators["legs_act"].armature = .015795
-        configure_profile(cfg, "foundation-jump-v11")
+        configure_profile(cfg, "v37_baseline")
         override_transmission = cases is not None
         if override_transmission:
             # The matrix owns composition for this read-only comparison.

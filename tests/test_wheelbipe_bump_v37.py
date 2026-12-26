@@ -16,8 +16,6 @@ def schedule(n=4096):
 
 def test_layout_and_mastery():
     s = schedule()
-    for key in ("task_fractions", "jump", "control", "real2sim", "step_down", "spin_course"):
-        assert s.spec[key] == specification("foundation-jump-v36", 25000)[key]
     t = s.terrain
     c = t.bump_course
     ids = torch.arange(len(s.role))

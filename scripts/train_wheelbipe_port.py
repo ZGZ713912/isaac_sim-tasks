@@ -31,9 +31,8 @@ def sha(path):
 
 
 def main():
-    from wheeled_tasks.wheelbipe_port.training_profile import (
-        FLAT_MOTION_PROFILES, FULL_CURRICULUM_PROFILE, PHYSICS_CHOICES, POLICY_HZ, PROFILE_PATHS,
-        RIGID_PROFILES, STEP_UP_PROFILE, REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE, REAL2SIM_V37_PROFILE,
+    from wheelleg.config import (
+        DEFAULT_PROFILE, PHYSICS_CHOICES, POLICY_HZ,
         apply_simulation_clock, physics_frequency, solver_settings, specification,
     )
 
@@ -75,7 +74,8 @@ def main():
     parser.add_argument("--wheel-boost-probability", type=float, help="V37 per-episode Shift probability")
     parser.add_argument("--wheel-hard-ramp", type=float, nargs=2, metavar=("START", "END"),
         help="V37 course fractions for the transition from penalty only to strict shared power")
-    parser.add_argument("--training-profile",choices=("legacy", *PROFILE_PATHS),default="legacy")
+    parser.add_argument("--training-profile",default=DEFAULT_PROFILE,
+        help="Profile name in configs/profiles/ (e.g. v37_baseline, foundation-jump-v37) or path to a profile JSON")
     parser.add_argument("--caps-spatial-weight", type=float,
         help="V13 spatial action smoothness weight; 0 disables this loss term")
     parser.add_argument("--caps-temporal-weight", type=float,
@@ -119,21 +119,14 @@ def main():
     parser.add_argument("--motion-update-offset",type=int,default=0,
         help="Retain the old motion course while the new jump course starts at update zero")
     args = parser.parse_args()
-    rigid_course = args.training_profile in RIGID_PROFILES
-    step_up_course = args.training_profile in (STEP_UP_PROFILE, FULL_CURRICULUM_PROFILE)
-    from wheeled_tasks.wheelbipe_port.training_contract import (
+    rigid_course = True
+    step_up_course = False
+    from wheelleg.config.contract import (
         DEFAULT_LEG_ARMATURE_KG_M2, constraint_limit_m, check_constraint_gap, leg_armature_kg_m2,
         CONSTRAINT_DIAGNOSTIC_SCOPE, projection_penalty, resolve_leg_pd_gains, target_overtravel_rad,
     )
     try:
-        step_up = dict(step_up_fraction=args.step_up_fraction, step_up_noise_std=args.step_up_noise_std)
-        profile = {}
-        if args.training_profile != "legacy":
-            profile = specification(args.training_profile,args.course_updates,**step_up)
-        elif args.course_updates is not None:
-            raise ValueError("Legacy training does not support course scaling")
-        elif any(value is not None for value in step_up.values()):
-            raise ValueError("Step-up sampling overrides require the V15 profile")
+        profile = specification(args.training_profile, args.course_updates)
         power_options = {key: value for key, value in {
             "referee_w": args.wheel_referee_w, "boost_probability": args.wheel_boost_probability,
             "hard_ramp_fraction": args.wheel_hard_ramp}.items() if value is not None}
@@ -195,7 +188,7 @@ def main():
         parser.error("Invalid positive budget or randomization strength")
     if rigid_course and args.mode == "train" and args.iterations != profile["total_updates"]:
         parser.error(f"{args.training_profile} requires its configured {profile['total_updates']}-update budget")
-    if args.training_profile in FLAT_MOTION_PROFILES and args.task != "flat":
+    if args.task != "flat" and "motion" in profile:
         parser.error("The flat motion and jump courses require --task flat")
     if not 1<=args.solver_position_iterations<=255 or not 0<=args.solver_velocity_iterations<=255:
         parser.error("PhysX solver iterations must be within 1..255 positions / 0..255 velocities")
@@ -226,8 +219,7 @@ def main():
             or args.mode != "train" or args.managed_control_dir is None or args.continue_from is not None):
         parser.error("--init-actor-from requires a managed V15 training session")
     args.sampling_backend = args.sampling_backend or (
-        "gpu-compiled" if (args.training_profile in (REAL2SIM_V34_PROFILE, REAL2SIM_V35_PROFILE, REAL2SIM_V36_PROFILE, REAL2SIM_V37_PROFILE)
-            and args.device.startswith("cuda") and args.mode != "evaluate") else "eager")
+        "gpu-compiled" if (args.device.startswith("cuda") and args.mode != "evaluate") else "eager")
     if args.sampling_backend == "gpu-compiled":
         # Bound cold-compile workers on shared training hosts; explicit user setting wins.
         os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")
@@ -300,8 +292,8 @@ def main():
                                  or (args.mode == "benchmark" and (step_up_course or rigid_course)))
         cfg.port_leg_target_projection_penalty = args.leg_target_projection_penalty
         cfg.rewards["port_leg_target_projection"] = -args.leg_target_projection_penalty
-        from wheeled_tasks.wheelbipe_port.training_profile import configure_profile,apply_phase
-        configure_profile(cfg,args.training_profile,course_updates=args.course_updates,**step_up)
+        from wheelleg.config import configure_profile, apply_phase
+        configure_profile(cfg, args.training_profile, course_updates=args.course_updates)
         cfg.port_power_curriculum = args.mode in ("train", "preflight", "benchmark")
         if power_options:
             cfg.port_mixed_spec["wheel_power"].update(power_options)
@@ -318,7 +310,7 @@ def main():
                 cfg.rewards.update(body_ringing["reward_weights"])
             effective = json.dumps(cfg.port_mixed_spec, sort_keys=True, separators=(",", ":")).encode()
             cfg.port_profile_sha256 = hashlib.sha256(effective).hexdigest()
-        from wheeled_tasks.wheelbipe_port.training_profile import apply_control_overrides
+        from wheelleg.config import apply_control_overrides
         apply_control_overrides(cfg,kp=args.leg_kp,kd=args.leg_kd,
             overtravel=args.leg_target_overtravel_rad,
             overtravel_scope=args.leg_target_overtravel_scope,tuck_mode=args.tuck_spring_compensation,
@@ -335,9 +327,7 @@ def main():
             cfg.port_start_completed_updates = args.benchmark_course_update
             cfg.port_skip_balls_diagnostic = args.benchmark_without_balls
             cfg.port_benchmark_full_ball_coverage = True
-        if args.training_profile in ("foundation-v1","foundation-v2","foundation-jump-v1",
-                                     "foundation-jump-v2","foundation-jump-v4","foundation-jump-v5","foundation-jump-v6","foundation-jump-v7","foundation-jump-v8","foundation-jump-v9","foundation-jump-v10","foundation-jump-v11","foundation-jump-v12","foundation-jump-v13",STEP_UP_PROFILE,*RIGID_PROFILES):
-            apply_phase(cfg,cfg.port_start_completed_updates+args.motion_update_offset)
+        apply_phase(cfg, cfg.port_start_completed_updates + args.motion_update_offset, cfg.port_mixed_spec)
         if args.gas_feedforward is not None:
             cfg.port_gas_feedforward = args.gas_feedforward
         if args.mode=="evaluate":
@@ -345,11 +335,8 @@ def main():
             cfg.events.reset_base.params["pose_range"] = {}
             cfg.events.reset_base.params["velocity_range"] = {}
             cfg.commands.special_modes = {}
-        if args.training_profile.startswith("foundation-jump-"):
-            from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
-            env = WheelbipeMixedEnv(cfg)
-        else:
-            env = WheelbipePortEnv(cfg)
+        from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
+        env = WheelbipeMixedEnv(cfg)
         if rigid_course and (env.leg_transmission is not None or env.ball_field is not None or caps is not None):
             raise ValueError("The rigid profiles require native legs, a ball-free scene and native PPO")
         from wheeled_tasks.wheelbipe_port.gpu_pipeline import install as install_gpu_pipeline
@@ -473,7 +460,7 @@ def main():
             runner_env = WheelbipeRsl233Env(wrapped)
         dump_yaml(str(args.output/"params/env.yaml"),cfg)
         dump_yaml(str(args.output/"params/agent.yaml"),agent_cfg if rigid_course else agent)
-        if args.training_profile.startswith("foundation-jump-"):
+        if getattr(cfg, "port_mixed_spec", None) is not None:
             save(args.output/"params/course.json",cfg.port_mixed_spec)
             receipt["effective_course_sha256"] = cfg.port_profile_sha256
         if args.mode=="preflight":
@@ -670,7 +657,7 @@ def main():
                 if getattr(getattr(env, "task_schedule", None), "mastery", None) is not None:
                     for tag, value in env.task_schedule.mastery.metrics().items():
                         runner.writer.add_scalar(tag, value, values["it"])
-                if args.training_profile.startswith("foundation-jump-"):
+                if getattr(env, "task_schedule", None) is not None:
                     from wheeled_tasks.wheelbipe_port.mixed_curriculum import rollout_metrics
                     storage = runner.alg.storage
                     rollout = rollout_metrics(env.task_schedule.role, storage.advantages,

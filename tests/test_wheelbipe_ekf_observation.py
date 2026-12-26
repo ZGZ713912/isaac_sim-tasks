@@ -10,11 +10,17 @@ from wheeled_tasks.wheelbipe_port import real2sim
 from wheeled_tasks.wheelbipe_port.ekf_observation import GRAVITY_MPS2, EkfImuObservation
 
 ROOT = Path(__file__).resolve().parents[1]
-V28_CONTRACT = "contracts/wheelbipe_real2sim_v28.json"
+V28_CONTRACT = "configs/real2sim/v37_plant.json"
 
 
 def _zero_noise_nominal_spec():
     spec = deepcopy(real2sim.load(V28_CONTRACT, ROOT))
+    # Use canonical RMCS EKF reference constants for deterministic fidelity checks.
+    spec["imu_ekf"]["ekf_measurement_noise"] = {"nominal": 0.5, "range": [0.25, 1.0]}
+    spec["imu_ekf"]["gyro_filter_stages"] = 2
+    spec["imu_ekf"]["gyro_filter_tau_ms"] = {"nominal": 0.5, "range": [0.0, 2.0]}
+    spec["imu_ekf"]["observation_delay_ms"] = {"nominal": 2.75, "range": [1.5, 4.0]}
+    spec["imu_ekf"]["sensor_position_body_m"] = [0.0, 0.0, -0.124]
     spec["imu_ekf"]["gyro_white_noise_rad_s"] = {"nominal": 0.0, "range": [0.0, 0.0]}
     spec["imu_ekf"]["accel_white_noise_g"] = {"nominal": 0.0, "range": [0.0, 0.0]}
     return spec
@@ -145,11 +151,18 @@ def test_ekf_randomized_lanes_span_bounds_and_keep_unit_gravity():
     ekf = EkfImuObservation(spec, 256, "cpu", 0.005, amp)
     assert ekf.q_proc.shape == (256,) and ekf.r_meas.shape == (256,) and ekf.p.shape == (256,)
     assert float(ekf.gyro_tau_ms.min()) >= 0.0 - 1e-5 and float(ekf.gyro_tau_ms.max()) <= 4.0 + 1e-5
-    assert float(ekf.gyro_tau_ms[:64].mean()) == pytest.approx(0.5, abs=1e-6)
+    assert float(ekf.gyro_tau_ms[:64].mean()) == pytest.approx(
+        spec["imu_ekf"]["gyro_filter_tau_ms"]["nominal"], abs=1e-6
+    )
     assert float(ekf.obs_delay_ms.min()) >= 1.5 - 1e-5 and float(ekf.obs_delay_ms.max()) <= 8.0 + 1e-5
-    assert float(ekf.obs_delay_ms[:64].mean()) == pytest.approx(2.75, abs=1e-6)
-    assert float(ekf.r_meas.min()) >= 0.25 - 1e-5 and float(ekf.r_meas.max()) <= 4.0 + 1e-5
-    assert float(ekf.r_meas[:64].mean()) == pytest.approx(0.5, abs=1e-6)
+    assert float(ekf.obs_delay_ms[:64].mean()) == pytest.approx(
+        spec["imu_ekf"]["observation_delay_ms"]["nominal"], abs=1e-6
+    )
+    r_lo, r_hi = spec["imu_ekf"]["ekf_measurement_noise"]["range"]
+    assert float(ekf.r_meas.min()) >= r_lo - 1e-5 and float(ekf.r_meas.max()) <= r_hi + 1e-5
+    assert float(ekf.r_meas[:64].mean()) == pytest.approx(
+        spec["imu_ekf"]["ekf_measurement_noise"]["nominal"], abs=1e-6
+    )
     assert bool((ekf.accel_bias_g > 0.0).any()) and bool((ekf.accel_bias_g < 0.0).any())
     quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]]).repeat(256, 1)
     grav = torch.tensor([[0.0, 0.0, -1.0]]).repeat(256, 1)

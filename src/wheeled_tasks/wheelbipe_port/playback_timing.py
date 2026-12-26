@@ -8,11 +8,11 @@ from wheelleg.hardware.wheel_response_v210 import IdentifiedWheelResponseV210
 from . import real2sim
 from .ekf_observation import EkfImuObservation
 from .model import ROOT
-from .training_profile import REAL2SIM_V32_PROFILE, specification
+from wheelleg.config import DEFAULT_PROFILE, specification
 
 
-def playback_spec():
-    return real2sim.load(specification(REAL2SIM_V32_PROFILE)["real2sim"], root=ROOT)
+def playback_spec(profile_name: str = DEFAULT_PROFILE):
+    return real2sim.load(specification(profile_name)["real2sim"], root=ROOT)
 
 
 def _t(x):

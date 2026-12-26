@@ -31,8 +31,7 @@ def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None, high_a
         for rise,speed,yaw in itertools.product(dict.fromkeys(heights),(.5,1.,1.5),angles):
             add(suite,"step_down",rise=rise,speed=speed,yaw_deg=yaw,height=.305)
     elif suite == "step_up":
-        from .training_profile import STEP_UP_PROFILE, specification
-        height = specification(STEP_UP_PROFILE)["platform"]["step_up"]["high_stance_height_m"]
+        height = .42
         for rise, speed in itertools.product((.15, .17, .19, .21, .23, .25, .27), (.65, .95)):
             add(suite, "platform", rise=rise, speed=speed, height=height)
     elif suite == "bump" and bump_mastery:

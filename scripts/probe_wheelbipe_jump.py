@@ -92,7 +92,7 @@ def main():
         cfg.robot_cfg.spawn.articulation_props.solver_velocity_iteration_count = 32
         cfg.port_randomization_profile = a.randomization_profile
         cfg.port_randomization_strength = a.randomization_strength
-        configure_profile(cfg, 'foundation-jump-v8')
+        configure_profile(cfg, 'v37_baseline')
         cfg.port_start_completed_updates = 0
         apply_phase(cfg, 0)
         cfg.use_leg_random_start = False

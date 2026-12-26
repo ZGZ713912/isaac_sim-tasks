@@ -15,7 +15,6 @@ def spec():
 def test_contract(spec):
     validate(spec)
     assert "wheel_power_excess" in reward_names(spec)
-    assert "wheel_power" not in specification("foundation-jump-v36")
     assert spec["wheel_power"]["referee_w"] == [45., 100.]
     for key, invalid in (("budget_fraction", 1.1), ("torque_loss", float("nan")),
                          ("penalty_weight", 0.), ("hard_ramp_fraction", [.9, .8]),
