@@ -1,4 +1,4 @@
-"""Read-only V9 scenario grids, physical episode summaries and retention warnings."""
+"""Read-only scenario grids, physical episode summaries and retention warnings."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -105,7 +105,7 @@ def scenario_grid(suite, *, update=20000, tasks=None, step_down_cfg=None, high_a
             add("slope_jump","slope",angle_deg=9,speed=0.,yaw_deg=0,apex=.46,mode="jump",height=.305)
             add("balls","balls",friction=.35,mode="spin100",coverage=.3,height=.305)
     else:
-        raise ValueError("Unknown V9 evaluation suite: "+suite)
+        raise ValueError("Unknown evaluation suite: "+suite)
     if tasks is not None and suite != "balls":
         cells = [cell for cell in cells if cell["task"] in tasks]
     for index,cell in enumerate(cells):
@@ -172,7 +172,9 @@ def scenario_override(spec, cell, target_envs):
             cfg.update(lane_heights_m=[rise],speed_min_m_s=cell["speed"],speed_max_start_m_s=cell["speed"],
                 speed_max_final_m_s=cell["speed"],heading_start_deg=0.,heading_offset_deg=yaw)
             cfg["unlock"] = dict(start_update=0,full_update=0,start_height_m=rise,final_height_m=rise)
-            cfg.pop("heading_ramp", None)
+            # A fixed-speed cell has no sampling interval. Explicit nulls also
+            # disable the training samplers after a recursive profile merge.
+            cfg.update(heading_ramp=None, low_speed_fraction=None)
         elif task == "bump":
             rise = cell["rise"]
             cfg.update(lane_heights_m=[rise],lane_yaws_deg=[cell["yaw_deg"]],speed_range_m_s=[cell["speed"]]*2,

@@ -21,6 +21,20 @@ def generic_path(path, roots=()):
     raise ValueError("Path has no repository mapping; provide --path-root NAME=DIR")
 
 
+def training_course(run_dir, receipt):
+    """Prefer the exact course used at training time, including CLI overrides."""
+    from wheelleg.config.loader import spec_sha256, specification
+
+    frozen = run_dir / "params/course.json"
+    args = receipt["arguments"]
+    spec = (json.loads(frozen.read_text()) if frozen.is_file()
+            else specification(args["training_profile"], args.get("course_updates")))
+    expected = receipt.get("effective_course_sha256")
+    if expected and spec_sha256(spec) != expected:
+        raise ValueError("Training course differs from the completed training receipt")
+    return spec
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint",type=Path,required=True)
@@ -60,10 +74,8 @@ def main():
     gap_limit = receipt.get("constraint_gap_limit_m",.003)
     check_constraint_gap(receipt["max_constraint_gap_m"],gap_limit,"Completed training")
     from wheelleg.rewards.motion import observation_contract,actor_from_state_dict
-    from wheelleg.config.loader import specification
-    profile = receipt.get("arguments",{}).get("training_profile","legacy")
-    profile_spec = None if profile == "legacy" else specification(profile)
-    expected_updates = 20000 if profile_spec is None else int(profile_spec["total_updates"])
+    profile_spec = training_course(source.parent, receipt)
+    expected_updates = int(profile_spec["total_updates"])
     if not args.allow_pilot and receipt["completed_updates"] != expected_updates:
         raise ValueError(f"Final export requires the complete {expected_updates}-update budget")
     content = source.read_bytes()

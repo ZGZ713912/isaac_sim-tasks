@@ -1,7 +1,6 @@
 """Step-down contact transfer, landing shock, and active-suspension observer."""
 from __future__ import annotations
 
-import math
 import torch
 
 from .terrain_geometry import STEP_DOWN_SUPPORT_TERMS, deadband_square

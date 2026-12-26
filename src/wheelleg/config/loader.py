@@ -4,6 +4,7 @@ New training profiles drop a JSON file in ``configs/profiles/`` optionally
 declaring ``"base_profile": "v37_baseline"`` plus nested overrides, requiring
 no Python code changes in the loader.
 """
+
 from __future__ import annotations
 
 from copy import deepcopy
@@ -12,14 +13,15 @@ import json
 import math
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-PROFILE_DIR = ROOT / "configs/profiles"
+from wheelleg.paths import PROFILE_DIR, ROOT
+
 DEFAULT_PROFILE = "v37_baseline"
 REAL2SIM_V37_PROFILE = "foundation-jump-v37"
 
 PROFILE_ALIASES = {
-    REAL2SIM_V37_PROFILE: DEFAULT_PROFILE,
-    "v37": DEFAULT_PROFILE,
+    alias: f"v{version}_baseline"
+    for version in (35, 36, 37)
+    for alias in (f"v{version}", f"foundation-jump-v{version}")
 }
 
 POLICY_HZ = 50
@@ -35,12 +37,6 @@ def _discover_profiles(profile_dir: Path = PROFILE_DIR) -> dict[str, Path]:
         if target in paths:
             paths[alias] = paths[target]
     return paths
-
-
-PROFILE_PATHS = _discover_profiles()
-FLAT_MOTION_PROFILES = tuple(PROFILE_PATHS)
-RIGID_PROFILES = tuple(PROFILE_PATHS)
-SCALABLE = tuple(PROFILE_PATHS)
 
 
 def available_profiles(profile_dir: Path = PROFILE_DIR) -> dict[str, Path]:
@@ -91,12 +87,19 @@ def load_profile_file(path: Path, *, _seen: tuple[Path, ...] = (), profile_dir: 
     overlay = deepcopy(raw)
     overlay.pop("base_profile", None)
     phase_heights = overlay.pop("phase_height_range_overrides", None)
-    merged = deep_merge(base_spec, overlay)
+    # A new motor model can have a completely different set of parameters.
+    replacements = overlay.pop("replace_sections", [])
+    if not isinstance(replacements, list) or any(
+        not isinstance(key, str) or key not in base_spec or key not in overlay for key in replacements
+    ):
+        raise ValueError("replace_sections must list sections present in both profiles")
+    merged = deep_merge({k: v for k, v in base_spec.items() if k not in replacements}, overlay)
     if phase_heights is not None:
+        phases = {row["name"]: row for row in merged["phases"]}
         for phase_name, height_range in phase_heights.items():
-            for phase_row in merged.get("phases", ()):
-                if phase_row.get("name") == phase_name:
-                    phase_row["height_range_m"] = list(height_range)
+            if phase_name not in phases:
+                raise ValueError(f"Unknown curriculum phase: {phase_name}")
+            phases[phase_name]["height_range_m"] = list(height_range)
     return merged
 
 
@@ -216,7 +219,10 @@ def scale_course_budget(spec: dict, course_updates: int) -> dict:
             spec["balls"]["coverage_ramp"] = list(map(scale, spec["balls"]["coverage_ramp"]))
         spec["retention"]["every_updates"] = max(1, scale(spec["retention"]["every_updates"]))
 
-    if jump["difficulty_full_update"] <= 0 or jump["moving_jump"]["start_update"] >= jump["moving_jump"]["full_update"]:
+    if (
+        jump["difficulty_full_update"] <= 0
+        or jump["moving_jump"]["start_update"] >= jump["moving_jump"]["full_update"]
+    ):
         raise ValueError("Course budget collapses the jump progression")
 
     spec["total_updates"] = course_updates
@@ -228,7 +234,9 @@ def scale_course_budget(spec: dict, course_updates: int) -> dict:
     return spec
 
 
-def specification(name: str | Path = DEFAULT_PROFILE, course_updates: int | None = None, *, profile_dir: Path = PROFILE_DIR) -> dict:
+def specification(
+    name: str | Path = DEFAULT_PROFILE, course_updates: int | None = None, *, profile_dir: Path = PROFILE_DIR
+) -> dict:
     """Load and optionally rescale a training profile specification."""
     path = resolve_profile_path(name, profile_dir=profile_dir)
     spec = load_profile_file(path, profile_dir=profile_dir)
@@ -237,8 +245,14 @@ def specification(name: str | Path = DEFAULT_PROFILE, course_updates: int | None
     return spec
 
 
-def profile_sha256(name: str | Path = DEFAULT_PROFILE, course_updates: int | None = None, *, profile_dir: Path = PROFILE_DIR) -> str:
+def profile_sha256(
+    name: str | Path = DEFAULT_PROFILE, course_updates: int | None = None, *, profile_dir: Path = PROFILE_DIR
+) -> str:
     spec = specification(name, course_updates, profile_dir=profile_dir)
+    return spec_sha256(spec)
+
+
+def spec_sha256(spec: dict) -> str:
     return hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -278,7 +292,10 @@ def phase_for_update(completed_updates: int, spec=None):
     if not isinstance(completed_updates, int) or completed_updates < 0:
         raise ValueError("Completed updates must be a nonnegative integer")
     phases = (spec or specification())["phases"]
-    return max((row for row in phases if row["start_update"] <= completed_updates), key=lambda row: row["start_update"])
+    return max(
+        (row for row in phases if row["start_update"] <= completed_updates),
+        key=lambda row: row["start_update"],
+    )
 
 
 def apply_phase(cfg, completed_updates: int, spec=None):
@@ -298,7 +315,13 @@ def apply_phase(cfg, completed_updates: int, spec=None):
     return phase
 
 
-def configure_profile(cfg, name: str | Path = DEFAULT_PROFILE, *, course_updates: int | None = None):
+def configure_profile(
+    cfg,
+    name: str | Path = DEFAULT_PROFILE,
+    *,
+    course_updates: int | None = None,
+    resolved: dict | None = None,
+):
     """Apply a declarative training profile to an Isaac Lab environment config."""
     from wheelleg.hardware.control import (
         DEFAULT_TUCK_COMPENSATION,
@@ -310,10 +333,10 @@ def configure_profile(cfg, name: str | Path = DEFAULT_PROFILE, *, course_updates
     from wheelleg.sim.real2sim import V29_COUPLED_SCHEMA, load as load_real2sim
     from .contract import resolve_leg_pd_gains
 
-    spec = specification(name, course_updates)
+    spec = specification(name, course_updates) if resolved is None else deepcopy(resolved)
     cfg.port_training_profile = str(name)
     cfg.port_course_updates = course_updates
-    cfg.port_profile_sha256 = profile_sha256(name, course_updates)
+    cfg.port_profile_sha256 = spec_sha256(spec)
     cfg.port_leg_target_overtravel_rad = 0.0
     cfg.port_leg_target_overtravel_scope = "all"
     cfg.port_tuck_spring_compensation = deepcopy(DEFAULT_TUCK_COMPENSATION)
@@ -330,7 +353,9 @@ def configure_profile(cfg, name: str | Path = DEFAULT_PROFILE, *, course_updates
             or spec["native_physics_hz"] != spec["feedback_pd_hz"]
             or not math.isclose(1.0 / spec["feedback_pd_hz"], cfg.port_real2sim["physics_dt_s"])
         ):
-            raise ValueError(f"{name} requires its declared coupled real2sim drivetrain at its 200 Hz feedback clock")
+            raise ValueError(
+                f"{name} requires its declared coupled real2sim drivetrain at its 200 Hz feedback clock"
+            )
 
     cfg.port_ppo_overrides = dict(spec.get("ppo_overrides", {}))
     if set(cfg.port_ppo_overrides) - {"init_noise_std"}:
@@ -343,7 +368,9 @@ def configure_profile(cfg, name: str | Path = DEFAULT_PROFILE, *, course_updates
         )
         cfg.port_leg_target_overtravel_rad = control["virtual_pair_overtravel_rad"]
         cfg.port_leg_target_overtravel_scope = control["virtual_pair_overtravel_scope"]
-        cfg.port_tuck_spring_compensation = deepcopy(validate_tuck_compensation(control["tuck_spring_compensation"]))
+        cfg.port_tuck_spring_compensation = deepcopy(
+            validate_tuck_compensation(control["tuck_spring_compensation"])
+        )
         if "jump_pd_schedule" in control:
             cfg.port_jump_pd_schedule = deepcopy(validate_jump_pd_schedule(control["jump_pd_schedule"]))
 

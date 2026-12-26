@@ -1,46 +1,32 @@
-name: tests
+name: wheelleg
 on: [push, pull_request]
-env:
-  OMP_NUM_THREADS: "2"
-  MKL_NUM_THREADS: "2"
+
 jobs:
-  wheelleg-cpu:
+  cpu:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install CPU test dependencies
+      - name: Check tracked files
+        run: python scripts/check_repository_hygiene.py
+      - name: Install CPU dependencies
         run: |
           python -m pip install "torch==2.7.0+cpu" --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install "rsl-rl-lib==2.3.3" "numpy<2.5" "scipy>=1.13" "pytest>=8,<10" "tensorboard>=2.18"
+          python -m pip install -e ".[test]"
           python -m pip check
-      - name: Syntax and package import checks
+      - name: Check entry points and profiles
         run: |
-          PYTHONPATH="$PWD/src:$PWD/tests" python - <<'PY'
-          import importlib, py_compile
-          from pathlib import Path
-
-          for p in sorted([*Path("src").rglob("*.py"), *Path("scripts").rglob("*.py"), *Path("tests").rglob("*.py")]):
-              py_compile.compile(str(p), doraise=True)
-
-          isaac_only = {
-              "wheelleg.env.cfg",
-              "wheelleg.env.port_env",
-              "wheelleg.env.mixed_env",
-              "wheelleg.env.terrain_mixin",
-              "wheelleg.env.ball_field",
-          }
-          for p in sorted(Path("src/wheelleg").rglob("*.py")):
-              parts = list(p.relative_to("src").with_suffix("").parts)
-              if parts[-1] == "__init__":
-                  parts = parts[:-1]
-              mod = ".".join(parts)
-              if mod not in isaac_only:
-                  importlib.import_module(mod)
-          PY
-      - name: Wheelleg CPU test suite
-        run: |
-          CUDA_VISIBLE_DEVICES="" PYTHONPATH="$PWD/src:$PWD/tests" python -m pytest tests -q -ra
+          python -m compileall -q src scripts tests
+          wheelleg-train --help
+          trainctl wheelbipe init --help
+          wheelbipe-trainctl --help
+          python scripts/list_profiles.py --num-envs 64
+      - name: CPU tests
+        run: python -m pytest -q -ra

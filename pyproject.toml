@@ -5,16 +5,39 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "wheeled-rl"
 version = "0.1.0"
-description = "Self-implemented wheeled-legged RL training framework on Isaac Lab (self-contained)"
-requires-python = ">=3.10"
-# NOTE: isaaclab / isaaclab_rl / torch are NOT pip deps here — they come from
-# the Isaac Sim/Lab python environment. Install this package with
-#   python -m pip install -e .
-# inside the activated Isaac Lab conda env.
+description = "Wheel-leg locomotion on Isaac Lab with a calibrated closed-chain drivetrain"
+readme = "README.md"
+requires-python = ">=3.11"
+
+# The simulator and CUDA Torch are supplied by the training environment.
+[project.optional-dependencies]
+test = ["torch==2.7.0", "rsl-rl-lib==2.3.3", "numpy<2.5", "scipy>=1.13", "pytest>=8,<10", "tensorboard>=2.18"]
+export = ["onnx", "onnxruntime"]
 
 [project.scripts]
-trainctl = "wheeled_algo.training_control:main"
-wheelbipe-trainctl = "wheeled_algo.managed_training:main"
+trainctl = "wheelleg.trainctl:main"
+wheelbipe-trainctl = "wheelleg.trainctl.managed_training:main"
+wheelleg-train = "wheelleg.training.launch:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["wheelleg", "wheelleg.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"wheelleg.trainctl.shared" = ["provenance.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 110
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Preserve the shared control protocol's upstream source digest.
+"src/wheelleg/trainctl/shared/training_control.py" = ["F401"]

@@ -1,7 +1,6 @@
 """200 Hz DM leg feedback timing, filtering, quantization, and torque-lag integration."""
 from __future__ import annotations
 
-import math
 import torch
 
 from .actuator_dynamics import DelayedMotor

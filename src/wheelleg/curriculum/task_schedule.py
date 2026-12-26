@@ -5,7 +5,7 @@ import math
 import torch
 
 from .jump_mastery import JumpMasteryState
-from .validation import DRIVE_OFF, FLAT, OVER, jump_timing, quota_counts, step_profile, tasks_for, validate
+from .validation import DRIVE_OFF, FLAT, OVER, quota_counts, step_profile, tasks_for, validate
 
 class TaskSchedule:
     """One fixed task per lane; resets cannot overwrite another task's quota."""

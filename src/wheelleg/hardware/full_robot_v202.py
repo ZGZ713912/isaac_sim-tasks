@@ -11,8 +11,8 @@ import json
 import math
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_BUNDLE = ROOT / "model/wheel_leg_v2.0.2/friction_v1/isaac"
+from wheelleg.paths import ROOT
+from wheelleg.paths import BUNDLE as DEFAULT_BUNDLE
 ACTIVE = ("L_joint1", "LL_joint1", "L_joint3", "R_joint1", "RR_joint1", "R_joint3")
 
 

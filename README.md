@@ -1,61 +1,54 @@
-# isaac_wheeled_rl_train
+# Wheelleg · 轮腿机器人强化学习
 
-轮腿机器人强化学习训练、Real2Sim 闭链动力学建模与离线评测仓库（`wheelleg` 架构）。
+基于 Isaac Lab Direct 工作流和 RSL-RL PPO，训练闭链轮腿机器人完成站立、变高、运动、跳跃和地形跨越。当前默认配置为 **V37**。三版主线都使用 200 Hz 物理与反馈控制、50 Hz 策略、5 帧观测历史和 6 维动作。
 
-源码、声明式训练配置、正式合同、认证机械模型与长期系统说明进入 Git；AI 报告、训练日志、检查点与导出包保存在本地 `.codex/`、`.opencode/` 或 `.gemini/` 目录。详细规则见 [仓库文件归属](docs/REPOSITORY_LAYOUT.md) 与 [协作约定](AGENTS.md)。
+| 训练配置 | 主要差异 | 实车标定 |
+| --- | --- | --- |
+| [v35](configs/profiles/v35_baseline.json) | 变高度跳跃、低位起身、主动悬挂 | [V35](configs/real2sim/v35_plant.json) |
+| [v36](configs/profiles/v36_baseline.json) | 轮端抗抖、起跳阶段增益、主动跳跃课程 | [V36/V37 共用](configs/real2sim/v37_plant.json) |
+| [v37](configs/profiles/v37_baseline.json) | 小坎课程、动态限功、世界系云台扰动 | 同 V36 |
 
-## 目录结构
+## 本地验证
 
-| 目录 | 职责 |
-|---|---|
-| `src/wheelleg/` | 主力分层代码包（`hardware` / `sim` / `config` / `curriculum` / `rewards` / `env` / `rl` / `eval` / `trainctl`） |
-| `configs/` | 声明式训练配置（`configs/profiles/v37_baseline.json`）与实车标定配置（`configs/real2sim/v37_plant.json`） |
-| `contracts/` | 正式验收口径与域随机化合同（如 `wheel_leg_acceptance_requirements_v2.json`） |
-| `scripts/` | 训练、预检、评测、ONNX 导出、RMCS 头文件生成、`trainctl` 安装与仓库卫生检查入口 |
-| `tests/` | 纯 CPU 可执行的配置等价性、动力学、课程、奖励、评测与 `trainctl` 回归测试 |
-| `model/` | 经 SHA-256 认证的 `wheel_leg_v2.0.2/friction_v1/isaac` 资产及实车辨识参数 |
-| `third_party/wheelbipe/` | 经 `provenance.json` 校验的上游 `WheelbipeV14Env` 基准环境 |
-| `docs/` | 架构说明、环境搭建、`trainctl` 手册与长期能力验收文档 |
-
-架构细节与模块依赖方向见 [docs/architecture.md](docs/architecture.md)。
-
-## 快速开始
-
-### 1. 纯 CPU 验证（无需 GPU / Isaac Sim）
-
-依赖矩阵见 [docs/server_setup.md](docs/server_setup.md)（Python 3.11、Torch `2.7.0`、`rsl-rl-lib==2.3.3`）。
+使用 Python 3.11。在新的 CPU 测试环境中执行以下命令。已有 Isaac 环境请先看[环境搭建](docs/server_setup.md)，保留其 CUDA 版 Torch。
 
 ```bash
-CUDA_VISIBLE_DEVICES="" PYTHONPATH="$PWD/src:$PWD/tests" python -m pytest tests -q
-python scripts/check_repository_hygiene.py
+python -m pip install 'torch==2.7.0+cpu' --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -e '.[test]'
+python scripts/list_profiles.py --num-envs 64
+CUDA_VISIBLE_DEVICES="" python -m pytest -q
 ```
 
-### 2. 训练与托管控制（Isaac Sim 5.1 + Isaac Lab）
+## 原生预检与训练
 
-训练入口默认加载声明式基线配置 `v37_baseline`（兼容别名 `foundation-jump-v37`），也支持直接传入 `configs/profiles/*.json` 路径：
+在已配置的 Isaac Sim 5.1 环境中，从仓库根目录执行。输出目录必须尚不存在。预检会检查模型、任务配额、观测维度和仿真状态，不更新策略。
 
 ```bash
-# 零 PPO 原生预检
-python scripts/train_wheelbipe_port.py \
-  --mode preflight --training-profile v37_baseline \
-  --num-envs 64 --steps 200 --output .gemini/artifacts/preflight_check
-
-# 通过 trainctl wheelbipe 托管训练（支持保存退出与冷恢复，详见 docs/TRAINCTL.md）
-python scripts/install_trainctl.py
-trainctl wheelbipe init <session_dir> --source <frozen_source> --python <isaac_python> -- \
-  --task flat --training-profile v37_baseline --num-envs 4096 --iterations 25000 --seed 107
+python scripts/train.py --mode preflight --training-profile v37 \
+  --num-envs 64 --steps 200 --output runs/v37-preflight
 ```
 
-### 3. 新增版本配置（无需改动加载器代码）
+确认 `runs/v37-preflight/receipt.json` 的状态为 `preflight_complete` 后，可启动独立训练。默认读取配置的 25,000 次更新。如需保存退出和冷恢复，从一开始就使用 [trainctl 托管](docs/TRAINCTL.md)。
 
-在 `configs/profiles/` 下新增 JSON 文件并声明 `"base_profile": "v37_baseline"` 与嵌套增量覆盖项即可，加载器会自动执行递归深合并、课程预算缩放与结构校验。
+```bash
+python scripts/train.py --training-profile v37 --num-envs 4096 --seed 107 --output runs/v37-seed107
+```
 
-## 关键文档
+`--training-profile` 接受短名、`v37_baseline`、`foundation-jump-v37` 或 JSON 路径。原入口 `scripts/train_wheelbipe_port.py` 保留兼容。缩放课程用 `--course-updates`，同时指定的 `--iterations` 必须与之相等。三版都用 `--task flat`，小坎和下阶在混合课程内分配。
 
-- [docs/architecture.md](docs/architecture.md)：`src/wheelleg/` 分层架构与单向依赖边界
-- [docs/REPOSITORY_LAYOUT.md](docs/REPOSITORY_LAYOUT.md)：仓库文件归属与 Git 卫生检查
-- [docs/server_setup.md](docs/server_setup.md)：Python / Torch / RSL-RL / Isaac 环境矩阵
-- [docs/TRAINCTL.md](docs/TRAINCTL.md)：协作暂停、磁盘保存退出与冷恢复手册
-- [docs/WHEEL_LEG_ACCEPTANCE.md](docs/WHEEL_LEG_ACCEPTANCE.md)：轮腿长期能力验收清单
-- [docs/RMCS_JUMP_POLICY_HEADER.md](docs/RMCS_JUMP_POLICY_HEADER.md)：RMCS 部署头文件与导出合同
-- [docs/WHEELBIPE_BUMP_V37.md](docs/WHEELBIPE_BUMP_V37.md)：V37 过坎掌握课程与轮端抗抖动说明
+## 评估与导出
+
+从训练回执的 `latest_checkpoint` 取实际文件名。以下示例使用默认 V37 课程，评测单个小坎场景，适合检查接线。完整评测去掉 `--max-cells`，并按[验收要求](docs/WHEEL_LEG_ACCEPTANCE.md)分别报告未测项目。
+
+```bash
+checkpoint=$(python -c 'import json; print(json.load(open("runs/v37-seed107/receipt.json"))["latest_checkpoint"])')
+python scripts/evaluate_wheelbipe_scenarios.py --suite bump --training-profile v37 \
+  --max-cells 1 --checkpoint "$checkpoint" --output outputs/v37-bump
+python scripts/export_wheelbipe_port_onnx.py --checkpoint "$checkpoint" --output outputs/v37-onnx
+```
+
+ONNX 依赖见[环境搭建](docs/server_setup.md)。实车接入另查 [RMCS 头文件与导出合同](docs/RMCS_JUMP_POLICY_HEADER.md)。训练结束、数值一致和实车验收分别记录。
+
+## 继续开发
+
+[架构与扩展](docs/architecture.md) 说明配置继承、训练模块、深度感知与自起实验的接入位置。[协作约定](AGENTS.md) 列出日常检查。第三方来源与许可保留在 `third_party/`、`docs/third_party/` 和 [SCUT 许可](docs/SCUT_LICENSE.txt)。

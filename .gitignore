@@ -1,10 +1,10 @@
-# Local AI workspaces. Never add exceptions inside these directories.
+# Local workspaces
 /.codex/
 /.opencode/
 /.gemini/
 /.tools
 
-# Generated reports and policy deliveries (legacy paths are local aliases).
+# Reports and policy deliveries
 /report/
 /reports
 /results
@@ -41,31 +41,19 @@ logs/
 *.patch
 events.out.tfevents.*
 
-# Markdown belongs in docs/, apart from repository entry points and notices.
-*.md
-*.mdx
-*.markdown
-!**/README.md
-!/AGENTS.md
-!/CLAUDE.md
-!/assets/urdf_v40/evidence/V40_TRAINING_DESIGN.md
-!/docs/**/*.md
-!/docs/**/*.mdx
-!/docs/**/*.markdown
-!**/LICENSE.md
-!**/NOTICE.md
-!**/THIRD_PARTY_NOTICES.md
+# Local build, editor and simulator state
+/build/
+/dist/
+/.vscode/
+/.idea/
+/artifacts/
+/outputs/
+MUJOCO_LOG.TXT
+session.jsonl
 
-# Original upstream documentation required by the Wheelbipe source manifest.
-!/third_party/wheelbipe/src/agent_tasks/direct/wheelbipe/ENV_LAYERS.md
-!/third_party/wheelbipe/src/agent_tasks/direct/wheelbipe/TASK_TEMPLATE.md
-
-# docs/ contains maintained documentation, not generated run evidence.
+# Historic local policy links and generated documentation
+/model/*_u[0-9]*
 /docs/evidence/
 /docs/report/
 /docs/reports/
-/docs/runC_curves.png
-/docs/training_curves.png
-
-# Compatibility aliases for older local exported-policy packages.
-/model/*_u[0-9]*
+/docs/*curves.png

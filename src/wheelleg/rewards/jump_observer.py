@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import torch
 
-from wheelleg.curriculum.validation import DRIVE_OFF, FLAT, OVER
+from wheelleg.curriculum.validation import FLAT, OVER
 
 class JumpObserver:
     """Physical events affect payment only, never command references or timing."""

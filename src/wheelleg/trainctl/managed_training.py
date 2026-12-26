@@ -1,18 +1,12 @@
-"""Wheelbipe adapter for Kaiser's existing file-backed trainctl console.
-
-The shared protocol and UI are unmodified. A separate route keeps the other
-project and the historical resident-pause controller intact.
-"""
+"""Freeze training sources, supervise attempts and commit durable PPO checkpoints."""
 from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
-import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
-import shlex
 import signal
 import subprocess
 import sys
@@ -53,13 +47,15 @@ def _source_files(source, script):
                 raise ValueError(f"Deployment source changed: {relative}")
             files.add(path)
         files.add(deployment)
-    for directory in ("src", "scripts", "contracts", "configs", "model/wheelbipe_port_v202",
-                      "model/wheel_leg_v2.0.2/friction_v1/isaac",
-                      "third_party/wheelbipe/src", "third_party/wheelbipe/scripts"):
+    for directory in ("src", "scripts", "contracts", "configs", "model",
+                      "third_party/wheelbipe", "docs/third_party/wheelbipe"):
         parent = source / directory
         if parent.is_dir():
             files.update(path.resolve() for path in parent.rglob("*") if path.is_file()
-                         and "__pycache__" not in path.parts and path.suffix != ".pyc")
+                         and not any(part == "__pycache__" or part.endswith(".egg-info")
+                                     for part in path.relative_to(source).parts)
+                         and not path.is_symlink()
+                         and path.suffix != ".pyc")
     return sorted(files)
 
 
@@ -94,7 +90,9 @@ class WheelbipeSession(ManagedSession):
     @classmethod
     def create(cls, root, source, python, training_args, *, name=None, environment=None):
         source = Path(source).expanduser().resolve(strict=True)
-        script = source / "scripts/train_wheelbipe_port.py"
+        script = source / "scripts/train.py"
+        if not script.is_file():
+            script = source / "scripts/train_wheelbipe_port.py"
         if not script.is_file():
             raise ValueError("The source has no Wheelbipe training entry")
         arguments = list(training_args)
@@ -113,28 +111,14 @@ class WheelbipeSession(ManagedSession):
         runtime_environment.update(environment or {})
         if any(key not in RUNTIME_ENVIRONMENT or "\0" in value for key, value in runtime_environment.items()):
             raise ValueError("Only the documented simulation runtime environment keys can be frozen")
-        continuation = _option(arguments, "--continue-from")
-        warm_start = _option(arguments, "--init-actor-from")
-        actor_pin = None
-        if warm_start:
-            if continuation or _option(arguments, "--training-profile") != "foundation-jump-v15":
-                raise ValueError("Actor initialization requires the explicit V15 training profile")
-            actor_path = Path(warm_start).expanduser().resolve(strict=True)
-            if str(actor_path) != warm_start or not actor_path.is_file():
-                raise ValueError("Use the absolute resolved path of the actor-only export")
-            actor_pin = file_pin(actor_path)
-        transfer = None
-        if continuation:
-            from wheelleg.trainctl.learning_transfer import admission
-            transfer = admission(continuation, arguments)
+        if any(_option(arguments, key) is not None for key in ("--continue-from", "--init-actor-from")):
+            raise ValueError("Cross-course weight transfer is unsupported; use a fresh session")
         root = Path(root).expanduser().resolve()
         root.mkdir(parents=True, mode=0o700, exist_ok=False)
         (root / "attempts").mkdir()
         (root / "controller/src/wheelleg/trainctl").mkdir(parents=True)
         sources = [file_pin(path) for path in _source_files(source, script)]
-        pins, manifests = list(transfer["pins"]) if transfer else [], []
-        if actor_pin is not None:
-            pins.append(actor_pin)
+        pins, manifests = [], []
         for index in range(0, len(sources), 400):
             manifest = root / f"source_manifest_{index // 400:03d}.json"
             write_json(manifest, sources[index:index + 400])
@@ -155,8 +139,6 @@ class WheelbipeSession(ManagedSession):
                     training_args=arguments, updates=int(updates), num_envs=int(envs), seed=int(seed),
                     device=_option(arguments, "--device", "cuda:0"), pins=pins, source_manifests=manifests,
                     runtime_environment=runtime_environment,
-                    learning_continuation=transfer,
-                    actor_initialization=actor_pin,
                     created_boot=boot_id(), created_at=timestamp(),
                     cold_resume_semantics="Learning state and curriculum clock restored; physical episodes/history reset")
         write_json(root / "session.json", spec)
@@ -305,13 +287,13 @@ class ManagedWorker:
         self.previous_handlers = {}
         self.endpoint_phase = None
 
-    def attach(self, runner, env, resume, continuation=None, actor_initialization=None):
+    def attach(self, runner, env, resume):
         from wheelleg.trainctl.durable_checkpoint import load_checkpoint
 
         self.runner, self.env = runner, env
         self.budget = self.session.spec["updates"]
         if runner.num_steps_per_env != 24:
-            raise ValueError("Wheelbipe curriculum and checkpoint clock require24 policy steps/update")
+            raise ValueError("Wheelbipe curriculum and checkpoint clock require 24 policy steps/update")
         if resume:
             proof = load_checkpoint(resume, runner, env, self.session_sha256, self.budget)
             if proof["completed_updates"] != self.completed:
@@ -320,21 +302,7 @@ class ManagedWorker:
         else:
             if runner.alg.optimizer.state or self.completed:
                 raise ValueError("A fresh managed session requires empty Adam and zero updates")
-            if continuation:
-                from wheelleg.trainctl.learning_transfer import initialize
-                if str(Path(continuation).resolve()) != self.session.spec["learning_continuation"]["checkpoint"]:
-                    raise ValueError("Continuation input differs from the pinned session")
-                proof = initialize(continuation, runner, env, self.session.spec["training_args"])
-                write_json(self.output / "continuation_verification.json", proof)
-            else:
-                source = self.session.spec.get("actor_initialization")
-                if source is not None or actor_initialization is not None:
-                    if source is None or actor_initialization is None or str(actor_initialization) != source["path"]:
-                        raise ValueError("Actor input differs from the pinned session")
-                    from wheelleg.trainctl.learning_transfer import initialize_actor
-                    proof = initialize_actor(source, runner.alg.policy)
-                    write_json(self.output / "actor_initialization.json", proof)
-                env.set_training_progress(iteration=0)
+            env.set_training_progress(iteration=0)
         for number in (signal.SIGINT, signal.SIGTERM):
             self.previous_handlers[number] = signal.getsignal(number)
             signal.signal(number, lambda signum, frame: setattr(self.stop, "reason", signal.Signals(signum).name))
@@ -391,62 +359,6 @@ class ManagedWorker:
             signal.signal(number, previous)
 
 
-def shared_console():
-    """Adapt project routing and receipt checks without editing the shared UI."""
-    from wheelleg.trainctl.shared import training_cli
-    from wheelleg.trainctl.durable_checkpoint import FORMAT
-
-    if getattr(training_cli, "wheelbipe_adapter", False):
-        return training_cli
-    original_files = training_cli._checkpoint_files
-    original_release = training_cli.Release
-
-    def checkpoint_files(state):
-        payload, metadata = original_files(state)
-        record = read_json(metadata)
-        if (record.get("format") != FORMAT or record.get("checkpoint_pins") != [file_pin(payload)]
-                or record.get("completed_updates") != state.get("checkpoint_update")
-                or record.get("total_updates") != state.get("target_update")):
-            raise ValueError("Wheelbipe保存点的格式、载荷pin或预算不一致；未请求退出")
-        return payload, metadata
-
-    def gpu_memory():
-        executable = shutil.which("nvidia-smi") or "/usr/lib/wsl/lib/nvidia-smi"
-        try:
-            result = subprocess.run([executable, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
-                                    capture_output=True, text=True, timeout=2.)
-            used, total = (int(value) for value in result.stdout.splitlines()[0].split(",")[:2])
-            return {"used_mib": used, "total_mib": total} if result.returncode == 0 else None
-        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-            return None
-
-    class Release(original_release):
-        def __init__(self, session, *, probe=gpu_memory, clock=time.monotonic):
-            super().__init__(session, probe=probe, clock=clock)
-
-        def step(self, state):
-            if self.stage == "stopping" and not state.get("active"):
-                if (state.get("phase") not in ("stopped", "completed")
-                        or state.get("phase") == "stopped" and not state.get("checkpoint_resume")):
-                    self.stage = "aborted"
-                    return False, "进程已退出但完整恢复回执未通过；请检查错误，不能报告保存成功。", "error"
-            return super().step(state)
-
-        def report(self, state):
-            message = super().report(state)
-            old = f"trainctl resume {state.get('name')} --wait 60"
-            command = f"trainctl wheelbipe resume {shlex.quote(str(self.session.root))} --wait 60"
-            return message.replace(old, command)
-
-    training_cli.open_session = WheelbipeSession
-    training_cli.active_alias = lambda: None
-    training_cli._checkpoint_files = checkpoint_files
-    training_cli._gpu_memory = gpu_memory
-    training_cli.Release = Release
-    training_cli.wheelbipe_adapter = True
-    return training_cli
-
-
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["_supervise"]:
@@ -470,7 +382,8 @@ def main(argv=None):
         except (OSError, ValueError, KeyError) as error:
             print(f"trainctl wheelbipe: {error}", file=sys.stderr)
             return 1
-    return shared_console().main(argv)
+    from wheelleg.trainctl.shared import training_cli
+    return training_cli.main(argv, open_session=WheelbipeSession)
 
 
 if __name__ == "__main__":

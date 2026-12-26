@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from wheelleg.paths import ROOT
 
 WHEEL_NAMES = ("L_joint3", "R_joint3")
 WHEEL_IDS = (2, 5)
@@ -113,7 +114,7 @@ class IdentifiedWheelResponse:
         import torch
 
         self.torch, self.dt = torch, float(dt)
-        self.cfg, self.model = load_wheel_response(config, root or Path(__file__).resolve().parents[3])
+        self.cfg, self.model = load_wheel_response(config, root or ROOT)
         self.enabled = self.cfg["enabled"]
         if not self.enabled:
             return

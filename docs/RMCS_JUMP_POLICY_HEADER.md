@@ -1,9 +1,6 @@
-# RMCS jump policy data
+# RMCS 策略导出与头文件
 
-The refactored RMCS controller uses the generic `jump_policy.hpp` data namespace. Select a
-behavior-qualified jump export (v7, v10 or a later compatible policy) before changing a real
-robot deployment. The 16001 foundation-v2 policy remains with the old RMCS controller and its
-`wheel-leg-16001-stable` tag. Do not select it for this jump controller.
+先从完整训练的回执核对策略、观测历史与控制参数。导出器优先读取检查点旁的 `params/course.json` 并核对回执摘要。使用 `--allow-pilot` 的产物只用于诊断。
 
 `scripts/generate_jump_policy_header.py` generates a header from an export's deployment contract
 and the exact gas table pinned by that contract. It does not export an actor or qualify behavior.
@@ -12,9 +9,9 @@ and install the header together with the matching ONNX and exact expected-metada
 
 ```sh
 python scripts/generate_jump_policy_header.py \
-  --contract .codex/artifacts/selected-jump/deployment_contract.json \
+  --contract outputs/selected-jump/deployment_contract.json \
   --gas-model model/wheel_leg_v2.0.2/friction_v1/isaac/gas_spring_model.json \
-  --output .codex/artifacts/selected-jump/jump_policy.hpp
+  --output outputs/selected-jump/jump_policy.hpp
 ```
 
 The deployment contract must include `training_source_commit`, `gas_model_sha256`,
@@ -34,12 +31,6 @@ refuses a gas hash mismatch, inconsistent winding bounds and invalid interpolati
 It preserves both side tables and uses full double precision. It makes no assumption about a
 particular jump version. A changed observation or request ABI still requires an explicit RMCS
 controller update; generating this header alone does not implement a stair request protocol.
-
-Before formal export exists, the compiled RMCS data are an offline reference. The production
-YAML retains a pending-contract sentinel and a missing `jump_policy.onnx` path. The pilot-derived
-fixture belongs only under the local AI directory and its `policy_hz` pin is the exact string
-`"50"`. Header generation, build success and offline parity do not constitute bench or robot
-acceptance.
 
 The actor exporter accepts `--rmcs-contract`, `--gas-model` and repeatable `--path-root NAME=DIR`.
 It writes exact deployment/observation/model pins and the checkpoint SHA to ONNX metadata,
