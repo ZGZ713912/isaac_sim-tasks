@@ -9,7 +9,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from wheelleg.hardware import cad_kinematics as geometry
-from wheeled_tasks.wheelbipe_port.model import (
+from wheelleg.hardware.model import (
     BODY_ALIASES, BUNDLE, JOINT_ALIASES, CollisionSupport, PairedTargets, ResetLookup, authenticate_source,
 )
 
@@ -27,8 +27,7 @@ def test_original_source_and_native_name_bijection():
 def test_relocated_vendor_documents_keep_their_original_hashes_and_directory_boundary(tmp_path, monkeypatch):
     import hashlib
     import pytest
-    from wheeled_tasks.wheelbipe_port import model
-
+    from wheelleg.hardware import model
     vendor = tmp_path/"third_party/wheelbipe"
     vendor.mkdir(parents=True)
     target = tmp_path/"docs/third_party/wheelbipe/README.md"

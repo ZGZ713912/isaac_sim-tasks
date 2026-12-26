@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from wheeled_tasks.wheelbipe_port.trial_assessment import assess
+from wheelleg.eval.trial_assessment import assess
 
 
 def receipts():

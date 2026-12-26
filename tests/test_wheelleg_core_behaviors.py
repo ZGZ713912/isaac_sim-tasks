@@ -4,9 +4,9 @@ from __future__ import annotations
 import torch
 
 from wheelleg.config import DEFAULT_PROFILE, specification
-from wheeled_tasks.wheelbipe_port.launch import pitch_momentum
-from wheeled_tasks.wheelbipe_port.mixed_curriculum import JumpObserver, TaskSchedule, quota_counts, rollout_metrics
-from wheeled_tasks.wheelbipe_port.spin_course import GimbalScan
+from wheelleg.rewards.launch import pitch_momentum
+from wheelleg.curriculum.mixed import JumpObserver, TaskSchedule, quota_counts, rollout_metrics
+from wheelleg.curriculum.spin_course import GimbalScan
 
 
 def test_task_schedule_quotas_and_rollout_metrics_cover_v37_tasks():

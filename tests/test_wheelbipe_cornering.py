@@ -8,14 +8,14 @@ import pytest
 import torch
 
 from helpers import fake_cfg
-from wheeled_tasks.wheelbipe_port.cornering import (
+from wheelleg.rewards.cornering import (
     ARC_TASKS, GRAVITY, REWARD_NAMES, STAT_NAMES, CorneringObjectives,
     cornering_statistics, replace_level_terms,
 )
-from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule
-from wheeled_tasks.wheelbipe_port.model import BUNDLE, TABLE, CollisionSupport, ResetLookup
-from wheeled_tasks.wheelbipe_port.scenario_evaluation import ScenarioRecorder, scenario_grid, scenario_override
-from wheeled_tasks.wheelbipe_port.training_profile import configure_profile, phase_for_update, specification
+from wheelleg.curriculum.mixed import TaskSchedule
+from wheelleg.hardware.model import BUNDLE, TABLE, CollisionSupport, ResetLookup
+from wheelleg.eval.scenarios import ScenarioRecorder, scenario_grid, scenario_override
+from wheelleg.config.loader import configure_profile, phase_for_update, specification
 
 
 def geometry():

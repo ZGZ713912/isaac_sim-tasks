@@ -5,7 +5,7 @@ from types import SimpleNamespace as S
 
 import torch
 
-from wheeled_tasks.wheelbipe_port.jump_objectives import JumpPhysics
+from wheelleg.rewards.jump_objectives import JumpPhysics
 
 
 def fake_cfg():

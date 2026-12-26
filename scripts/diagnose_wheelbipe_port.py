@@ -36,7 +36,7 @@ def main():
     args.output.parent.mkdir(parents=True,exist_ok=True)
     root = args.source_root.resolve()
     sys.path.insert(0,str(root/"src"))
-    from wheeled_tasks.wheelbipe_port.model import expose_source
+    from wheelleg.hardware.model import expose_source
     expose_source()
     from isaaclab.app import AppLauncher
     app = AppLauncher(dict(headless=True,device="cuda:0",enable_cameras=False)).app
@@ -49,8 +49,8 @@ def main():
     try:
         import torch
         from pxr import UsdPhysics
-        from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg
-        from wheeled_tasks.wheelbipe_port.environment import WheelbipePortEnv
+        from wheelleg.env.cfg import WheelbipePortFlatCfg
+        from wheelleg.env.port_env import WheelbipePortEnv
         torch.set_num_threads(4)
         cfg = WheelbipePortFlatCfg()
         cfg.scene.num_envs = args.num_envs

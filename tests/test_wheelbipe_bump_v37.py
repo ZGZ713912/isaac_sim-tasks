@@ -2,10 +2,10 @@
 import torch
 import pytest
 
-from wheeled_tasks.wheelbipe_port.bump_observer import MasteryObserver, relax_wheel_costs
-from wheeled_tasks.wheelbipe_port.mixed_curriculum import JumpObserver, TaskSchedule, validate
-from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid, scenario_override
-from wheeled_tasks.wheelbipe_port.training_profile import specification
+from wheelleg.rewards.bump_observer import MasteryObserver, relax_wheel_costs
+from wheelleg.curriculum.mixed import JumpObserver, TaskSchedule, validate
+from wheelleg.eval.scenarios import scenario_grid, scenario_override
+from wheelleg.config.loader import specification
 
 
 def schedule(n=4096):
@@ -102,7 +102,7 @@ def test_crossing(contact):
 
 
 def test_compiled_terrain_and_refusal():
-    from wheeled_tasks.wheelbipe_port.terrain_objectives import TerrainObjectives
+    from wheelleg.rewards.terrain import TerrainObjectives
 
     s = schedule(512)
     s.reset(torch.arange(512), 4000)
@@ -127,7 +127,7 @@ def test_compiled_terrain_and_refusal():
 
 def test_only_command_changes_relax_damping():
     from types import SimpleNamespace
-    from wheeled_tasks.wheelbipe_port.bump_observer import command_relief
+    from wheelleg.rewards.bump_observer import command_relief
 
     osc = SimpleNamespace(flat_lanes=torch.tensor([True, True, True, False]),
                           command_ticks=torch.tensor([5, 10, -1, 10]), previous_command=torch.zeros(4, 4))

@@ -13,14 +13,15 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from wheeled_tasks.wheelbipe_port import mixed_curriculum, training_profile as tp
-from wheeled_tasks.wheelbipe_port.jump_exploration import (
+from wheelleg.curriculum import mixed as mixed_curriculum
+from wheelleg.config import loader as tp
+from wheelleg.rl.jump_exploration import (
     attach_jump_exploration,
     compute_leg_std_floor,
     validate_jump_exploration,
 )
-from wheeled_tasks.wheelbipe_port.jump_objectives import JumpPhysics
-from wheeled_tasks.wheelbipe_port.mixed_curriculum import JumpMasteryState, JumpObserver, TaskSchedule
+from wheelleg.rewards.jump_objectives import JumpPhysics
+from wheelleg.curriculum.mixed import JumpMasteryState, JumpObserver, TaskSchedule
 
 
 class ActiveJumpV36Test(unittest.TestCase):

@@ -3,8 +3,8 @@ import numpy as np
 import pytest
 import torch
 
-from wheeled_tasks.wheelbipe_port import real2sim
-from wheeled_tasks.wheelbipe_port.playback_timing import PlaybackTiming, playback_spec
+from wheelleg.sim import real2sim
+from wheelleg.sim.playback_timing import PlaybackTiming, playback_spec
 
 
 def test_playback_contract_guards():

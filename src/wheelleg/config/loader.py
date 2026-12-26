@@ -171,7 +171,7 @@ def scale_course_budget(spec: dict, course_updates: int) -> dict:
     jump = spec["jump"]
     jump["difficulty_full_update"] = scale(jump["difficulty_full_update"])
     if "active_sequence" in jump:
-        from wheeled_tasks.wheelbipe_port.active_jump import validate_course
+        from wheelleg.rewards.active_jump import validate_course
 
         for stage in jump["active_sequence"]["stages"]:
             stage["update"] = scale(stage["update"])
@@ -255,7 +255,7 @@ def apply_control_overrides(
 ):
     """Keep training and independent evaluation on the same actuator contract."""
     from .contract import resolve_leg_pd_gains, target_overtravel_rad
-    from wheeled_tasks.wheelbipe_port.control import validate_tuck_compensation
+    from wheelleg.hardware.control import validate_tuck_compensation
 
     cfg.port_leg_kp, cfg.port_leg_kd = resolve_leg_pd_gains(
         cfg.port_leg_kp if kp is None else kp,
@@ -300,14 +300,14 @@ def apply_phase(cfg, completed_updates: int, spec=None):
 
 def configure_profile(cfg, name: str | Path = DEFAULT_PROFILE, *, course_updates: int | None = None):
     """Apply a declarative training profile to an Isaac Lab environment config."""
-    from wheeled_tasks.wheelbipe_port.control import (
+    from wheelleg.hardware.control import (
         DEFAULT_TUCK_COMPENSATION,
         validate_jump_pd_schedule,
         validate_tuck_compensation,
     )
-    from wheeled_tasks.wheelbipe_port.mixed_curriculum import reward_names, validate
-    from wheeled_tasks.wheelbipe_port.motion import observation_contract
-    from wheeled_tasks.wheelbipe_port.real2sim import V29_COUPLED_SCHEMA, load as load_real2sim
+    from wheelleg.curriculum.mixed import reward_names, validate
+    from wheelleg.rewards.motion import observation_contract
+    from wheelleg.sim.real2sim import V29_COUPLED_SCHEMA, load as load_real2sim
     from .contract import resolve_leg_pd_gains
 
     spec = specification(name, course_updates)

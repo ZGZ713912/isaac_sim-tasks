@@ -18,7 +18,7 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"src"))
-from wheeled_tasks.wheelbipe_port.training_contract import constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,projection_penalty,leg_pd_gains
+from wheelleg.config.contract import constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,projection_penalty,leg_pd_gains
 
 
 def digest(path):

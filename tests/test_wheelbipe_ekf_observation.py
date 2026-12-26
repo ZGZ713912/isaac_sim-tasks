@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from wheeled_tasks.wheelbipe_port import real2sim
-from wheeled_tasks.wheelbipe_port.ekf_observation import GRAVITY_MPS2, EkfImuObservation
+from wheelleg.sim import real2sim
+from wheelleg.sim.ekf_observation import GRAVITY_MPS2, EkfImuObservation
 
 ROOT = Path(__file__).resolve().parents[1]
 V28_CONTRACT = "configs/real2sim/v37_plant.json"
