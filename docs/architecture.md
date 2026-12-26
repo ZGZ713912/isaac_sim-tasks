@@ -1,106 +1,42 @@
-# 架构设计索引
+# `wheelleg` 仓库架构说明
 
-## 当前V5主线
+本仓库以 `src/wheelleg/` 作为统一主包、以 `configs/` 作为声明式配置中心，面向轮腿机器人闭链机构仿真、Real2Sim 动力学对齐、多任务强化学习训练与离线评测。历史 v5/v6/v40/chassis 遗留代码已通过 Git 标签 `archive/pre-v38-refactor` 归档，不再混入主线代码树。
 
-当前入口为`train_chassis.py`与`run_full_chassis.py`，环境位于`wheeled_tasks/chassis`。
-详见[V5训练主线架构](V5_ARCHITECTURE.md)：资产/控制、课程物化、观测/奖励、验收、进程及回收边界。
-运行操作见Kaiser独立训练与回收。
-
-## 历史V3三包设计
-
-以下保留旧入口的设计背景，不作为当前V5的依赖、观测维度或运行时说明。
-
-## 包结构
+## 1. 分层包结构
 
 ```text
-src/
-├── wheeled_world/               # "世界"层:机器人物理形态
-│   ├── assets/__init__.py       #   ArticulationCfg(执行器分组/armature/USD 注入)
-│   ├── actuators/m3508_curve.py #   实测曲线电机模型
-│   └── terrains/
-├── wheeled_tasks/               # "任务"层:环境与课程
-│   ├── direct/wheeled_biped/    #   DirectRLEnv 工作流
-│   │   ├── env.py               #     观测/动作/奖励/重置 主逻辑(377 行)
-│   │   ├── env_cfg.py           #     全部超参(Flat / Rough 两个任务变体)
-│   │   └── state_machines/      #     腾空-落地 / 台阶 / 坡面 FSM
-│   ├── manager/mdp/             #   可组合环境组件
-│   │   ├── commands.py          #     特殊模式指令采样器
-│   │   ├── delay.py             #     观测/动作延迟 ring buffer
-│   │   ├── events.py            #     域随机化事件
-│   │   ├── curriculums.py       #     reward 权重课程 + 辅助力退火
-│   │   ├── terrain.py           #     rough 高度场 + per-env flag 映射
-│   │   ├── jump_rewards.py      #     跳跃稠密轨迹奖励族
-│   │   └── terrain_cmd.py       #     按地形名的指令覆盖
-│   └── agents/rsl_rl_ppo_cfg.py #   rsl_rl RunnerCfg(训练超参)
-└── wheeled_algo/                # "算法"层
-    ├── algorithms/              #   ppo_base + 四个分支
-    ├── runners/                 #   runner_class 字符串分发 facade
-    ├── utils/exporter.py        #   checkpoint → ONNX
-    └── experiments/             #   控制变量实验注册表
+src/wheelleg/
+├── hardware/       # 硬件与机构层：v2.0.2 认证资产、CAD FK/重置/碰撞、DM/M3508 电机与气弹簧模型、编码器几何
+├── sim/            # Real2Sim 与加速层：plant_config、randomization、actuator_dynamics、leg_feedback、EKF、轮端功率限制、MuJoCo 对齐、CUDA Graph
+├── config/         # 声明式配置层：通用递归深合并加载器、课程预算缩放、PD/限位控制合同
+├── curriculum/     # 课程调度层：validation（任务配额/校验）、task_schedule、jump_mastery、bump_mastery、terrain、spin_course、step_up
+├── rewards/        # 奖励与观测器层：jump_objectives、jump_observer、active_jump、launch、terrain（step_down/bump_legacy/terrain_geometry）、bump_observer、cornering、stability、oscillation、body_ringing、roll_damping、roll_gain_reg、wheel_stillness、motion
+├── env/            # Isaac Lab 环境层：cfg、port_env、mixed_env、terrain_mixin、ball_field（唯一接触 Isaac Lab / PhysX API 的边界）
+├── rl/             # RL 适配层：rsl_compat（RSL-RL 2.3.3 适配）、smoothness_ppo、advantage、jump_exploration、recovery_rollout
+├── eval/           # 离线评测层：scenarios（场景网格与记录器）、trial_assessment、diagnostics
+└── trainctl/       # 训练生命周期控制：协作暂停、磁盘保存退出、冷恢复（durable_checkpoint / managed_training / shared 协议）
 ```
 
-## 依赖方向(严格单向)
+## 2. 单向依赖原则
 
 ```text
-wheeled_world  ←  wheeled_tasks  ←  wheeled_algo  ←  scripts
-     ↑                  ↑
-   (无依赖)        manager/mdp 不感知 direct;
-                    Isaac Lab 只在 direct/ 与 world/ 边界出现
+hardware  ──►  sim  ──►  config  ──►  curriculum / rewards  ──►  env  ──►  scripts
+                                              │                             ▲
+                                              └──────────► rl / eval / trainctl
 ```
 
-- **wheeled_world 不依赖任何上层**,可在无 Isaac Lab 的环境做纯 torch 单元测试(电机曲线模型)。
-- **Isaac集成位于环境、资产和agent配置边界**。manager/mdp 下的组件(指令/延迟/课程/状态机)
-  尽量只消费tensor，不接触sim句柄，以便独立测试。
-- **wheeled_algo 与仿真完全解耦**:算法分支只通过 VecEnv 协议(元组 obs + critic extras)
-  与环境交互,toy 环境与 Isaac Lab 环境对它不可区分。
-- 历史train/play采用薄入口；当前V5的scripts还承担进程编排、冻结与恢复职责。
+- **CPU 可测试边界**：除 `wheelleg.env.*` 外，其余 8 个子包均不依赖 `isaacsim` / `isaaclab`，可在纯 CPU PyTorch 环境下直接执行快速单元测试与数值回归。
+- **上游环境隔离**：`third_party/wheelbipe/` 保留上游 `WheelbipeV14Env` 与 `provenance.json` SHA-256 校验，仅通过 `wheelleg.hardware.model.expose_source()` 在运行入口注入路径。
+- **硬件资产校验**：`wheelleg.hardware.full_robot_v202` 绑定 `model/wheel_leg_v2.0.2/friction_v1/isaac/` 的 `manifest.json` 与 `build_receipt.json`，防止模型参数静默漂移。
 
-## 关键设计决策
+## 3. 声明式配置体系
 
-### 1. 合同即边界(direct env 的 35D 输出)
+- 基线配置位于 `configs/profiles/v37_baseline.json`，实车标定参数位于 `configs/real2sim/v37_plant.json`。
+- `wheelleg.config.loader` 自动发现 `configs/profiles/*.json`（同时支持显式传入 JSON 路径与兼容别名 `foundation-jump-v37`）。
+- 后续版本迭代只需新增包含 `"base_profile": "v37_baseline"` 与嵌套增量覆盖字段的 JSON 文件，加载器自动完成递归深合并、循环继承检测、`course_updates` 线性里程碑缩放与全量课程校验。
 
-`env.py::_get_observations` 的 cat 顺序逐段对应部署仓库 `CONTRACT.md` 的索引表。
-policy 流(35D)是三方冻结接口;critic 流(43D = 35+3+1+4 DR 回读)可以自由扩展,
-因为critic不参与部署。观测变更必须同步训练和部署合同；当前V5的35D/81D定义以传感器合同为准。
+## 4. 训练与监控契约
 
-### 2. 算法即插件(钩子式分支)
-
-所有算法分支共享 `algorithms/ppo_base.py::ExtPPOLoop`(采集→GAE→minibatch+adaptive-KL),
-分支只覆写三处:
-
-| 钩子 | 用途 | 使用者 |
-|---|---|---|
-| `act()` 内部的历史编码 | 当前观测 + 记忆(latent/hidden)进 actor | 全部分支 |
-| `extra_loss(obs, priv, hist, priv_hist)` | 辅助损失(估计器 MSE / VAE recon+KL / BarlowTwins) | HIM / DreamWaQ / NP3O |
-| `surrogate_penalty(obs, hist, priv)` | 进入 PPO surrogate 的约束惩罚(Lagrangian × cost) | NP3O |
-
-新分支 = 继承 HistoryRoller + 写差异 + 注册表加一行,共享循环不碰。
-
-### 3. runner_class 字符串分发
-
-`runners/on_policy_runner_ext.py` 维护 `TRAINER_ALIASES` 名册,
-`ExtOnPolicyRunner(env, train_cfg)` 按 `train_cfg["runner_class"]` 构造,
-对外暴露与 rsl_rl OnPolicyRunner 相同的 `learn/save/load/get_inference_policy`。
-这使 run_experiment(本机 toy)与服务器 Isaac Lab 走同一调用形状。
-
-### 4. 配置与逻辑分离
-
-所有数值(reward 表、DR 范围、延迟步数、弹簧参数、指令包络)都在 env_cfg / registry 数据层。
-实验通过 `ExperimentSpec.overrides` 改数据,不改代码;调参史不进 git diff 之外的地方。
-
-### 5. 可测性边界
-
-| 组件 | 测试方式 |
-|---|---|
-| delay / commands / curriculums / state_machines / terrain flags | 纯 torch 单测(无 sim) |
-| 算法分支 | toy env 收敛断言(improvement 阈值) |
-| PPO/rsl_rl 栈 | toy VecEnv 冒烟 + checkpoint 往返 |
-| 电机曲线 / 跳跃轨迹 / 指令覆盖 | 数值性质断言 |
-
-state_machines 位于 isaaclab 面向的包内但本身纯 torch,测试用 importlib 按文件路径加载绕开包 __init__ 的导入链。
-
-## 与单包方案相比的取舍
-
-三包的成本是 import 路径更长、需要三个 editable install(或统一 src 布局);
-收益是:world 层可整体替换(换机器人)、tasks 层可并行开新任务目录(rough/jump/云台各一目录)、
-algo层可独立演进。当前V5具体依赖以本文顶部链接的主线架构为准。
+- 所有训练入口遵循单进程 RSL-RL 2.3.3 + `trainctl` 协作暂停与磁盘冷恢复契约（见 [TRAINCTL.md](TRAINCTL.md)）。
+- 训练过程与评测指标统一写入 TensorBoard event，不维护第二套曲线数据源。
+- 每次提交均由 `.github/workflows/tests.yml`（全量 `wheelleg` CPU 测试 + 语法/导入检查）与 `.github/workflows/repository-hygiene.yml` 强制门禁。

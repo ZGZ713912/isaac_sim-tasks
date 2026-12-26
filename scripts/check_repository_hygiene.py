@@ -30,9 +30,7 @@ def violation(filename: str) -> str | None:
     if path.suffix.lower() in MARKDOWN_SUFFIXES:
         if filename in {"AGENTS.md", "CLAUDE.md", "README.md"} or path.name in NOTICES:
             return None
-        if path.name == "README.md" and path.parts[0] in {"assets", "model", "tools"}:
-            return None
-        if filename == "assets/urdf_v40/evidence/V40_TRAINING_DESIGN.md":
+        if path.name == "README.md" and path.parts[0] in {"model"}:
             return None
         if path.parts[0] != "docs":
             return "maintained documentation belongs in docs/; working notes stay local"
