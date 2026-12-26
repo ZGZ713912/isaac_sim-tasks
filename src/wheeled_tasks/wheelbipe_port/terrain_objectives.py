@@ -731,7 +731,11 @@ class TerrainObjectives:
         self.hold = PositionHold(schedule)
         self.standup = LowCrouchStandupObserver(schedule) if schedule.standup_active is not None else None
         self.step_down = StepDownObserver(schedule, dt, mass, max_leg_reach=max_leg_reach)
-        self.bump = BumpObserver(schedule, dt) if "bump" in schedule.tasks else None
+        if "bump" in schedule.tasks and schedule.terrain.bump_course:
+            from .bump_observer import MasteryObserver
+            self.bump = MasteryObserver(schedule, dt)
+        else:
+            self.bump = BumpObserver(schedule, dt) if "bump" in schedule.tasks else None
         self.balls = BallsObserver(schedule) if "balls" in schedule.tasks else None
         z = schedule.height
         for name in ("air_land_time", "slope_land_time", "jump_land_time", "slope_jump_tilt", "slope_jump_offset",
@@ -869,7 +873,12 @@ class TerrainObjectives:
                 mask = self.s.mask(task) & self.s.terrain.active
                 passed = self.bump.strip_succeeded.any(-1) & (~self.bump.settled | self.bump.strip_succeeded).all(-1)
                 if self.bump.unilateral:
-                    passed = self.bump.strip_succeeded.all(-1)
+                    course = self.s.terrain.bump_course
+                    if course:
+                        course.finish(self.bump, done, terminated)
+                        passed = (self.bump.strip_succeeded | ~course.required).all(-1)
+                    else:
+                        passed = self.bump.strip_succeeded.all(-1)
                 tilt,radius = self.bump.max_tilt.amax(-1),self.hold.radius_max
             selected = mask & done
             row["completed"] += selected.sum()
@@ -898,6 +907,8 @@ class TerrainObjectives:
 
     def metrics(self):
         result = {}
+        if self.bump is not None and self.s.terrain.bump_course:
+            self.s.terrain.bump_course.logs(result)
         if self.standup is not None:
             result.update(self.standup.metrics())
         for task,row in self.totals.items():

@@ -105,6 +105,7 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             flat = torch.stack([self.task_schedule.mask(task) for task in FLAT_TASKS]).any(0)
             self.oscillation = OscillationObjectives(spec["oscillation"], flat, self.feedback_dt, self.step_dt,
                 self.control.wheel_prior["kd"], self.wheel_response.model["software_torque_cap_nm"])
+        self._rapid_remaining = torch.zeros_like(mass) if spec.get("bump", {}).get("mastery") else None
         if "body_ringing" in spec:
             from .body_ringing import BodyRingingObjectives
             self.body_ringing = BodyRingingObjectives(spec["body_ringing"], self.num_envs, self.feedback_dt,
@@ -232,7 +233,11 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             surface = self.task_schedule.support_height(xy).mean(-1)
             if self.task_schedule.spec.get("bump", {}).get("side_offset_m"):
                 # Keep the chassis at the original floor height on one-sided steps.
-                surface = surface.masked_fill(self.task_schedule.mask("bump"), 0.)
+                course = self.task_schedule.terrain.bump_course
+                unilateral = self.task_schedule.mask("bump")
+                if course:
+                    unilateral = unilateral & ~course.dual
+                surface = surface.masked_fill(unilateral, 0.)
             if self.step_up_observer is not None:
                 surface = torch.where(self.step_up_observer.upper_support_now, self.task_schedule.rise, surface)
             value = value-surface
@@ -289,6 +294,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         state = dict(profile_sha256=self.cfg.port_profile_sha256,
             role=self.task_schedule.role.clone(), generator=self.task_schedule.generator.get_state())
         if self.task_schedule.terrain is not None:
+            if self.task_schedule.terrain.bump_course:
+                state["bump_course"] = self.task_schedule.terrain.bump_course.state_dict()
             state["terrain_episode_count"] = self.task_schedule.terrain.episode_count.clone()
         if self.task_schedule.mastery is not None:
             state["jump_mastery"] = self.task_schedule.mastery.state_dict()
@@ -300,6 +307,8 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             raise ValueError("Mixed curriculum contract or lane allocation differs")
         self.task_schedule.generator.set_state(state["generator"].cpu())
         if self.task_schedule.terrain is not None:
+            if self.task_schedule.terrain.bump_course:
+                self.task_schedule.terrain.bump_course.load_state_dict(state["bump_course"])
             self.task_schedule.terrain.episode_count.copy_(state["terrain_episode_count"].to(self.device))
         if self.task_schedule.mastery is not None and "jump_mastery" in state:
             self.task_schedule.mastery.load_state_dict(state["jump_mastery"])
@@ -317,6 +326,10 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
             return
         update = max(getattr(self.cfg, "port_start_completed_updates", 0), self._get_training_iteration())
         self._mixed_update = update
+        if self.task_schedule is not None and self.task_schedule.terrain is not None:
+            course = self.task_schedule.terrain.bump_course
+            if course:
+                course.review(update)
         if (self.task_schedule is not None and self.task_schedule.mastery is not None
                 and self.jump_observer is not None and self.jump_observer.sequence is not None
                 and update > getattr(self, "_last_mastery_update", -1)):
@@ -542,6 +555,9 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
 
     def _pre_physics_step(self, actions):
         if self.oscillation is not None:
+            if self._rapid_remaining is not None:
+                from .bump_observer import command_relief
+                self._rapid_remaining = command_relief(self.oscillation, self.command, self._rapid_remaining, self.step_dt)
             self.oscillation.begin_interval(self.command, self.height_cmd)
         if self.body_ringing is not None:
             self.body_ringing.begin_interval(self.command, self.height_cmd)
@@ -971,6 +987,14 @@ class WheelbipeMixedEnv(TerrainEnvironmentMixin, WheelbipePortEnv):
         if self.task_schedule.spin_course is not None:
             self.task_schedule.spin_course.shape(terms, self.command[:, 2],
                 self.robot.data.root_ang_vel_b[:, 2], self.terrain_objectives, height, self.height_cmd)
+        if self.cfg.port_mixed_spec.get("bump", {}).get("mastery"):
+            from .bump_observer import relax_wheel_costs
+            terrain = self.terrain_objectives
+            jump = self.jump_observer
+            airborne = jump.flown & ~jump.landed
+            transfer = terrain.step_down.interval_window & ~terrain.step_down.landed
+            rapid = ref["push"] | airborne | jump.landing_buffer_active | transfer | (self._rapid_remaining > 1.e-6)
+            relax_wheel_costs(terms, terrain.bump, rapid)
         return terms
 
     def _get_rewards(self):
