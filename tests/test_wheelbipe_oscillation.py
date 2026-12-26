@@ -6,12 +6,12 @@ import pytest
 import torch
 
 from helpers import fake_cfg
-from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule, reward_names
-from wheeled_tasks.wheelbipe_port.oscillation import (
+from wheelleg.curriculum.mixed import TaskSchedule, reward_names
+from wheelleg.rewards.oscillation import (
     FLAT_TASKS, REWARD_NAMES, OscillationObjectives, added_wheel_saturation,
     band_coefficients, oscillation_statistics, validate_oscillation,
 )
-from wheeled_tasks.wheelbipe_port.training_profile import configure_profile, specification
+from wheelleg.config.loader import configure_profile, specification
 
 
 def objective(lanes):

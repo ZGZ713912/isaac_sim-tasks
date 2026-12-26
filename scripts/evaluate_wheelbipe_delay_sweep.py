@@ -299,7 +299,7 @@ def run_closed_loop_sweep(args, policy_fn, cases: list[dict]):
     if str(ROOT / "src") not in sys.path:
         sys.path.insert(0, str(ROOT / "src"))
     os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
-    from wheeled_tasks.wheelbipe_port.model import expose_source
+    from wheelleg.hardware.model import expose_source
 
     expose_source()
     from isaaclab.app import AppLauncher
@@ -308,10 +308,10 @@ def run_closed_loop_sweep(args, policy_fn, cases: list[dict]):
     env = None
     try:
         import torch
-        from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg
-        from wheeled_tasks.wheelbipe_port.environment import WheelbipePortEnv
-        from wheeled_tasks.wheelbipe_port.motion import PolicyHistory
-        from wheeled_tasks.wheelbipe_port.training_profile import (
+        from wheelleg.env.cfg import WheelbipePortFlatCfg
+        from wheelleg.env.port_env import WheelbipePortEnv
+        from wheelleg.rewards.motion import PolicyHistory
+        from wheelleg.config.loader import (
             apply_phase, apply_simulation_clock, configure_profile, specification,
         )
 

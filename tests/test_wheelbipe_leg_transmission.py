@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from wheeled_tasks.wheelbipe_port.leg_transmission import LegTransmission
+from wheelleg.hardware.leg_transmission import LegTransmission
 
 
 def tensor(values):

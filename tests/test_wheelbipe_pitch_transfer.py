@@ -2,8 +2,8 @@
 import pytest
 import torch
 
-from wheeled_tasks.wheelbipe_port.pitch_transfer import sample_transfer, transfer_effort, validate_transfer
-from wheeled_tasks.wheelbipe_port.training_profile import (
+from wheelleg.rewards.pitch_transfer import sample_transfer, transfer_effort, validate_transfer
+from wheelleg.config.loader import (
     DEFAULT_PROFILE, specification,
 )
 
@@ -20,8 +20,7 @@ def stress_config():
 
 
 def test_v30_removes_artificial_gain_flip_and_keeps_measured_upgrades():
-    from wheeled_tasks.wheelbipe_port import real2sim
-
+    from wheelleg.sim import real2sim
     new = specification(DEFAULT_PROFILE)
     # Priority 1: artificial hip/knee gain flip removed from formal training.
     assert "jump_pitch_transfer" not in new
@@ -73,8 +72,8 @@ def test_v30_removes_artificial_gain_flip_and_keeps_measured_upgrades():
 
 def test_dm8009_high_speed_envelope_motoring_and_regen():
     import numpy as np
-    from wheeled_tasks.wheelbipe_port import real2sim
-    from wheeled_tasks.wheelbipe_port.mujoco_real2sim import apply_high_speed_envelope_np, load_unified_params
+    from wheelleg.sim import real2sim
+    from wheelleg.sim.mujoco_real2sim import apply_high_speed_envelope_np, load_unified_params
 
     spec = specification(DEFAULT_PROFILE)
     r2s = real2sim.load(spec["real2sim"])
@@ -122,7 +121,7 @@ def test_dm8009_high_speed_envelope_motoring_and_regen():
 
 def test_v30_guards_close_reward_loopholes():
     from helpers import tick
-    from wheeled_tasks.wheelbipe_port.mixed_curriculum import JumpObserver, TaskSchedule
+    from wheelleg.curriculum.mixed import JumpObserver, TaskSchedule
 
     def setup(update=18000, name=DEFAULT_PROFILE):
         s = TaskSchedule(100, "cpu", 211, specification(name))

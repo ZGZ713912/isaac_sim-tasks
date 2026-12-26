@@ -10,7 +10,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"src"))
-from wheeled_tasks.wheelbipe_port.training_contract import check_constraint_gap
+from wheelleg.config.contract import check_constraint_gap
 
 
 def generic_path(path, roots=()):
@@ -59,8 +59,8 @@ def main():
         raise ValueError("Export requires a completed training receipt")
     gap_limit = receipt.get("constraint_gap_limit_m",.003)
     check_constraint_gap(receipt["max_constraint_gap_m"],gap_limit,"Completed training")
-    from wheeled_tasks.wheelbipe_port.motion import observation_contract,actor_from_state_dict
-    from wheeled_tasks.wheelbipe_port.training_profile import specification
+    from wheelleg.rewards.motion import observation_contract,actor_from_state_dict
+    from wheelleg.config.loader import specification
     profile = receipt.get("arguments",{}).get("training_profile","legacy")
     profile_spec = None if profile == "legacy" else specification(profile)
     expected_updates = 20000 if profile_spec is None else int(profile_spec["total_updates"])

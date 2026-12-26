@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"src"))
 import numpy as np
 from wheelleg.hardware import cad_kinematics as geometry
-from wheeled_tasks.wheelbipe_port.model import BUNDLE, TABLE, digest
+from wheelleg.hardware.model import BUNDLE, TABLE, digest
 
 
 def main():

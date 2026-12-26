@@ -31,7 +31,7 @@ def candidates(crouch_lengths, push_holds):
 
 def sweep_course(spec, count):
     from copy import deepcopy
-    from wheeled_tasks.wheelbipe_port.mixed_curriculum import quota_counts
+    from wheelleg.curriculum.mixed import quota_counts
     spec = deepcopy(spec)
     spec['task_fractions'] = {name:1./count for name in spec['tasks']}
     spec['task_fractions']['jump'] = 1.-(len(spec['tasks'])-1)/count
@@ -73,7 +73,7 @@ def main():
     def save():
         (a.output/'receipt.json').write_text(json.dumps(receipt, indent=2, allow_nan=False)+'\n')
     save()
-    from wheeled_tasks.wheelbipe_port.model import expose_source
+    from wheelleg.hardware.model import expose_source
     expose_source()
     from isaaclab.app import AppLauncher
     app = AppLauncher(dict(headless=True, device='cuda:0', enable_cameras=False)).app
@@ -81,9 +81,9 @@ def main():
     try:
         import torch
         from torch.utils.tensorboard import SummaryWriter
-        from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg
-        from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
-        from wheeled_tasks.wheelbipe_port.training_profile import configure_profile, apply_phase
+        from wheelleg.env.cfg import WheelbipePortFlatCfg
+        from wheelleg.env.mixed_env import WheelbipeMixedEnv
+        from wheelleg.config.loader import configure_profile, apply_phase
         torch.set_num_threads(4)
         cfg = WheelbipePortFlatCfg()
         cfg.scene.num_envs, cfg.seed = a.num_envs, a.seed
@@ -153,9 +153,9 @@ def main():
             policy_dt_s=env.step_dt, physics_dt_s=env.physics_dt,
             profile_sha256=base_profile_hash, effective_course_sha256=cfg.port_profile_sha256, effective_course=spec,
             implementation_sha256={name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in (
-                'scripts/probe_wheelbipe_jump.py', 'src/wheeled_tasks/wheelbipe_port/jump_objectives.py',
-                'src/wheeled_tasks/wheelbipe_port/mixed_curriculum.py',
-                'src/wheeled_tasks/wheelbipe_port/mixed_environment.py')})
+                'scripts/probe_wheelbipe_jump.py', 'src/wheelleg/rewards/jump_objectives.py',
+                'src/wheelleg/curriculum/mixed.py',
+                'src/wheelleg/env/mixed_env.py')})
         save()
         for step in range(a.steps):
             age = env.episode_length_buf.float()*env.step_dt-env.task_schedule.delay

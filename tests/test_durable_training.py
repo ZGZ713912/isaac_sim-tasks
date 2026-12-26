@@ -147,8 +147,8 @@ def test_nonempty_rollout_cannot_be_saved_as_a_clean_boundary(tmp_path):
 
 def test_mixed_course_preserves_its_private_random_stream_and_lane_identity(tmp_path):
     torch = pytest.importorskip("torch")
-    from wheeled_tasks.wheelbipe_port.mixed_curriculum import TaskSchedule
-    from wheeled_tasks.wheelbipe_port.training_profile import specification
+    from wheelleg.curriculum.mixed import TaskSchedule
+    from wheelleg.config.loader import specification
 
     class MixedClock(Clock):
         def __init__(self):

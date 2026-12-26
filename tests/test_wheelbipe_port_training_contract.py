@@ -6,7 +6,7 @@ import sys
 import pytest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src"))
-from wheeled_tasks.wheelbipe_port.training_contract import constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,projection_penalty,leg_pd_gains
+from wheelleg.config.contract import constraint_limit_m,check_constraint_gap,leg_armature_kg_m2,projection_penalty,leg_pd_gains
 
 
 def test_feedback_gain_comparisons_are_explicit_finite_parameters():

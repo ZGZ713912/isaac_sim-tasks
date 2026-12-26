@@ -4,7 +4,7 @@ from pathlib import Path
 
 import torch
 
-from wheeled_tasks.wheelbipe_port.body_ringing import BodyRingingObjectives
+from wheelleg.rewards.body_ringing import BodyRingingObjectives
 
 
 def test_frequency_and_support_phase_measurements():

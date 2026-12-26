@@ -92,7 +92,7 @@ def main():
 
 def evaluate_suite(a):
     from wheelleg.config import specification
-    from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_grid,scenario_override,retention_warnings
+    from wheelleg.eval.scenarios import scenario_grid,scenario_override,retention_warnings
     from torch.utils.tensorboard import SummaryWriter
     if a.episodes < 1 or a.num_envs < 1:
         raise ValueError("Positive episode and target-lane counts are required")
@@ -157,7 +157,7 @@ def evaluate_suite(a):
                             row["regression_at_least_90_percent_of_v8"] = (baseline is not None and value is not None and value >= .9*baseline)
                             row["passed"] &= row["regression_at_least_90_percent_of_v8"]
                     if a.suite == "jump_retention":
-                        from wheeled_tasks.wheelbipe_port.scenario_evaluation import check_motion_retention
+                        from wheelleg.eval.scenarios import check_motion_retention
                         row.update(target_lanes=target, steps=steps, course_updates=a.course_updates,
                                    training_profile=a.training_profile)
                         if a.reference_summary:

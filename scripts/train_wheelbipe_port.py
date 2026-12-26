@@ -133,7 +133,7 @@ def main():
         if power_options:
             if "wheel_power" not in profile:
                 raise ValueError("Wheel power options require a profile with wheel_power")
-            from wheeled_tasks.wheelbipe_port.wheel_power import validate_power
+            from wheelleg.sim.wheel_power import validate_power
             validate_power(profile["wheel_power"] | power_options)
         caps = profile.get("caps")
         study = None
@@ -169,7 +169,7 @@ def main():
         gap_limit = constraint_limit_m(args.max_constraint_gap_mm)
         args.leg_armature = leg_armature_kg_m2(args.leg_armature)
         if "real2sim" in profile:
-            from wheeled_tasks.wheelbipe_port.real2sim import COUPLED_SCHEMAS, load as load_real2sim
+            from wheelleg.sim.real2sim import COUPLED_SCHEMAS, load as load_real2sim
             contract = load_real2sim(profile["real2sim"])
             if (contract.get("schema") in COUPLED_SCHEMAS
                     and "nominal_kg_m2" in contract.get("leg_armature", {})
@@ -244,7 +244,7 @@ def main():
     runner = None
     started = time.monotonic()
     try:
-        from wheeled_tasks.wheelbipe_port.model import expose_source, BUNDLE, TABLE, ACTIVE, BODY_ALIASES, JOINT_ALIASES
+        from wheelleg.hardware.model import expose_source, BUNDLE, TABLE, ACTIVE, BODY_ALIASES, JOINT_ALIASES
         expose_source()
         versions = {n:importlib.metadata.version(n) for n in ("isaacsim","isaaclab","torch","rsl-rl-lib")}
         rsl_version = "2.3.3" if rigid_course else "3.0.1"
@@ -273,8 +273,8 @@ def main():
         from agent_tasks.direct.wheelbipe.agents.rsl_rl_ppo_cfg import (
             WheelbipeV14FlatPPORunnerCfg,WheelbipeV14RoughPPORunnerCfg,
         )
-        from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg,WheelbipePortRoughCfg
-        from wheeled_tasks.wheelbipe_port.environment import WheelbipePortEnv
+        from wheelleg.env.cfg import WheelbipePortFlatCfg,WheelbipePortRoughCfg
+        from wheelleg.env.port_env import WheelbipePortEnv
         cfg = (WheelbipePortFlatCfg if args.task=="flat" else WheelbipePortRoughCfg)()
         cfg.scene.num_envs = args.num_envs
         cfg.sim.device = args.device
@@ -300,7 +300,7 @@ def main():
             effective = json.dumps(cfg.port_mixed_spec, sort_keys=True, separators=(",", ":")).encode()
             cfg.port_profile_sha256 = hashlib.sha256(effective).hexdigest()
         if caps is not None:
-            from wheeled_tasks.wheelbipe_port.action_smoothness import validate_settings
+            from wheelleg.rewards.action_smoothness import validate_settings
             validate_settings(caps, args.policy_hz)
             cfg.port_mixed_spec["caps"] = caps
         if study is not None:
@@ -335,16 +335,16 @@ def main():
             cfg.events.reset_base.params["pose_range"] = {}
             cfg.events.reset_base.params["velocity_range"] = {}
             cfg.commands.special_modes = {}
-        from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
+        from wheelleg.env.mixed_env import WheelbipeMixedEnv
         env = WheelbipeMixedEnv(cfg)
         if rigid_course and (env.leg_transmission is not None or env.ball_field is not None or caps is not None):
             raise ValueError("The rigid profiles require native legs, a ball-free scene and native PPO")
-        from wheeled_tasks.wheelbipe_port.gpu_pipeline import install as install_gpu_pipeline
+        from wheelleg.sim.gpu_pipeline import install as install_gpu_pipeline
         receipt["sampling_pipeline"] = install_gpu_pipeline(env, args.sampling_backend)
         wrapped = RslRlVecEnvWrapper(env)
         observations = wrapped.get_observations()
         dimensions = {name:list(value.shape) for name,value in observations.items()}
-        from wheeled_tasks.wheelbipe_port.motion import observation_contract
+        from wheelleg.rewards.motion import observation_contract
         observation_abi = observation_contract(getattr(cfg,"port_mixed_spec",None))
         if dimensions["policy"][-1]!=observation_abi["actor_dim"] or dimensions["critic"][-1]!=observation_abi["critic_dim"]:
             raise ValueError(f"Reference observation dimensions differ: {dimensions}")
@@ -425,7 +425,7 @@ def main():
                 or set(env.robot.cad_body_names) != set(BODY_ALIASES)):
             raise ValueError("Full v2.0.2 topology differs")
         if rigid_course:
-            from wheeled_tasks.wheelbipe_port.mixed_curriculum import quota_counts
+            from wheelleg.curriculum.mixed import quota_counts
             native["allocated_envs"] = {name: int(env.task_schedule.mask(name).sum())
                                         for name in env.task_schedule.tasks}
             if native["allocated_envs"] != quota_counts(args.num_envs, profile):
@@ -446,7 +446,7 @@ def main():
         agent_cfg = agent.to_dict()
         runner_env = wrapped
         if rigid_course:
-            from wheeled_tasks.wheelbipe_port.rsl_compat import WheelbipeRsl233Env
+            from wheelleg.rl.rsl_compat import WheelbipeRsl233Env
             policy, algorithm = agent_cfg["policy"], agent_cfg["algorithm"]
             workload = dict(num_steps_per_env=agent_cfg["num_steps_per_env"],
                 num_learning_epochs=algorithm["num_learning_epochs"], num_mini_batches=algorithm["num_mini_batches"],
@@ -481,7 +481,7 @@ def main():
             sample_started = time.perf_counter()
             from contextlib import nullcontext
             if args.profile_sampling:
-                from wheeled_tasks.wheelbipe_port.gpu_pipeline import sampling_profiler
+                from wheelleg.sim.gpu_pipeline import sampling_profiler
                 profiler = sampling_profiler(env, args.output)
             else:
                 profiler = nullcontext()
@@ -587,7 +587,7 @@ def main():
         elif args.mode in ("train","benchmark"):
             env.port_sequence_metrics_in_runner = True
             if caps is not None and (caps["spatial_weight"] or caps["temporal_weight"]):
-                from wheeled_tasks.wheelbipe_port.smoothness_ppo import ActionSmoothnessRunner
+                from wheelleg.rl.smoothness_ppo import ActionSmoothnessRunner
                 runner = ActionSmoothnessRunner(runner_env, agent_cfg, plant=env, settings=caps,
                     log_dir=str(args.output), device=args.device)
             else:
@@ -598,12 +598,12 @@ def main():
                 recovery_mask = attach_recovery_rollout_mask(runner.alg, num_envs=env.num_envs, wheelbipe=True)
             task_advantage_metrics = {}
             if "advantage_normalization" in profile:
-                from wheeled_tasks.wheelbipe_port.advantage import attach_task_advantage_normalization
+                from wheelleg.rl.advantage import attach_task_advantage_normalization
                 task_advantage_metrics = attach_task_advantage_normalization(
                     runner.alg, env.task_schedule.role, env.task_schedule.tasks, profile["advantage_normalization"])
             roll_gain_metrics = {}
             if "roll_gain_regularization" in profile or "pitch_wheel_gain_regularization" in profile:
-                from wheeled_tasks.wheelbipe_port.roll_gain_regularization import attach_roll_gain_regularization
+                from wheelleg.rewards.roll_gain_reg import attach_roll_gain_regularization
                 roll_gain_metrics = attach_roll_gain_regularization(
                     runner.alg, env.task_schedule.role, env.task_schedule.tasks,
                     profile.get("roll_gain_regularization"),
@@ -611,7 +611,7 @@ def main():
                 )
             jump_exploration_metrics = {}
             if "jump_exploration" in profile:
-                from wheeled_tasks.wheelbipe_port.jump_exploration import attach_jump_exploration
+                from wheelleg.rl.jump_exploration import attach_jump_exploration
                 jump_exploration_metrics = attach_jump_exploration(
                     runner.alg, env, profile["jump_exploration"]
                 )
@@ -658,7 +658,7 @@ def main():
                     for tag, value in env.task_schedule.mastery.metrics().items():
                         runner.writer.add_scalar(tag, value, values["it"])
                 if getattr(env, "task_schedule", None) is not None:
-                    from wheeled_tasks.wheelbipe_port.mixed_curriculum import rollout_metrics
+                    from wheelleg.curriculum.mixed import rollout_metrics
                     storage = runner.alg.storage
                     rollout = rollout_metrics(env.task_schedule.role, storage.advantages,
                             storage.rewards, storage.returns, env.task_schedule.tasks,

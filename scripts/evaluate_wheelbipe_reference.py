@@ -23,7 +23,7 @@ def main():
         parser.error("Refusing to overwrite reference evidence")
     args.output.parent.mkdir(parents=True,exist_ok=True)
     sys.path.insert(0,str(args.source_root.resolve()/"src"))
-    from wheeled_tasks.wheelbipe_port.model import expose_source
+    from wheelleg.hardware.model import expose_source
     expose_source()
     from isaaclab.app import AppLauncher
     app = AppLauncher(dict(headless=True,device="cuda:0")).app
@@ -42,7 +42,7 @@ def main():
         from isaaclab.utils.math import quat_apply
         from agent_tasks.direct.wheelbipe.wheelbipe_V14.env import WheelbipeV14Env
         from agent_tasks.direct.wheelbipe.wheelbipe_V14.env_cfg import WheelbipeV14FlatEnvCfg
-        from wheeled_tasks.wheelbipe_port.environment import OfflineTerrainImporter
+        from wheelleg.env.port_env import OfflineTerrainImporter
         class ReferenceEnv(WheelbipeV14Env):
             def _on_command_updated(self):
                 super()._on_command_updated()

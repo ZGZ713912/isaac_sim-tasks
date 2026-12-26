@@ -16,8 +16,9 @@ from wheelleg.config import (
     solver_settings,
     specification,
 )
-from wheeled_tasks.wheelbipe_port import mixed_curriculum, real2sim, wheel_power
-
+from wheelleg.curriculum import mixed as mixed_curriculum
+from wheelleg.sim import real2sim
+from wheelleg.sim import wheel_power
 ROOT = Path(__file__).resolve().parents[1]
 
 

@@ -11,12 +11,14 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from wheeled_tasks.wheelbipe_port import mixed_curriculum, real2sim, training_profile as tp
-from wheeled_tasks.wheelbipe_port.roll_gain_regularization import (
+from wheelleg.curriculum import mixed as mixed_curriculum
+from wheelleg.sim import real2sim
+from wheelleg.config import loader as tp
+from wheelleg.rewards.roll_gain_reg import (
     attach_roll_gain_regularization,
     validate_pitch_wheel_gain_regularization,
 )
-from wheeled_tasks.wheelbipe_port.wheel_stillness import (
+from wheelleg.rewards.wheel_stillness import (
     REWARD_NAMES as WHEEL_STILLNESS_REWARD_NAMES,
     WheelStillnessObjectives,
     validate_wheel_stillness,

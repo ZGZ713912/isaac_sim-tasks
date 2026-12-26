@@ -2,9 +2,9 @@
 import pytest
 import torch
 
-from wheeled_tasks.wheelbipe_port.mixed_curriculum import reward_names, validate
-from wheeled_tasks.wheelbipe_port.training_profile import specification
-from wheeled_tasks.wheelbipe_port.wheel_power import WheelPower, constrain
+from wheelleg.curriculum.mixed import reward_names, validate
+from wheelleg.config.loader import specification
+from wheelleg.sim.wheel_power import WheelPower, constrain
 
 
 @pytest.fixture

@@ -29,7 +29,7 @@ def main():
         p.error('Use a new output, a multiple of eight environments, >=300 steps and explicit fine-step PD')
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root/'src'))
-    from wheeled_tasks.wheelbipe_port.model import expose_source
+    from wheelleg.hardware.model import expose_source
     expose_source()
     a.output.mkdir(parents=True)
     receipt = dict(status='preparing', ppo_updates=0, optimizer_created=False,
@@ -50,9 +50,9 @@ def main():
         import torch
         from torch.utils.tensorboard import SummaryWriter
         from wheelleg.trainctl.durable_checkpoint import fingerprint
-        from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg
-        from wheeled_tasks.wheelbipe_port.environment import WheelbipePortEnv
-        from wheeled_tasks.wheelbipe_port.training_profile import configure_profile
+        from wheelleg.env.cfg import WheelbipePortFlatCfg
+        from wheelleg.env.port_env import WheelbipePortEnv
+        from wheelleg.config.loader import configure_profile
         torch.set_num_threads(4)
         hz = a.physics_hz
         stride = hz//200

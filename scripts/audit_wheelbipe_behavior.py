@@ -48,7 +48,7 @@ def main():
     a.output.mkdir(parents=True)
     root = a.source_root.resolve()
     sys.path.insert(0, str(root / "src"))
-    from wheeled_tasks.wheelbipe_port.model import expose_source
+    from wheelleg.hardware.model import expose_source
     expose_source()
     from isaaclab.app import AppLauncher
     app = AppLauncher(dict(headless=True, device="cuda:0", enable_cameras=False)).app
@@ -68,8 +68,8 @@ def main():
         from torch.utils.tensorboard import SummaryWriter
         from isaaclab.utils.math import quat_apply
         from pxr import UsdPhysics
-        from wheeled_tasks.wheelbipe_port.environment import WheelbipePortEnv, OfflineTerrainImporter
-        from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg
+        from wheelleg.env.port_env import WheelbipePortEnv, OfflineTerrainImporter
+        from wheelleg.env.cfg import WheelbipePortFlatCfg
         from agent_tasks.direct.wheelbipe.wheelbipe_V14.env import WheelbipeV14Env
         from agent_tasks.direct.wheelbipe.wheelbipe_V14.env_cfg import WheelbipeV14FlatEnvCfg
         torch.set_num_threads(4)
@@ -92,13 +92,13 @@ def main():
         cfg.events.reset_base.params["pose_range"] = {}
         cfg.events.reset_base.params["velocity_range"] = {}
         if port:
-            from wheeled_tasks.wheelbipe_port.training_profile import (
+            from wheelleg.config.loader import (
                 apply_simulation_clock, configure_profile, physics_frequency,
             )
             cfg.port_leg_kp, cfg.port_leg_kd = 60., 2.
             configure_profile(cfg, a.training_profile, course_updates=a.course_updates)
             apply_simulation_clock(cfg, physics_frequency(getattr(cfg, "port_mixed_spec", None) or {}))
-            from wheeled_tasks.wheelbipe_port.training_profile import apply_control_overrides
+            from wheelleg.config.loader import apply_control_overrides
             apply_control_overrides(cfg,kp=a.leg_kp,kd=a.leg_kd,
                 overtravel=a.leg_target_overtravel_rad,
                 overtravel_scope=a.leg_target_overtravel_scope,tuck_mode=a.tuck_spring_compensation,
@@ -124,7 +124,7 @@ def main():
                 virtual_pair_overtravel_scope=cfg.port_leg_target_overtravel_scope,
                 tuck_spring_compensation=dict(cfg.port_tuck_spring_compensation))
         if port and getattr(cfg, "port_mixed_spec", None) is not None:
-            from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
+            from wheelleg.env.mixed_env import WheelbipeMixedEnv
             env = WheelbipeMixedEnv(cfg)
         else:
             env = (WheelbipePortEnv if port else ReferenceEnv)(cfg)
@@ -142,7 +142,7 @@ def main():
             state = torch.load(a.checkpoint, map_location=env.device, weights_only=False)["model_state_dict"]
             if any("obs_normalizer" in k for k in state):
                 raise ValueError("This audit expects the original non-normalized actor ABI")
-            from wheeled_tasks.wheelbipe_port.motion import observation_contract,actor_from_state_dict
+            from wheelleg.rewards.motion import observation_contract,actor_from_state_dict
             observation_abi = observation_contract(getattr(cfg,"port_mixed_spec",None))
             actor = actor_from_state_dict(state,observation_abi["actor_dim"],env.device)
             receipt["observation_contract"] = observation_abi

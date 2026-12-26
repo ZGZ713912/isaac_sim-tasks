@@ -50,7 +50,7 @@ def main():
     if a.spec_override and "balls" not in specification(a.training_profile, a.course_updates):
         if "balls" in a.spec_override or "balls" in a.spec_override.get("tasks", ()):
             p.error("This profile has no ball-field scenario")
-    from wheeled_tasks.wheelbipe_port.model import expose_source
+    from wheelleg.hardware.model import expose_source
     expose_source()
     a.output.mkdir(parents=True)
     pinned = hashlib.sha256(a.checkpoint.read_bytes()).hexdigest()
@@ -67,14 +67,14 @@ def main():
     try:
         import torch
         from torch.utils.tensorboard import SummaryWriter
-        from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg
-        from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
-        from wheeled_tasks.wheelbipe_port.mixed_curriculum import quota_counts, rollout_metrics, validate
-        from wheeled_tasks.wheelbipe_port.training_profile import configure_profile, apply_phase
+        from wheelleg.env.cfg import WheelbipePortFlatCfg
+        from wheelleg.env.mixed_env import WheelbipeMixedEnv
+        from wheelleg.curriculum.mixed import quota_counts, rollout_metrics, validate
+        from wheelleg.config.loader import configure_profile, apply_phase
         torch.set_num_threads(4)
         cfg = WheelbipePortFlatCfg()
         cfg.scene.num_envs, cfg.seed = a.num_envs, a.seed
-        from wheeled_tasks.wheelbipe_port.training_profile import (
+        from wheelleg.config.loader import (
             apply_simulation_clock, physics_frequency, solver_settings, specification,
         )
         spec = specification(a.training_profile,a.course_updates)
@@ -93,7 +93,7 @@ def main():
         cfg.port_randomization_strength = a.randomization_strength
         cfg.port_record_peaks = True
         configure_profile(cfg, a.training_profile, course_updates=a.course_updates)
-        from wheeled_tasks.wheelbipe_port.training_profile import apply_control_overrides
+        from wheelleg.config.loader import apply_control_overrides
         apply_control_overrides(cfg,kp=a.leg_kp,kd=a.leg_kd,
             overtravel=a.leg_target_overtravel_rad,
             overtravel_scope=a.leg_target_overtravel_scope,tuck_mode=a.tuck_spring_compensation,
@@ -124,11 +124,11 @@ def main():
         env = WheelbipeMixedEnv(cfg)
         recorder = None
         if cfg.port_mixed_spec.get("evaluation"):
-            from wheeled_tasks.wheelbipe_port.scenario_evaluation import ScenarioRecorder
+            from wheelleg.eval.scenarios import ScenarioRecorder
             recorder = ScenarioRecorder(env)
         saved = torch.load(a.checkpoint, map_location=env.device, weights_only=False)
         state = saved.get("model_state_dict", saved)
-        from wheeled_tasks.wheelbipe_port.motion import observation_contract,actor_from_state_dict
+        from wheelleg.rewards.motion import observation_contract,actor_from_state_dict
         observation_abi = observation_contract(cfg.port_mixed_spec)
         actor = actor_from_state_dict(state,observation_abi["actor_dim"],env.device)
         writer = SummaryWriter(str(a.output/"events"))
@@ -136,7 +136,7 @@ def main():
         counts = {name: int(env.task_schedule.mask(name).sum()) for name in env.task_schedule.tasks}
         if counts != expected:
             raise ValueError("Native task allocation differs from its contract")
-        from wheeled_tasks.wheelbipe_port.ball_field import check_ball_diagnostics
+        from wheelleg.env.ball_field import check_ball_diagnostics
         ball_speed_peak = 0.
         ball_minimum_z = float("inf")
         receipt.update(status="sampling", allocated_envs=counts, expected_envs=expected,
@@ -162,7 +162,7 @@ def main():
         env._get_rewards = observe_payment
         platform_counts = {}
         if env.platform_observer is not None:
-            from wheeled_tasks.wheelbipe_port.mixed_curriculum import OVER
+            from wheelleg.curriculum.mixed import OVER
             observer, schedule = env.platform_observer, env.task_schedule
             names = (*observer.EVENTS, "top_success_event")
             platform_counts = {name: 0 for name in names}

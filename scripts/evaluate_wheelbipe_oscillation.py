@@ -54,8 +54,8 @@ def load_cases(path):
 
 def make_recording_env():
     import torch
-    from wheeled_tasks.wheelbipe_port.leg_transmission import LegTransmission
-    from wheeled_tasks.wheelbipe_port.mixed_environment import WheelbipeMixedEnv
+    from wheelleg.hardware.leg_transmission import LegTransmission
+    from wheelleg.env.mixed_env import WheelbipeMixedEnv
 
     class RecordingEnv(WheelbipeMixedEnv):
         def configure_probe(self, task, cases, repeats, steps, *, override_transmission):
@@ -139,7 +139,7 @@ def main():
     os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     sys.path.insert(0, str(ROOT/"src"))
-    from wheeled_tasks.wheelbipe_port.model import expose_source
+    from wheelleg.hardware.model import expose_source
     expose_source()
     from isaaclab.app import AppLauncher
     app = AppLauncher(dict(headless=True, device="cuda:0", enable_cameras=False)).app
@@ -147,10 +147,10 @@ def main():
     try:
         import numpy as np
         import torch
-        from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg
-        from wheeled_tasks.wheelbipe_port.motion import actor_from_state_dict, observation_contract
-        from wheeled_tasks.wheelbipe_port.scenario_evaluation import scenario_override
-        from wheeled_tasks.wheelbipe_port.training_profile import (
+        from wheelleg.env.cfg import WheelbipePortFlatCfg
+        from wheelleg.rewards.motion import actor_from_state_dict, observation_contract
+        from wheelleg.eval.scenarios import scenario_override
+        from wheelleg.config.loader import (
             apply_phase, apply_simulation_clock, configure_profile, physics_frequency, solver_settings,
         )
 
@@ -215,8 +215,8 @@ def main():
                        finite_trace=bool(np.isfinite(trace).all()), domain=env.domain_receipt,
                        source_sha256={name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest()
                                       for name in ("scripts/evaluate_wheelbipe_oscillation.py",
-                                                   "src/wheeled_tasks/wheelbipe_port/leg_transmission.py",
-                                                   "src/wheeled_tasks/wheelbipe_port/environment.py")})
+                                                   "src/wheelleg/hardware/leg_transmission.py",
+                                                   "src/wheelleg/env/port_env.py")})
         (args.output/"receipt.json").write_text(json.dumps(receipt, indent=2, allow_nan=False)+"\n")
     except Exception as error:
         (args.output/"receipt.json").write_text(json.dumps(
