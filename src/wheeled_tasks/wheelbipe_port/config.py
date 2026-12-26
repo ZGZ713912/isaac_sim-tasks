@@ -27,7 +27,7 @@ def wheel_actuator_properties(response):
 
 
 def configure(cfg):
-    from wheeled_tasks.chassis.full_robot_v202 import FullRobotV202
+    from wheelleg.hardware.full_robot_v202 import FullRobotV202
     asset = FullRobotV202()
     # Construct the same authenticated response components used in our native
     # vehicle probe, independently of the training curriculum.

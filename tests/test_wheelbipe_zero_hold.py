@@ -41,7 +41,7 @@ def test_v24_keeps_v23_course_and_workload(budget):
 
 
 def test_v24_pd_uses_distinct_hip_and_knee_gains_on_both_sides():
-    from wheeled_tasks.chassis.full_robot_v202 import FullRobotV202
+    from wheelleg.hardware.full_robot_v202 import FullRobotV202
 
     settings = specification(ZERO_HOLD_PROFILE)["control"]
     kp, kd = resolve_leg_pd_gains(settings["leg_kp_nm_per_rad"], settings["leg_kd_nm_s_per_rad"])

@@ -3,9 +3,9 @@ from copy import deepcopy
 
 import pytest
 
-from wheeled_algo import durable_checkpoint as checkpoint
-from wheeled_algo.learning_transfer import SOURCE_SETTINGS, admission, initialize
-from wheeled_algo.trainctl_shared.training_control import file_pin, write_json
+from wheelleg.trainctl import durable_checkpoint as checkpoint
+from wheelleg.trainctl.learning_transfer import SOURCE_SETTINGS, admission, initialize
+from wheelleg.trainctl.shared.training_control import file_pin, write_json
 from test_durable_training import Clock, learner, update
 
 

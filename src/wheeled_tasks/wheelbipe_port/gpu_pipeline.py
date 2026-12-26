@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from wheeled_tasks.chassis.tensor_cuda_graph import TensorCudaGraph
+from wheelleg.sim.cuda_graph import TensorCudaGraph
 
 
 class StatefulCudaGraph:

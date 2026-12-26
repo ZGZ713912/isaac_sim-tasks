@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from wheeled_tasks.chassis.identified_wheel_response_v210 import IdentifiedWheelResponseV210
+from wheelleg.hardware.wheel_response_v210 import IdentifiedWheelResponseV210
 from . import real2sim
 from .ekf_observation import EkfImuObservation
 from .model import ROOT

@@ -10,7 +10,7 @@ import sys
 
 def install(prefix, *, share_existing=False):
     prefix = Path(prefix).expanduser().resolve()
-    source = Path(__file__).resolve().parents[1]/"src/wheeled_algo/training_control.py"
+    source = Path(__file__).resolve().parents[1]/"src/wheelleg/trainctl/training_control.py"
     destination = prefix/"share/wheel-leg-trainctl/trainctl.py"
     executable = prefix/"bin/trainctl"
     direct = prefix/"bin/wheel-leg-trainctl"
@@ -36,19 +36,20 @@ def install(prefix, *, share_existing=False):
         raise ValueError(f"Refusing to replace an unrelated executable: {managed_direct}")
     package = source.parent
     managed_files = [package/"managed_training.py",package/"durable_checkpoint.py",
-        *sorted((package/"trainctl_shared").glob("*.py")),package/"trainctl_shared/provenance.json"]
+        *sorted((package/"shared").glob("*.py")),package/"shared/provenance.json"]
     package_hash = hashlib.sha256("".join(str(p.relative_to(package))+hashlib.sha256(p.read_bytes()).hexdigest()
         for p in managed_files).encode()).hexdigest()
     managed_root = destination.parent/("managed-"+package_hash[:16])
     for path in managed_files:
-        target = managed_root/"src/wheeled_algo"/path.relative_to(package)
+        target = managed_root/"src/wheelleg/trainctl"/path.relative_to(package)
         target.parent.mkdir(parents=True,exist_ok=True)
         if target.exists() and target.read_bytes()!=path.read_bytes():
             raise ValueError(f"Versioned managed controller differs: {target}")
         if not target.exists():
             shutil.copyfile(path,target)
-    (managed_root/"src/wheeled_algo/__init__.py").touch(exist_ok=True)
-    managed_invocation = f"exec {shlex.quote(sys.executable)} {shlex.quote(str(managed_root/'src/wheeled_algo/managed_training.py'))} \"$@\""
+    (managed_root/"src/wheelleg/__init__.py").touch(exist_ok=True)
+    (managed_root/"src/wheelleg/trainctl/__init__.py").touch(exist_ok=True)
+    managed_invocation = f"exec {shlex.quote(sys.executable)} {shlex.quote(str(managed_root/'src/wheelleg/trainctl/managed_training.py'))} \"$@\""
     destination.parent.mkdir(parents=True, exist_ok=True)
     executable.parent.mkdir(parents=True, exist_ok=True)
     if original and marker not in original:

@@ -49,7 +49,7 @@ def main():
     try:
         import torch
         from torch.utils.tensorboard import SummaryWriter
-        from wheeled_algo.durable_checkpoint import fingerprint
+        from wheelleg.trainctl.durable_checkpoint import fingerprint
         from wheeled_tasks.wheelbipe_port.config import WheelbipePortFlatCfg
         from wheeled_tasks.wheelbipe_port.environment import WheelbipePortEnv
         from wheeled_tasks.wheelbipe_port.training_profile import configure_profile

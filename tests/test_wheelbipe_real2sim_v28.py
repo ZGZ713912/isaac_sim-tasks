@@ -8,8 +8,8 @@ import shutil
 import pytest
 import torch
 
-from wheeled_tasks.chassis.full_robot_v202 import FullRobotV202
-from wheeled_tasks.chassis.gas_spring_compensation import GasSpringCompensation
+from wheelleg.hardware.full_robot_v202 import FullRobotV202
+from wheelleg.hardware.gas_spring import GasSpringCompensation
 from wheeled_tasks.wheelbipe_port import real2sim
 from wheeled_tasks.wheelbipe_port.control import JumpPdScheduler, validate_jump_pd_schedule
 from wheeled_tasks.wheelbipe_port.mixed_curriculum import JumpObserver, TaskSchedule, reward_names

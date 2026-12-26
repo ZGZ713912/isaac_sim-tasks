@@ -235,7 +235,7 @@ def main():
     managed = None
     endpoint_phase = None
     if args.managed_control_dir is not None:
-        from wheeled_algo.managed_training import ManagedWorker, ManagedStop
+        from wheelleg.trainctl.managed_training import ManagedWorker, ManagedStop
         managed = ManagedWorker(args.managed_control_dir,args.output,args.resume)
     args.output.mkdir(parents=True,exist_ok=False)
     receipt = dict(status="preparing",started_at=datetime.now(timezone.utc).isoformat(),
@@ -607,7 +607,7 @@ def main():
                 runner = OnPolicyRunner(runner_env,agent_cfg,log_dir=str(args.output),device=args.device)
             recovery_mask = None
             if getattr(env, "step_up_observer", None) is not None:
-                from wheeled_algo.recovery_rollout import attach_recovery_rollout_mask
+                from wheelleg.rl.recovery_rollout import attach_recovery_rollout_mask
                 recovery_mask = attach_recovery_rollout_mask(runner.alg, num_envs=env.num_envs, wheelbipe=True)
             task_advantage_metrics = {}
             if "advantage_normalization" in profile:
