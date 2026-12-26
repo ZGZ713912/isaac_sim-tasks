@@ -17,13 +17,13 @@ from wheelleg.training.arguments import parse_args
 
 
 # Effective JSON from the three branch heads, after removing base_profile
-# and relocating the plant file. Inputs and revisions are in docs/architecture.md.
+# and relocating the plant path references. Inputs and revisions are in docs/architecture.md.
 @pytest.mark.parametrize(
     ("version", "expected"),
     [
         (35, "51e64e49a07327c6105e0b5ad549e4d78be00cb09646ca05837a1ceda9160306"),
-        (36, "92498e3c6cf7c1b05c9fc9edc8c7cedff57faab5794753a76cd15d402b461271"),
-        (37, "e9c281e08bae8c53c7f904ca161724e0172affd66e37bc47486d137af06d2f1a"),
+        (36, "fb10fd24902077f934cb2d62d96f6c8c8b857d480cf74b515612968463633433"),
+        (37, "203e13e470a8f42dc4cbbaf02ab9c9e8a1cc707acc20c11eda62b4e81720a6b0"),
     ],
 )
 def test_release_profiles(version, expected, tmp_path):
@@ -72,6 +72,7 @@ def test_cli_uses_resolved_course_for_overrides():
         ["--training-profile", "v35", "--wheel-referee-w", "45", "90"],
         ["--save-interval", "0"],
         ["--init-actor-from", "other.pt"],
+        ["--benchmark-without-balls"],
     ],
 )
 def test_bad_launch_fails_before_simulation(arguments, tmp_path):
@@ -97,7 +98,22 @@ def test_new_and_compatibility_scripts_have_same_options(tmp_path):
         out = subprocess.check_output(
             [sys.executable, ROOT / "scripts" / name, "--help"], cwd=tmp_path, text=True
         )
-        assert "--training-profile" in out and "--init-actor-from" not in out
+        assert "--training-profile" in out
+        assert "--init-actor-from" not in out
+        assert "--benchmark-without-balls" not in out
+
+
+def test_launch_sets_eula_default_before_parsing(monkeypatch):
+    import os
+    from wheelleg.training import launch
+
+    monkeypatch.delenv("OMNI_KIT_ACCEPT_EULA", raising=False)
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    with pytest.raises(SystemExit) as err:
+        launch.main(["--output", "unused", "--save-interval", "0"])
+    assert err.value.code == 2
+    assert os.environ["OMNI_KIT_ACCEPT_EULA"] == "YES"
+    assert os.environ["OPENBLAS_NUM_THREADS"] == "1"
 
 
 def test_trainctl_freezes_calibration_and_picks_new_entry(tmp_path, capsys):
