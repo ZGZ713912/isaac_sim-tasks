@@ -44,7 +44,7 @@ def test_supported_push_tracking_uses_both_wheels_and_the_timed_window():
     active = torch.ones(4, dtype=torch.bool)
     ref = dict(push=torch.tensor([True, True, False, True]), requested=active,
                active=active, after_push=active, velocity=target)
-    schedule = SimpleNamespace(spec=spec, height=zero, tasks=("jump",), reference=lambda age: ref)
+    schedule = SimpleNamespace(spec=spec, height=zero, delay=zero, tasks=("jump",), reference=lambda age: ref)
     sequence = JumpSequence(schedule, .005, torch.ones(4)*10.)
     observer = SimpleNamespace(flown=~active, landed=~active, weight=torch.ones(4)*98.)
     physics = JumpPhysics(zero, torch.tensor([.7, .7, .7, 0.]),

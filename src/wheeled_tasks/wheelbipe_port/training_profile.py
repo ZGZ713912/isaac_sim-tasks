@@ -530,6 +530,8 @@ def configure_profile(cfg, name, *, course_updates=None, step_up_fraction=None, 
         validate(spec)
         cfg.port_mixed_spec = spec
         cfg.rewards.update({key: 1. for key in reward_names(spec)})
+        if "wheel_power" in spec:
+            cfg.rewards["wheel_power_excess"] = spec["wheel_power"]["penalty_weight"]
         cfg.rewards.update(spec.get("terrain_reward_weights", {}))
         cfg.rewards.update(spec.get("oscillation", {}).get("reward_weights", {}))
         cfg.rewards.update(spec.get("body_ringing", {}).get("reward_weights", {}))
